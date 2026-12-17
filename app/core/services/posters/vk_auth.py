@@ -160,13 +160,9 @@ def write_grant(
             os.unlink(temp)
 
 
-def load_grant(
-    path: str,
-    channel_id: UUID,
-    group_id: str,
-    *,
-    min_valid_seconds: int = 60,
-) -> str | None:
+def _read_matching_grant(
+    path: str, channel_id: UUID, group_id: str
+) -> tuple[str, int] | None:
     if not path or not Path(path).is_absolute():
         return None
     try:
@@ -187,11 +183,53 @@ def load_grant(
             and grant["group_id"] == group_id
             and isinstance(grant["expires_at"], int)
             and not isinstance(grant["expires_at"], bool)
-            and grant["expires_at"] > time.time() + min_valid_seconds
+            and 0 <= grant["expires_at"] <= 253402300799  # UTC year 9999
             and isinstance(token, str)
             and TOKEN_PATTERN.fullmatch(token)
         ):
-            return token
+            return token, grant["expires_at"]
     except (OSError, InvalidToken, KeyError, ValueError, TypeError):
         pass
     return None
+
+
+def load_grant(
+    path: str,
+    channel_id: UUID,
+    group_id: str,
+    *,
+    min_valid_seconds: int = 60,
+) -> str | None:
+    grant = _read_matching_grant(path, channel_id, group_id)
+    if grant is not None and grant[1] > time.time() + min_valid_seconds:
+        return grant[0]
+    return None
+
+
+def inspect_grant(path: str, channel_id: UUID, group_id: str) -> dict:
+    """Only local evidence; never verifies current VK rights or DB ownership."""
+    grant = _read_matching_grant(path, channel_id, group_id)
+    threshold = 15 * 60
+    result = {
+        "status": "grant_unavailable_or_mismatched",
+        "expires_at_unix": None,
+        "remaining_seconds": None,
+        "min_valid_seconds": threshold,
+        "db_verified": False,
+        "vk_verified": False,
+    }
+    if grant is None:
+        return result
+    expiry = grant[1]
+    delta = expiry - time.time()
+    remaining = max(0, int(delta))
+    result.update(
+        status=(
+            "ready_local"
+            if delta > threshold
+            else "expired" if delta <= 0 else "insufficient_validity"
+        ),
+        expires_at_unix=expiry,
+        remaining_seconds=remaining,
+    )
+    return result

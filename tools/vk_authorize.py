@@ -2,6 +2,7 @@
 
 import argparse
 import getpass
+import json
 import secrets
 import sys
 import time
@@ -14,6 +15,7 @@ import httpx
 from app.core.services.posters.vk_auth import (
     VKAuthError,
     authorization_url,
+    inspect_grant,
     parse_callback,
     positive_id,
     verify_photo_rights,
@@ -22,13 +24,32 @@ from app.core.services.posters.vk_auth import (
 from app.core.settings import get_settings
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--app-id", required=True, type=positive_id)
+    parser.add_argument(
+        "--check-authorization",
+        action="store_true",
+        help="Inspect local encrypted grant only; no VK or database calls",
+    )
+    parser.add_argument("--app-id", type=positive_id)
     parser.add_argument("--channel-id", required=True, type=UUID)
     parser.add_argument("--group-id", required=True, type=positive_id)
-    parser.add_argument("--user-id", required=True, type=positive_id)
-    args = parser.parse_args()
+    parser.add_argument("--user-id", type=positive_id)
+    args = parser.parse_args(argv)
+    if args.check_authorization:
+        if args.app_id is not None or args.user_id is not None:
+            parser.error("--check-authorization does not use --app-id or --user-id")
+        try:
+            path = get_settings().VK_PHOTO_AUTH_FILE
+        except (OSError, ValueError):
+            path = ""
+        result = inspect_grant(path, args.channel_id, args.group_id)
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["status"] == "ready_local" else 1
+    if args.app_id is None or args.user_id is None:
+        parser.error(
+            "--app-id and --user-id are required for interactive authorization"
+        )
     if not sys.stdin.isatty():
         parser.error(
             "Use an interactive terminal; do not pass OAuth responses as arguments"

@@ -235,3 +235,85 @@ def test_empty_or_invalid_image_never_becomes_a_text_only_post(monkeypatch, data
         )
     )
     assert not result.success and not result.unknown_outcome
+
+
+@pytest.mark.parametrize(
+    "case,ttl,status,code",
+    [
+        ("valid", 901, "ready_local", 0),
+        ("valid", 900, "insufficient_validity", 1),
+        ("valid", 899, "insufficient_validity", 1),
+        ("valid", 0, "expired", 1),
+        ("valid", -20, "expired", 1),
+        ("wrong_group", 1000, "grant_unavailable_or_mismatched", 1),
+        ("wrong_channel", 1000, "grant_unavailable_or_mismatched", 1),
+        ("corrupt", 1000, "grant_unavailable_or_mismatched", 1),
+        ("wrong_key", 1000, "grant_unavailable_or_mismatched", 1),
+        ("malformed_expiry", 10**400, "grant_unavailable_or_mismatched", 1),
+        ("absent", 1000, "grant_unavailable_or_mismatched", 1),
+    ],
+)
+def test_authorization_check_only_local(
+    tmp_path, monkeypatch, capsys, case, ttl, status, code
+):
+    import json
+    from types import SimpleNamespace
+
+    from cryptography.fernet import Fernet
+
+    from tools import vk_authorize
+
+    secret_path = tmp_path / "private-grant-name"
+    channel = uuid4()
+    now = 1760000000
+    monkeypatch.setattr(vk_auth.time, "time", lambda: now)
+    if case not in {"corrupt", "absent"}:
+        vk_auth.write_grant(secret_path, channel, "123", USER_TOKEN, now + ttl)
+    elif case == "corrupt":
+        secret_path.write_text("invalid ciphertext")
+        secret_path.chmod(0o600)
+    if case == "wrong_key":
+        monkeypatch.setattr(
+            vk_auth,
+            "decrypt",
+            lambda value: Fernet(Fernet.generate_key()).decrypt(value.encode()),
+        )
+    monkeypatch.setattr(
+        vk_authorize,
+        "get_settings",
+        lambda: SimpleNamespace(VK_PHOTO_AUTH_FILE=str(secret_path)),
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("metadata check must not authenticate, access VK, or write grants")
+
+    monkeypatch.setattr(vk_authorize.httpx, "Client", forbidden)
+    monkeypatch.setattr(vk_authorize, "write_grant", forbidden)
+    monkeypatch.setattr(vk_authorize.getpass, "getpass", forbidden)
+    existing = secret_path.read_bytes() if secret_path.exists() else None
+    assert (
+        vk_authorize.main(
+            [
+                "--check-authorization",
+                "--channel-id",
+                str(uuid4() if case == "wrong_channel" else channel),
+                "--group-id",
+                "124" if case == "wrong_group" else "123",
+            ]
+        )
+        == code
+    )
+    out = capsys.readouterr()
+    assert not out.err
+    assert all(
+        value not in out.out for value in (USER_TOKEN, str(secret_path), str(channel))
+    )
+    assert json.loads(out.out) == {
+        "status": status,
+        "expires_at_unix": now + ttl if case == "valid" else None,
+        "remaining_seconds": max(0, ttl) if case == "valid" else None,
+        "min_valid_seconds": 900,
+        "db_verified": False,
+        "vk_verified": False,
+    }
+    assert (secret_path.read_bytes() if secret_path.exists() else None) == existing

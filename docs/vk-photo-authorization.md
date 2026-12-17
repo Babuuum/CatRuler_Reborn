@@ -36,3 +36,23 @@ CatRuler использует два разных ключа:
 отвечает `invalid scope`, этот App ID не выдал запрошенные права: не
 переключайте приложение на чужие идентификаторы. Не используйте постоянный
 или присланный в чат токен; выполните новую авторизацию.
+
+## Local readiness check (no VK request)
+
+Use the same runtime configuration and service user that will publish. Pass
+the configured channel UUID and VK group ID; do not pass OAuth responses or
+credentials as command arguments.
+
+```bash
+python -m tools.vk_authorize --check-authorization --channel-id CHANNEL_UUID --group-id VK_GROUP_ID
+```
+
+The check reads the private encrypted grant without modifying it. JSON
+`ready_local` (exit 0) means it matched both supplied IDs and had more than
+900 seconds left at the time of the check. JSON includes expiration as
+Unix seconds and remaining whole seconds, when safely available. Exit 1
+means missing/invalid/mismatched authorization, expiry, or insufficient
+remaining validity. `db_verified` and `vk_verified` are always false:
+this does not check DB ownership, live VK revocation, upload rights or
+publication. A revoked or expired token requires interactive authorization;
+this command does not obtain, refresh, or print any token.
