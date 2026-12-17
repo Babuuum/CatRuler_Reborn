@@ -60,3 +60,24 @@ def test_cron_example_is_disabled_and_no_systemd_schedule_remains():
     assert all(not line.strip() or line.lstrip().startswith("#") for line in template)
     assert any(line.startswith("# * * * * * ") for line in template)
     assert not list(DEPLOY.glob("*.timer")) and not list(DEPLOY.glob("*.service"))
+
+
+def test_dry_run_previews_one_prompt_for_all_four_images(monkeypatch, capsys):
+    import json
+    import sys
+
+    from app.services.catruler_daily import cat_prompt
+    from tools import vk_daily
+
+    monkeypatch.setattr(sys, "argv", ["vk_daily", "--dry-run"])
+    monkeypatch.setattr(
+        vk_daily, "get_settings", lambda: pytest.fail("dry run used settings")
+    )
+    assert vk_daily.main() == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["status"] == "dry_run"
+    assert preview["example_prompt"] == cat_prompt(
+        preview["scheduled_slot"] or "preview"
+    )
+    assert preview["planned_images"] == 4
+    assert "example_prompts" not in preview

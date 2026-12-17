@@ -5,6 +5,7 @@ from collections.abc import Callable
 from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 
 import httpx
 
@@ -24,7 +25,10 @@ from app.core.services.generation.provider_foundation.adapters import (
     ProviderError as FoundationError,
 )
 from app.core.services.generation.provider_foundation.policy import FoundationFreePolicy
-from app.core.services.generation.provider_foundation.routes import ROUTES
+from app.core.services.generation.provider_foundation.routes import (
+    MAX_IMAGE_SEED,
+    ROUTES,
+)
 from app.core.services.generation.quota_denial import DefinitiveQuotaDeniedError
 from app.core.services.generation.quota_denial import ProviderError as ProviderError
 from app.core.services.generation.quota_visibility import (
@@ -429,13 +433,29 @@ class PostGenerator:
 
         return text, text_config.provider
 
-    async def generate_image(self, prompt: str) -> tuple[bytes, str]:
+    @property
+    def supports_image_seed(self) -> bool:
+        route = ROUTES.get(self._image_registry[self._image_model].route_key)
+        return route is not None and route.supports_seed
+
+    async def generate_image(
+        self, prompt: str, *, seed: int | None = None
+    ) -> tuple[bytes, str]:
         """Generate image only. Returns (image_bytes, provider_name)."""
         if not prompt or not prompt.strip():
             raise ValueError("Prompt не может быть пустым")
 
         image_config = self._image_registry[self._image_model]
         image_handler = self._image_router[image_config.provider]
+        if seed is not None:
+            if (
+                not self.supports_image_seed
+                or not isinstance(seed, int)
+                or isinstance(seed, bool)
+                or not 1 <= seed <= MAX_IMAGE_SEED
+            ):
+                raise ValueError("Unsupported image seed")
+            image_handler = partial(image_handler, seed=seed)
         if image_config.route_key is not None:
             status = await self.provider_status(self._image_model, image=True)
             if not status.allowed:
@@ -654,7 +674,7 @@ class PostGenerator:
             raise FreeOnlyDenied(config.provider, self._credential_status()) from None
         raise FreeOnlyDenied(config.provider, self._credential_status())
 
-    async def _generate_foundation(self, prompt, config, client):
+    async def _generate_foundation(self, prompt, config, client, *, seed=None):
         # Policy is server-owned; no request/config boolean, DB enable, or estimate
         # supplies billing authorization. No discovery or auth HTTP is performed.
         try:
@@ -670,7 +690,10 @@ class PostGenerator:
                 # budget also caps body streaming, decode, and status polling.
                 async with asyncio.timeout(self._retry_budget().remaining):
                     result = await registry.generate(
-                        config.route_key, prompt, credentials
+                        config.route_key,
+                        prompt,
+                        credentials,
+                        **({"seed": seed} if seed is not None else {}),
                     )
             except TimeoutError:
                 raise GenerationTransportLimitError(

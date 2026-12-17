@@ -29,6 +29,7 @@ from urllib.parse import parse_qs
 
 import httpx
 from app.core import settings
+from app.services.catruler_daily import slot_image_seeds
 settings._settings = settings.Settings(_env_file=None)
 from tools import vk_daily
 
@@ -47,17 +48,20 @@ class Clock(datetime):
 vk_daily.datetime = Clock
 
 class FakeGeneration:
+    supports_image_seed = True
     def __init__(self, _settings, *, text_model, image_model):
         assert (text_model, image_model) == ("cf_glm_flash", "cf_flux_klein")
         self.count = 0
+        self.shared_prompt = None
 
     async def preflight_pair(self):
         event("quota")
         if scenario == "quota":
             raise ValueError("synthetic blocked quota")
 
-    async def generate_image(self, prompt):
-        assert "кот" in prompt
+    async def generate_image(self, prompt, *, seed=None):
+        assert self.shared_prompt is not None and prompt == self.shared_prompt
+        assert seed == slot_image_seeds("20261217-12")[self.count]
         self.count += 1
         event("generate_image")
         if scenario == "third_image" and self.count == 3:
@@ -65,7 +69,9 @@ class FakeGeneration:
         return b"\x89PNG\r\n\x1a\n" + str(self.count).encode(), "mock"
 
     async def generate_text(self, prompt):
-        assert prompt.count("Нарисованный кот") == 4
+        assert self.shared_prompt is None
+        assert prompt == vk_daily.cat_prompt("20261217-12")
+        self.shared_prompt = prompt
         event("generate_text")
         return ("" if scenario == "empty_caption" else "Четыре кота"), "mock"
 

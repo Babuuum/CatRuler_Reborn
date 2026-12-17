@@ -17,7 +17,7 @@ import httpx
 
 from app.core.services.generation.quota_denial import DefinitiveQuotaDeniedError
 
-from .routes import ROUTES, Route
+from .routes import MAX_IMAGE_SEED, ROUTES, Route
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_RESPONSE_BYTES = 15 * 1024 * 1024
@@ -120,13 +120,25 @@ class ProviderRegistry:
         self._sleep = sleep
 
     async def generate(
-        self, route_key: str, prompt: str, credentials: Credentials
+        self,
+        route_key: str,
+        prompt: str,
+        credentials: Credentials,
+        *,
+        seed: int | None = None,
     ) -> str | Image:
         route = ROUTES.get(route_key)
         if route is None or not route.enabled:
             raise ProviderError("Unknown or disabled route")
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 10000:
             raise ProviderError("Invalid prompt")
+        if seed is not None and (
+            not route.supports_seed
+            or not isinstance(seed, int)
+            or isinstance(seed, bool)
+            or not 1 <= seed <= MAX_IMAGE_SEED
+        ):
+            raise ProviderError("Unsupported image seed")
         if route.provider == "cloudflare" and credentials.account_id is None:
             raise ProviderError("Account identifier required")
         if route.provider == "kandinsky" and self._status_decoder is None:
@@ -142,7 +154,9 @@ class ProviderRegistry:
                 headers={"Authorization": f"Bearer {credentials.token}"},
             ) as client:
                 if route.provider == "cloudflare":
-                    return await self._cloudflare(client, route, prompt, credentials)
+                    return await self._cloudflare(
+                        client, route, prompt, credentials, seed=seed
+                    )
                 if route.provider == "zveno":
                     response = await self._request(
                         client,
@@ -187,17 +201,23 @@ class ProviderRegistry:
             raise ProviderError("Invalid JSON response")
         return value
 
-    async def _cloudflare(self, client, route, prompt, credentials):
+    async def _cloudflare(self, client, route, prompt, credentials, *, seed=None):
         url = (
             "https://api.cloudflare.com/client/v4/accounts/"
             f"{credentials.account_id}/ai/run/{route.model}"
         )
         if route.contract == "multipart-base64":
-            kwargs = {"files": {"prompt": (None, prompt)}}
+            form = {"prompt": (None, prompt)}
+            if seed is not None:
+                form["seed"] = (None, str(seed))
+            kwargs = {"files": form}
         elif route.modality == "text":
             kwargs = {"json": {"messages": [{"role": "user", "content": prompt}]}}
         else:
-            kwargs = {"json": {"prompt": prompt}}
+            payload = {"prompt": prompt}
+            if seed is not None:
+                payload["seed"] = seed
+            kwargs = {"json": payload}
         response = await self._request(
             client, "POST", url, cloudflare_quota=True, **kwargs
         )

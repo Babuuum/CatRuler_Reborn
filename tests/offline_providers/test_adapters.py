@@ -310,3 +310,66 @@ async def test_cloudflare_chat_choices_only_return_final_text(content):
     else:
         with pytest.raises(ProviderError):
             await adapter.generate("cf_glm_flash", "hello", CREDS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["cf_flux_klein", "cf_flux_schnell"])
+async def test_cloudflare_seed_changes_only_explicit_request_field(key):
+    from email import policy
+    from email.parser import BytesParser
+
+    from app.services.catruler_daily import cat_prompt, slot_image_seeds
+
+    prompt = cat_prompt("20261217-12")
+    seeds = slot_image_seeds("20261217-12")
+    payloads = []
+
+    def handle(request):
+        if key == "cf_flux_klein":
+            mime = BytesParser(policy=policy.default).parsebytes(
+                f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode()
+                + request.content
+            )
+            fields = {
+                part.get_param("name", header="content-disposition"): part.get_payload(
+                    decode=True
+                ).decode()
+                for part in mime.iter_parts()
+            }
+            if "seed" in fields:
+                fields["seed"] = int(fields["seed"])
+        else:
+            fields = json.loads(request.content)
+        payloads.append(fields)
+        return httpx.Response(
+            200,
+            json={"success": True, "result": {"image": base64.b64encode(PNG).decode()}},
+        )
+
+    adapter = registry(handle)
+    await adapter.generate(key, prompt, CREDS)
+    for seed in seeds:
+        await adapter.generate(key, prompt, CREDS, seed=seed)
+    assert len(set(seeds)) == 4
+    assert payloads == [
+        {"prompt": prompt},
+        *[{"prompt": prompt, "seed": value} for value in seeds],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key,seed",
+    [
+        ("cf_glm_flash", 1),
+        ("kandinsky_k6", 1),
+        ("cf_flux_klein", True),
+        ("cf_flux_schnell", 2**31),
+    ],
+)
+async def test_seed_rejection_precedes_external_request(key, seed):
+    def unexpected(_):
+        pytest.fail("invalid seed must never dispatch")
+
+    with pytest.raises(ProviderError, match="Unsupported image seed"):
+        await registry(unexpected).generate(key, "cat", CREDS, seed=seed)

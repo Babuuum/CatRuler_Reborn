@@ -1,6 +1,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from unittest.mock import Mock
 from urllib.parse import parse_qs
 from uuid import uuid4
 
@@ -8,12 +9,14 @@ import httpx
 import pytest
 
 from app.core.services.posters import poster
+from app.services import catruler_daily as daily
 from app.services.catruler_daily import (
-    cat_prompts,
+    cat_prompt,
     claim_slot,
     moscow_slot,
     publish_slot,
     slot_guid,
+    slot_image_seeds,
 )
 from tests.environment import configure_test_settings
 
@@ -37,11 +40,10 @@ def test_moscow_schedule(hour, minute, local):
     assert moscow_slot(instant) == (f"20261217-{local}" if local else None)
 
 
-def test_four_distinct_reproducible_original_prompts():
-    prompts = cat_prompts(SLOT)
-    assert len(prompts) == len(set(prompts)) == 4
-    assert prompts == cat_prompts(SLOT)
-    assert all("кот" in p for p in prompts)
+def test_one_reproducible_shared_prompt_with_role_and_style():
+    prompt = cat_prompt(SLOT)
+    assert isinstance(prompt, str) and prompt == cat_prompt(SLOT)
+    assert "кот" in prompt and "короткую подпись на русском" in prompt
 
 
 def test_slot_claim_is_atomic(tmp_path):
@@ -53,25 +55,29 @@ def test_slot_claim_is_atomic(tmp_path):
 
 
 class FakeGenerator:
-    def __init__(self, *, repeat=False):
+    def __init__(self, *, repeat=False, seeded=False):
         self.events = []
         self.repeat = repeat
+        self.supports_image_seed = seeded
+        self.seeds = []
 
     async def preflight_pair(self):
         self.events.append("quota")
 
-    async def generate_image(self, prompt):
-        self.events.append(prompt)
-        return PNG + (b"same" if self.repeat else prompt.encode()), "mock"
+    async def generate_image(self, prompt, *, seed=None):
+        self.events.append(("image", prompt))
+        self.seeds.append(seed)
+        return PNG + (b"same" if self.repeat else bytes([len(self.events)])), "mock"
 
     async def generate_text(self, prompt):
-        assert all(p in prompt for p in cat_prompts(SLOT))
-        self.events.append("caption")
+        self.events.append(("caption", prompt))
         return "Тестовая подпись", "mock"
 
 
-def test_full_slot_only_publishes_one_gallery_and_never_repeats(tmp_path):
-    core = FakeGenerator()
+def test_full_slot_only_publishes_one_gallery_and_never_repeats(tmp_path, monkeypatch):
+    core = FakeGenerator(seeded=True)
+    build_prompt = Mock(wraps=cat_prompt)
+    monkeypatch.setattr(daily, "cat_prompt", build_prompt)
     target = poster.Platform("vk", "123", GROUP, TOK)
     channel = uuid4()
     posted = []
@@ -92,8 +98,15 @@ def test_full_slot_only_publishes_one_gallery_and_never_repeats(tmp_path):
     )
     assert first["status"] == "published"
     assert second["status"] == "slot_already_claimed"
-    assert core.events == ["quota", "caption", *cat_prompts(SLOT)]
+    assert core.events == [
+        "quota",
+        ("caption", cat_prompt(SLOT)),
+        *[("image", cat_prompt(SLOT))] * 4,
+    ]
     assert posted == [("Тестовая подпись", 4, slot_guid(channel, SLOT))]
+    build_prompt.assert_called_once_with(SLOT)
+    assert tuple(core.seeds) == slot_image_seeds(SLOT)
+    assert len(set(core.seeds)) == 4
 
 
 def test_missing_token_and_duplicate_images_never_publish(tmp_path):
@@ -112,7 +125,11 @@ def test_missing_token_and_duplicate_images_never_publish(tmp_path):
         publish_slot(SLOT, uuid4(), tmp_path, gen, target, adapter_factory=forbidden)
     )
     assert res["status"] == "invalid_or_duplicate_photo"
-    assert gen.events == ["quota", "caption", *cat_prompts(SLOT)[:2]]
+    assert gen.events == [
+        "quota",
+        ("caption", cat_prompt(SLOT)),
+        *[("image", cat_prompt(SLOT))] * 2,
+    ]
 
 
 @pytest.mark.parametrize(

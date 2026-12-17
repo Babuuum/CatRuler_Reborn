@@ -1,6 +1,6 @@
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 from uuid import uuid4
 
 import pytest
@@ -12,6 +12,7 @@ from app.services import catruler_daily as daily
 
 def candidate(key, pool, images=()):
     gen = SimpleNamespace(
+        supports_image_seed=True,
         provider_status=AsyncMock(
             return_value=SimpleNamespace(allowed=True, status="available")
         ),
@@ -58,8 +59,14 @@ async def test_third_rank_regenerates_whole_gallery_once(monkeypatch, tmp_path):
         "caption",
         (b"\x01", b"\x02", b"\x03", b"\x04"),
     )
-    text.generator.generate_text.assert_awaited_once()
+    shared_prompt = daily.cat_prompt("20261217-12")
+    text.generator.generate_text.assert_awaited_once_with(shared_prompt)
+    seeds = daily.slot_image_seeds("20261217-12")
+    assert len(set(seeds)) == 4
+    calls = [call(shared_prompt, seed=seed) for seed in seeds]
+    assert a.generator.generate_image.await_args_list == calls[:2]
     b.generator.generate_image.assert_not_awaited()
+    assert c.generator.generate_image.await_args_list == calls
 
 
 @pytest.mark.asyncio

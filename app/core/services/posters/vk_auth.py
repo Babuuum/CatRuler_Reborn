@@ -18,7 +18,6 @@ from app.core.utils.crypto import decrypt, encrypt
 
 OAUTH_HOSTS = {"oauth.vk.com", "oauth.vk.ru"}
 CALLBACK = "https://oauth.vk.com/blank.html"
-API = "https://api.vk.com/method/"
 VERSION = "5.199"
 MAX_TTL = 86_400
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._-]{20,1024}\Z")
@@ -102,11 +101,20 @@ def trusted_upload_url(value: object) -> bool:
 
 
 def verify_photo_rights(
-    client: httpx.Client, token: str, user_id: str, group_id: str
+    client: httpx.Client,
+    token: str,
+    user_id: str,
+    group_id: str,
+    *,
+    api_domain: str = "api.vk.com",
 ) -> None:
+    if api_domain not in {"api.vk.com", "api.vk.ru"}:
+        raise VKAuthError("Unsupported VK API domain")
+
     def call(method: str, **params: str):
         response = client.post(
-            API + method, data={"v": VERSION, "access_token": token, **params}
+            f"https://{api_domain}/method/{method}",
+            data={"v": VERSION, "access_token": token, **params},
         )
         if response.status_code != 200:
             raise VKAuthError(f"{method}: HTTP {response.status_code}")

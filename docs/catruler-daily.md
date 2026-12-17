@@ -1,12 +1,22 @@
 # Experimental daily CatRuler pipeline
 
 One post contains four separate cat images and one Russian caption. The prompt
-generator combines roles and styles from the first CatRuler. The operator
+generator picks one role and style per slot from the first CatRuler. The
+exact same prompt is sent first to the caption model, then to each of the
+four image requests. The caption is not fed back into the image requests. A
+repeated or invalid image still stops the slot without publication.
+Cloudflare [Klein](https://developers.cloudflare.com/changelog/post/2026-01-15-flux-2-klein-4b-workers-ai/)
+and [Schnell](https://developers.cloudflare.com/workers-ai/models/flux-1-schnell/)
+receive four distinct deterministic seeds as separate request fields
+(multipart and JSON respectively). The prompt string itself is unchanged.
+Other routes do not receive an undocumented seed and may return cached
+duplicates; the slot is then stopped. The byte-level check does not promise
+perceptually different compositions. The operator
 chooses an image model and a text model; there is no fallback to a paid or
 different model. Both models must be enabled in the DB and allowed by existing
 free-only policy. The job is for one operator-owned channel in Reborn.
 
-- `python -m tools.vk_daily --dry-run` previews four prompts without network,
+- `python -m tools.vk_daily --dry-run` previews the one shared prompt and planned image count without network,
   database, credentials, or posting.
 - Use the user-crontab template `deploy/catruler-daily/crontab.example`, **not
   installed or active**. The line uses a one-minute cron tick so it works
@@ -35,5 +45,7 @@ Do not enable the live cron entry until automatic renewal with the required
 `photos` permissions has been proven for this app. The confirmed
 `response_type=token` flow returns only a short-lived access token and has no
 refresh-token contract. No automatic replay of browser logins, passwords,
-cookies, or confirmations is implemented. An official, app-authorized
-refreshable grant is a separate release requirement.
+cookies, or confirmations is implemented. The separate
+[VK ID refresh implementation](vk-id-refresh.md) is opt-in and has only
+offline verification so far: this application's refreshable `photos`
+capability still needs independent confirmation before live scheduling.

@@ -14,12 +14,14 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from app.core.services.generation.post_generator import FreeOnlyDenied
+from app.core.services.generation.provider_foundation.routes import MAX_IMAGE_SEED
 from app.core.services.generation.quota_denial import DefinitiveQuotaDeniedError
 from app.core.services.posters.poster import Platform, VKAdapter, valid_vk_image
 from app.services.catruler_prompts import ROLES, STYLES, render_cat_prompt
 
 MOSCOW = ZoneInfo("Europe/Moscow")
 HOURS = (12, 16, 20)
+IMAGE_COUNT = 4
 
 
 def moscow_slot(now: datetime) -> str | None:
@@ -31,11 +33,28 @@ def moscow_slot(now: datetime) -> str | None:
     return local.strftime("%Y%m%d-%H")
 
 
-def cat_prompts(slot: str) -> tuple[str, ...]:
-    # The original CatRuler combined a cat role and a visual style.
+def cat_prompt(slot: str) -> str:
+    # Choose one stable role and style per slot, not a new prompt per modality.
     seed = int.from_bytes(hashlib.sha256(slot.encode()).digest()[:8], "big")
-    options = random.Random(seed).sample(list(itertools.product(ROLES, STYLES)), 4)
-    return tuple(render_cat_prompt(role, style) for role, style in options)
+    role, style = random.Random(seed).choice(tuple(itertools.product(ROLES, STYLES)))
+    return (
+        render_cat_prompt(role, style)
+        + " Если ответ текстовый, дай только одну короткую подпись на русском, "
+        "без ссылок, разметки и пояснений."
+    )
+
+
+def slot_image_seeds(slot: str) -> tuple[int, ...]:
+    seed = int.from_bytes(
+        hashlib.sha256(f"catruler:image:{slot}".encode()).digest()[:8], "big"
+    )
+    return tuple(random.Random(seed).sample(range(1, MAX_IMAGE_SEED + 1), IMAGE_COUNT))
+
+
+async def _generate_slot_image(generator, prompt, seed):
+    if getattr(generator, "supports_image_seed", False) is True:
+        return await generator.generate_image(prompt, seed=seed)
+    return await generator.generate_image(prompt)
 
 
 def slot_guid(channel: UUID, slot: str) -> str:
@@ -107,15 +126,7 @@ _PROVEN_LOCAL_DENIALS = {
 }
 
 
-def _caption_prompt(prompts):
-    return (
-        "Напиши одну короткую подпись на русском к посту ВК из этих четырёх "
-        "иллюстраций. Не добавляй ссылки, markdown, кавычки и пояснения.\n"
-        + "\n".join(prompts)
-    )
-
-
-async def _ranked_content(chains, admit, prompts):
+async def _ranked_content(chains, admit, prompt, seeds):
     blocked_pools = set()
 
     def pool_allowed(candidate):
@@ -169,12 +180,12 @@ async def _ranked_content(chains, admit, prompts):
             try:
                 if kind == "text":
                     await admit(kind, candidate.key)
-                    text, _ = await generator.generate_text(_caption_prompt(prompts))
+                    text, _ = await generator.generate_text(prompt)
                     return text
                 images = []
-                for prompt in prompts:
+                for seed in seeds:
                     await admit(kind, candidate.key)
-                    image, _ = await generator.generate_image(prompt)
+                    image, _ = await _generate_slot_image(generator, prompt, seed)
                     if not valid_vk_image(image) or image in images:
                         return None
                     images.append(image)
@@ -223,12 +234,13 @@ async def publish_slot(
     if not claim_slot(state_dir, guid):
         return {"status": "slot_already_claimed"}
 
-    prompts = cat_prompts(slot)
+    prompt = cat_prompt(slot)
+    seeds = slot_image_seeds(slot)
     try:
         async with asyncio.timeout_at(deadline):
             if ranked_chains is not None:
                 try:
-                    content = await _ranked_content(ranked_chains, admit, prompts)
+                    content = await _ranked_content(ranked_chains, admit, prompt, seeds)
                 except RankedVerificationError:
                     return {"status": "ranked_route_verification_unknown"}
                 except RankedUnavailableError:
@@ -238,13 +250,13 @@ async def publish_slot(
                 caption, images = content
             else:
                 await generator.preflight_pair()
-                text, _ = await generator.generate_text(_caption_prompt(prompts))
+                text, _ = await generator.generate_text(prompt)
                 caption = text.strip() if isinstance(text, str) else ""
                 if not caption or len(caption) > 400:
                     return {"status": "invalid_caption"}
                 images = []
-                for prompt in prompts:
-                    image, _ = await generator.generate_image(prompt)
+                for seed in seeds:
+                    image, _ = await _generate_slot_image(generator, prompt, seed)
                     if not valid_vk_image(image) or image in images:
                         return {"status": "invalid_or_duplicate_photo"}
                     images.append(image)

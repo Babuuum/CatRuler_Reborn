@@ -258,3 +258,45 @@ def test_settings_new_secrets_empty_and_redacted():
     )
     assert "synthetic-private-sentinel" not in repr(settings)
     assert "synthetic-private-sentinel" not in settings.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_postgenerator_forwards_klein_seed_without_changing_prompt(monkeypatch):
+    payloads = []
+
+    def respond(request):
+        payloads.append(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": {
+                    "image": base64.b64encode(b"\x89PNG\r\n\x1a\nmock").decode()
+                },
+            },
+        )
+
+    generator = PostGenerator(SETTINGS, image_model="cf_flux_klein")
+    unsupported = PostGenerator(SETTINGS, image_model="pollen_flux")
+    assert generator.supports_image_seed and not unsupported.supports_image_seed
+    with pytest.raises(ValueError, match="Unsupported image seed"):
+        await unsupported.generate_image("same prompt", seed=42)
+    with pytest.raises(FreeOnlyDenied):
+        await generator.generate_image("same prompt", seed=42)
+    monkeypatch.setattr(
+        generator._foundation_policy,
+        "status",
+        lambda _: FreeStatus("available", "synthetic"),
+    )
+    monkeypatch.setattr(generator._foundation_policy, "authorize", AsyncMock())
+    monkeypatch.setattr(
+        httpx, "AsyncHTTPTransport", lambda **_: httpx.MockTransport(respond)
+    )
+    await generator.generate_image("same prompt", seed=42)
+    await generator.generate_image("same prompt")
+    seeded, ordinary = payloads
+    assert b'name="seed"\r\n\r\n42\r\n' in seeded
+    assert b'name="seed"' not in ordinary
+    assert all(
+        b'name="prompt"\r\n\r\nsame prompt\r\n' in payload for payload in payloads
+    )

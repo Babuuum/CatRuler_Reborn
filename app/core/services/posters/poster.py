@@ -18,6 +18,7 @@ class Platform:
     channel_id: str
     token: str = field(repr=False)
     photo_token: str | None = field(default=None, repr=False)
+    vk_id_photo_api: bool = False
 
 
 @dataclass
@@ -260,6 +261,11 @@ class VKAdapter(BaseAdapter):
         client: httpx.AsyncClient,
         image_bytes: bytes,
     ) -> str | None:
+        base = (
+            "https://api.vk.ru/method/{method}"
+            if self.platform.vk_id_photo_api
+            else self.BASE
+        )
         params = {
             "access_token": self.platform.photo_token,
             "v": self.VERSION,
@@ -267,7 +273,7 @@ class VKAdapter(BaseAdapter):
         }
         try:
             response = await client.post(
-                self.BASE.format(method="photos.getWallUploadServer"),
+                base.format(method="photos.getWallUploadServer"),
                 data=params,
             )
             response.raise_for_status()
@@ -287,7 +293,7 @@ class VKAdapter(BaseAdapter):
             if uploaded["photo"] == "[]":
                 return None
             save_response = await client.post(
-                self.BASE.format(method="photos.saveWallPhoto"),
+                base.format(method="photos.saveWallPhoto"),
                 data={
                     **params,
                     **{key: uploaded[key] for key in ("photo", "server", "hash")},

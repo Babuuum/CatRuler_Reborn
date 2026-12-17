@@ -15,12 +15,14 @@ from app.core.logging import setup_logging
 from app.core.services.generation.post_generator import PostGenerator
 from app.core.services.posters.poster import Platform
 from app.core.services.posters.vk_auth import load_grant
+from app.core.services.posters.vk_id_refresh import renewable_photo_token
 from app.core.settings import get_settings
 from app.repositories import channel_repo
 from app.services.catruler_daily import (
+    IMAGE_COUNT,
     LocalModelDisabledError,
     RankedCandidate,
-    cat_prompts,
+    cat_prompt,
     moscow_slot,
     publish_slot,
 )
@@ -96,12 +98,29 @@ async def run(slot: str) -> dict:
                 or channel.vk_config.group_id != settings.CATRULER_DAILY_GROUP_ID
             ):
                 return {"status": "channel_not_authorized"}
-            photo_token = load_grant(
-                settings.VK_PHOTO_AUTH_FILE,
-                channel_id,
-                channel.vk_config.group_id,
-                min_valid_seconds=15 * 60,
-            )
+            if settings.VK_ID_REFRESH_ENABLED:
+                if (
+                    not settings.VK_ID_REFRESH_FILE
+                    or Path(settings.VK_ID_REFRESH_FILE).resolve()
+                    == Path(settings.VK_PHOTO_AUTH_FILE).resolve()
+                ):
+                    return {"status": "vk_authorization_required"}
+                photo_token = await asyncio.to_thread(
+                    renewable_photo_token,
+                    settings.VK_ID_REFRESH_FILE,
+                    channel_id,
+                    channel.vk_config.group_id,
+                    client_id=settings.VK_ID_REFRESH_CLIENT_ID,
+                    redirect_uri=settings.VK_ID_REFRESH_REDIRECT_URI,
+                    user_id=settings.VK_ID_REFRESH_USER_ID,
+                )
+            else:
+                photo_token = load_grant(
+                    settings.VK_PHOTO_AUTH_FILE,
+                    channel_id,
+                    channel.vk_config.group_id,
+                    min_valid_seconds=15 * 60,
+                )
             if not photo_token:
                 return {"status": "vk_authorization_required"}
             priorities = await get_model_priorities(db, channel_id)
@@ -139,6 +158,7 @@ async def run(slot: str) -> dict:
                 channel.vk_config.group_id,
                 channel.vk_config.community_token,
                 photo_token,
+                vk_id_photo_api=settings.VK_ID_REFRESH_ENABLED,
             )
         return await publish_slot(
             slot,
@@ -166,7 +186,8 @@ def main() -> int:
             result = {
                 "status": "dry_run",
                 "scheduled_slot": slot,
-                "example_prompts": cat_prompts(slot or "preview"),
+                "example_prompt": cat_prompt(slot or "preview"),
+                "planned_images": IMAGE_COUNT,
             }
         elif slot is None:
             result = {"status": "outside_schedule"}

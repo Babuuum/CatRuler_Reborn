@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from types import MappingProxyType
 
+MAX_IMAGE_SEED = (1 << 31) - 1
+
 
 @dataclass(frozen=True)
 class Route:
@@ -12,6 +14,7 @@ class Route:
     modality: str
     contract: str
     enabled: bool = True
+    supports_seed: bool = False
 
     @property
     def quota_scope(self) -> str:
@@ -32,6 +35,7 @@ ROUTES = MappingProxyType(
                 "@cf/black-forest-labs/flux-2-klein-4b",
                 "image",
                 "multipart-base64",
+                supports_seed=True,
             ),
             Route(
                 "cf_flux_schnell",
@@ -39,6 +43,7 @@ ROUTES = MappingProxyType(
                 "@cf/black-forest-labs/flux-1-schnell",
                 "image",
                 "json-base64",
+                supports_seed=True,
             ),
             Route(
                 "cf_glm_flash",

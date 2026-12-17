@@ -30,7 +30,7 @@ from app.core.db.models.models import Channel, PlatformEnum, User, VKChannelConf
 from app.core.services.generation.free_only import FreeOnlyGuard, FreeStatus
 from app.core.services.generation.post_generator import PostGenerator, ProviderError
 from app.core.services.posters.vk_auth import write_grant
-from app.services.catruler_daily import cat_prompts, slot_guid
+from app.services.catruler_daily import cat_prompt, slot_guid
 from app.services.model_availability_service import set_global_override
 from tests.environment import configure_test_settings
 from tools import vk_daily
@@ -130,13 +130,14 @@ async def daily(db_engine, tmp_path, monkeypatch):
         )
 
     async def image(generator, prompt, config, client):
+        index = sum(kind == "image" for kind, _ in events)
         events.append(("image", prompt))
-        if scenario["image_failure"] and prompt == cat_prompts(SLOT)[2]:
+        if scenario["image_failure"] and index == 2:
             raise ProviderError("pollen", "synthetic_third_image_failure")
-        return IMAGES[cat_prompts(SLOT).index(prompt)]
+        return IMAGES[index]
 
     async def text(generator, prompt, config, client):
-        assert all(p in prompt for p in cat_prompts(SLOT))
+        assert prompt == cat_prompt(SLOT)
         events.append(("caption", prompt))
         return CAPTION
 
@@ -216,9 +217,9 @@ def test_first_slot_and_rerun(daily, capsys, outcome):
         assert result["post_id"] == "99"
         assert result["post_url"] == "https://vk.com/wall-123_99"
     assert events[:2] == [("quota", "open_router"), ("quota", "pollen")]
-    assert [value for kind, value in events if kind == "image"] == list(
-        cat_prompts(SLOT)
-    )
+    assert [value for kind, value in events if kind == "image"] == [
+        cat_prompt(SLOT)
+    ] * 4
     assert [kind for kind, _ in events if kind != "quota"] == [
         "caption",
         "image",
@@ -271,9 +272,9 @@ def test_third_image_failure_stops_before_vk_and_does_not_repeat_caption(daily, 
     scenario["image_failure"] = True
     result = invoke(capsys, "pipeline_failed", 1)
     assert result["reason"] == "ProviderError"
-    assert [value for kind, value in events if kind == "image"] == list(
-        cat_prompts(SLOT)[:3]
-    )
+    assert [value for kind, value in events if kind == "image"] == [
+        cat_prompt(SLOT)
+    ] * 3
     assert [kind for kind, _ in events if kind != "quota"] == [
         "caption",
         "image",

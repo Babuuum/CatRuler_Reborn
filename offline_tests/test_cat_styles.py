@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from app.services.catruler_daily import cat_prompts
+from app.services.catruler_daily import cat_prompt
 from app.services.catruler_prompts import STYLES
 from tools.functional.cat_styles import SCENE_ONLY, main, plan, render_report
 
@@ -76,12 +76,9 @@ def test_rejects_non_image_models_without_creating_output(tmp_path, model):
     assert not output.exists()
 
 
-def test_daily_output_is_unchanged():
-    assert cat_prompts("20261216-12") == (
-        "Нарисованный кот самурай, в стиле киберпанка. Один кот в кадре, без текста и логотипов.",
-        "Нарисованный кот инженер, в стиле Нихонга. Один кот в кадре, без текста и логотипов.",
-        "Нарисованный кот самурай, в стиле аниме. Один кот в кадре, без текста и логотипов.",
-        "Нарисованный кот лучник, в стиле аниме. Один кот в кадре, без текста и логотипов.",
+def test_daily_keeps_first_legacy_cat_role_and_style():
+    assert cat_prompt("20261216-12").startswith(
+        "Нарисованный кот самурай, в стиле киберпанка. Один кот в кадре, без текста и логотипов."
     )
 
 
