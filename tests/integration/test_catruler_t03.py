@@ -219,8 +219,12 @@ def test_first_slot_and_rerun(daily, capsys, outcome):
     assert [value for kind, value in events if kind == "image"] == list(
         cat_prompts(SLOT)
     )
-    assert [kind for kind, _ in events if kind != "quota"] == ["image"] * 4 + [
-        "caption"
+    assert [kind for kind, _ in events if kind != "quota"] == [
+        "caption",
+        "image",
+        "image",
+        "image",
+        "image",
     ]
     count = 3 if outcome == "third_photo" else 4
     assert requests == [
@@ -262,7 +266,7 @@ def test_disallowed_quota_stops_before_inference_and_rerun_is_safe(daily, capsys
     assert events == before and not requests
 
 
-def test_third_generation_failure_stops_before_caption_or_vk(daily, capsys):
+def test_third_image_failure_stops_before_vk_and_does_not_repeat_caption(daily, capsys):
     _, _, _, events, requests, scenario, _ = daily
     scenario["image_failure"] = True
     result = invoke(capsys, "pipeline_failed", 1)
@@ -270,7 +274,12 @@ def test_third_generation_failure_stops_before_caption_or_vk(daily, capsys):
     assert [value for kind, value in events if kind == "image"] == list(
         cat_prompts(SLOT)[:3]
     )
-    assert not any(kind == "caption" for kind, _ in events)
+    assert [kind for kind, _ in events if kind != "quota"] == [
+        "caption",
+        "image",
+        "image",
+        "image",
+    ]
     assert not requests
     before = events.copy()
     invoke(capsys, "slot_already_claimed", 0)
