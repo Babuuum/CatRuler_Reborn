@@ -2,6 +2,8 @@ from cryptography.fernet import Fernet
 from pydantic import Field, computed_field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.catruler_models import CATRULER_DEFAULT_TEXT_MODEL
+
 
 class Settings(BaseSettings):
     # PROJECT
@@ -60,7 +62,7 @@ class Settings(BaseSettings):
     CATRULER_DAILY_CHANNEL_ID: str = ""
     CATRULER_DAILY_GROUP_ID: str = ""
     CATRULER_DAILY_IMAGE_MODEL: str = "cf_flux_klein"
-    CATRULER_DAILY_TEXT_MODEL: str = ""
+    CATRULER_DAILY_TEXT_MODEL: str = CATRULER_DEFAULT_TEXT_MODEL
 
     # CRYPTO
     ENCRYPTION_KEY: str

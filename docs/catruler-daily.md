@@ -17,9 +17,12 @@ free-only policy. The job is for one operator-owned channel in Reborn.
   Missed slots are not caught up. Do not copy the example to /etc/crontab.
 - Settings `CATRULER_DAILY_OWNER_ID`, `CATRULER_DAILY_CHANNEL_ID`, and
   `CATRULER_DAILY_GROUP_ID` must match one active VK channel in the database.
-  Set `CATRULER_DAILY_TEXT_MODEL` and `CATRULER_DAILY_STATE_DIR`. The default image
-  model is `cf_flux_klein` unless explicitly overridden or a channel priority
-  list is configured. The availability and free-only checks still apply.
+  Set `CATRULER_DAILY_STATE_DIR`. The CatRuler-only defaults are image
+  `cf_flux_klein` and caption `cf_glm_flash` unless explicitly overridden
+  by environment settings or a non-empty channel priority list for that type.
+  An existing empty `CATRULER_DAILY_TEXT_MODEL` override remains empty; remove
+  it or set the intended model. The availability and free-only checks still
+  apply. [Caption preferences](catruler-model-priority.md) do not install a fallback.
   The app uses that channel's community key for
   the wall and the encrypted user grant from [VK photo authorization](vk-photo-authorization.md)
   for photos. A missing or expiring photo grant blocks generation as well as posting.
