@@ -2,8 +2,7 @@
 
 Disabled by default (`VK_ID_REFRESH_ENABLED=false`). The legacy operator flow
 is unchanged; its `response_type=token` response cannot be upgraded to a
-renewable grant. This code does not perform authorization-code exchange or
-obtain initial consent. Access to `photos` with renewable VK ID for the
+renewable grant. The owner must give initial consent; the enrollment CLI below exchanges its authorization code. Access to `photos` with renewable VK ID for the
 existing app has not been verified. Do not enable cron on this basis.
 
 The local importer below writes a Fernet-encrypted JSON
@@ -24,6 +23,21 @@ photo upload permission before handing a token to the generator. If rotation
 cannot be confirmed, it fails closed and requires a newly authorized grant,
 with no legacy fallback. A separate lock and atomic, durable invalidation
 before the refresh request prevent repeating an uncertain rotation.
+
+## Owner enrollment (preferred)
+
+First configure a registered HTTPS callback with no query or fragment for the
+VK ID app. Use a private, already approved callback endpoint suitable for this
+authorization flow, not a third-party redirect. As the deployment user run
+`python -m tools.vk_id_enroll`. Open the printed consent URL yourself; after
+consent paste the complete configured callback URL with query into the hidden
+prompt of the same process, never into chat.
+
+The command uses PKCE S256 and one authorization-code exchange. It requires a
+matching callback, state, configured VK user and a returned `photos` scope;
+it then tests read-only photo upload permission before saving. It does not
+upload photos, post or enable cron. If the app denies or strips `photos`, stop:
+this app has not passed the VK gate. Do not retry the same authorization code.
 
 ## Local import
 
