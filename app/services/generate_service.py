@@ -24,6 +24,7 @@ from app.core.services.generation.post_generator import (
 from app.core.services.generation.quota_visibility import QuotaObservation
 from app.core.settings import get_settings
 from app.repositories import asset_repo, channel_repo, quota_reservation_repo, user_repo
+from app.repositories.model_usage_repo import ModelRoute
 from app.schemas.generate import (
     FreeOnlyFailure,
     GenerateImageResponse,
@@ -133,19 +134,52 @@ async def _build_generator(
         )
 
     keys = {"text": text_model_key, "image": image_model_key}
+    models = {kind: keys[kind] for kind in kinds}
+    try:
+        await model_availability_service.ensure_enabled(db, models)
+    except HTTPException as exc:
+        await _record_initial_availability_failure(db, models, exc)
+        raise
+
     generator = PostGenerator(
         get_settings(), text_model=text_model_key, image_model=image_model_key
     )
     usage = ModelUsage.from_session(db)
     if usage is not None:
         generator.usage = usage
-    await ensure_generation_models(db, generator, {kind: keys[kind] for kind in kinds})
 
     async def retry_admission(kind, key):
         await ensure_generation_models(db, generator, {kind: key})
 
     generator.retry_admission = retry_admission
     return generator
+
+
+async def _record_initial_availability_failure(db, models, exc):
+    """Reuse the blocker taxonomy without constructing a generator on denial."""
+    settings = SimpleNamespace(
+        OPEN_ROUTER_API_KEY="", HUGGING_FACE_API_KEY="", POLLEN_API_KEY=""
+    )
+
+    async def record_blocker(reason, *, key, image=False):
+        kind = "image" if image else "text"
+        builder = build_image_registry if image else build_text_registry
+        config = builder(settings).get(key)
+        if config is not None:
+            await usage.blocked(
+                ModelRoute(kind, key, config.provider, config.model), reason
+            )
+
+    try:
+        usage = ModelUsage.from_session(db)
+        if usage is None:
+            return
+        await record_availability_failure(
+            SimpleNamespace(usage=usage, record_blocker=record_blocker), models, exc
+        )
+    except Exception:
+        # Diagnostic failure must not mask the original fail-closed response.
+        logger.warning("model_availability_analytics_unavailable")
 
 
 async def ensure_generation_models(db, generator, models):

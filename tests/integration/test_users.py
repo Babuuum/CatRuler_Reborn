@@ -132,7 +132,7 @@ async def test_get_models_returns_available_model_keys(client):
     assert response.status_code == 200
     assert response.json() == {
         "text_model_keys": ["or_gemma4_free"],
-        "image_model_keys": [],
+        "image_model_keys": ["pollen_flux"],
     }
 
 

@@ -60,7 +60,7 @@ def test_migration_matches_model_and_only_creates_override_table(monkeypatch):
                         revisions.add(ast.literal_eval(node.value))
                     if isinstance(target, ast.Name) and target.id == "down_revision":
                         parents.add(ast.literal_eval(node.value))
-    assert revisions - parents == {"a2c7d91e640b"}
+    assert revisions - parents == {"d61121e2c38a"}
 
 
 @pytest.mark.asyncio
