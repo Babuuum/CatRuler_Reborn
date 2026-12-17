@@ -1,0 +1,36 @@
+# Experimental daily CatRuler pipeline
+
+One post contains four separate cat images and one Russian caption. The prompt
+generator combines roles and styles from the first CatRuler. The operator
+chooses an image model and a text model; there is no fallback to a paid or
+different model. Both models must be enabled in the DB and allowed by existing
+free-only policy. The job is for one operator-owned channel in Reborn.
+
+- `python -m tools.vk_daily --dry-run` previews four prompts without network,
+  database, credentials, or posting.
+- Use the user-crontab template `deploy/catruler-daily/crontab.example`, **not
+  installed or active**. The line uses a one-minute cron tick so it works
+  without assuming the cron daemon supports `CRON_TZ` or runs in Moscow time.
+  The shell wrapper reads Europe/Moscow time and starts Python only at 12:00,
+  16:00, and 20:00. Adjust the checkout path, ensure it has its own `.venv`,
+  and keep the state directory persistent and private (not /tmp and not Git).
+  Missed slots are not caught up. Do not copy the example to /etc/crontab.
+- Settings `CATRULER_DAILY_OWNER_ID`, `CATRULER_DAILY_CHANNEL_ID`, and
+  `CATRULER_DAILY_GROUP_ID` must match one active VK channel in the database.
+  Set `CATRULER_DAILY_TEXT_MODEL` and `CATRULER_DAILY_STATE_DIR`. The default image
+  model is `cf_flux_klein` unless explicitly overridden or a channel priority
+  list is configured. The availability and free-only checks still apply.
+  The app uses that channel's community key for
+  the wall and the encrypted user grant from [VK photo authorization](vk-photo-authorization.md)
+  for photos. A missing or expiring photo grant blocks generation as well as posting.
+- A claimed slot is never automatically retried, even after a crash. A VK
+  request with unknown outcome needs manual reconciliation; do not remove a
+  slot marker while the result is unknown. Upload failures can leave
+  unattached media; no automatic deletion is performed.
+
+Do not enable the live cron entry until automatic renewal with the required
+`photos` permissions has been proven for this app. The confirmed
+`response_type=token` flow returns only a short-lived access token and has no
+refresh-token contract. No automatic replay of browser logins, passwords,
+cookies, or confirmations is implemented. An official, app-authorized
+refreshable grant is a separate release requirement.

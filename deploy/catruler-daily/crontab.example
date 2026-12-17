@@ -1,0 +1,3 @@
+# User crontab (crontab -e), not /etc/crontab. Adjust checkout path if needed.
+# Leave disabled until the renewable VK grant and the free batch are verified.
+# * * * * * /bin/sh "$HOME/catruler-worker/deploy/catruler-daily/run-cron.sh"
