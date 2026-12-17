@@ -1,5 +1,5 @@
 from cryptography.fernet import Fernet
-from pydantic import computed_field, field_validator
+from pydantic import Field, computed_field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -38,11 +38,29 @@ class Settings(BaseSettings):
     HUGGING_FACE_API_KEY: str = ""
     POLLEN_API_KEY: str = ""
 
+    # Provider foundation: credentials alone never authorize paid/free dispatch.
+    CLOUDFLARE_API_TOKEN: str = Field(default="", repr=False, exclude=True)
+    CLOUDFLARE_ACCOUNT_ID: str = Field(default="", repr=False, exclude=True)
+    KANDINSKY_LAB_API_KEY: str = Field(default="", repr=False, exclude=True)
+    ZVENOAI_API_KEY: str = Field(default="", repr=False, exclude=True)
+
+    GEMINI_API_KEY: str = Field(default="", repr=False, exclude=True)
+    GIGACHAT_AUTH_KEY: str = Field(default="", repr=False, exclude=True)
+    GIGACHAT_OAUTH_SCOPE: str | None = None
+
     # YANDEX_STORAGE
     YANDEX_ACCESS_KEY: str = ""
     YANDEX_SECRET_KEY: str = ""
     YANDEX_BUCKET_NAME: str = ""
     PUBLISH_REQUEST_TIMEOUT: float = 60.0
+    VK_PHOTO_AUTH_FILE: str = ""
+    CATRULER_DAILY_ENABLED: bool = False
+    CATRULER_DAILY_STATE_DIR: str = ""
+    CATRULER_DAILY_OWNER_ID: str = ""
+    CATRULER_DAILY_CHANNEL_ID: str = ""
+    CATRULER_DAILY_GROUP_ID: str = ""
+    CATRULER_DAILY_IMAGE_MODEL: str = "cf_flux_klein"
+    CATRULER_DAILY_TEXT_MODEL: str = ""
 
     # CRYPTO
     ENCRYPTION_KEY: str

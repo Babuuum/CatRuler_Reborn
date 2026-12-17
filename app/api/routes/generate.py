@@ -11,6 +11,7 @@ from app.schemas.generate import (
     GenerateTextImageResponse,
     GenerateTextRequest,
     GenerateTextResponse,
+    ProviderStatusResponse,
 )
 from app.services import generate_service
 
@@ -58,3 +59,11 @@ async def generate_text_image(
         image_prompt=data.image_prompt,
         channel_id=data.channel_id,
     )
+
+
+@router.get("/provider-status", response_model=ProviderStatusResponse)
+async def provider_status(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ProviderStatusResponse:
+    return await generate_service.provider_status(db=db, user_id=current_user.id)

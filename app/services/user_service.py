@@ -15,6 +15,7 @@ from app.core.limits import (
 from app.core.logger import get_logger
 from app.repositories import channel_repo, post_repo, usage_log_repo, user_repo
 from app.schemas.user import UserResponse, UserStats, UserUpdate
+from app.services import model_availability_service
 
 logger = get_logger(__name__)
 
@@ -55,6 +56,12 @@ async def get_me(db: AsyncSession, user_id: UUID) -> UserResponse:
 
 async def update_me(db: AsyncSession, user_id: UUID, data: UserUpdate) -> UserResponse:
     payload = data.model_dump(exclude_unset=True)
+    selections = {
+        kind: payload[f"{kind}_model_key"]
+        for kind in ("text", "image")
+        if f"{kind}_model_key" in payload
+    }
+    await model_availability_service.ensure_enabled(db, selections)
     user = await user_repo.update(db, user_id, payload)
     return _to_user_response(user)
 

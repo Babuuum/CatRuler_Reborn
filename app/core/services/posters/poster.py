@@ -1,10 +1,12 @@
 import asyncio
+import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 import structlog
 
+from app.core.services.posters.vk_auth import trusted_upload_url
 from app.core.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -14,7 +16,8 @@ logger = structlog.get_logger(__name__)
 class Platform:
     type: str
     channel_id: str
-    token: str
+    token: str = field(repr=False)
+    photo_token: str | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -29,8 +32,9 @@ class PublishResult:
 
 
 class BaseAdapter(ABC):
-    def __init__(self, platform: Platform):
+    def __init__(self, platform: Platform, request_timeout: float | None = None):
         self.platform = platform
+        self.request_timeout = request_timeout
 
     @abstractmethod
     async def publish(
@@ -40,7 +44,7 @@ class BaseAdapter(ABC):
     ) -> PublishResult: ...
 
     def _timeout(self) -> httpx.Timeout:
-        timeout = get_settings().PUBLISH_REQUEST_TIMEOUT
+        timeout = self.request_timeout or get_settings().PUBLISH_REQUEST_TIMEOUT
         return httpx.Timeout(timeout=timeout, connect=min(timeout, 5.0))
 
     def _provider_error(self, exc: httpx.HTTPError) -> str:
@@ -132,6 +136,14 @@ class TelegramAdapter(BaseAdapter):
         return None
 
 
+def valid_vk_image(image: object) -> bool:
+    return (
+        isinstance(image, bytes)
+        and 8 < len(image) <= 10 * 1024 * 1024
+        and image.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff"))
+    )
+
+
 class VKAdapter(BaseAdapter):
     BASE = "https://api.vk.com/method/{method}"
     VERSION = "5.199"
@@ -144,72 +156,183 @@ class VKAdapter(BaseAdapter):
         text: str,
         image_bytes: bytes | None = None,
     ) -> PublishResult:
+        return await self._publish_images(
+            text, () if image_bytes is None else (image_bytes,)
+        )
+
+    async def publish_gallery(
+        self, text: str, images: tuple[bytes, ...], *, guid: str
+    ) -> PublishResult:
+        if len(images) != 4 or not re.fullmatch(r"[a-f0-9]{32}", guid):
+            return self._failed("CatRuler gallery requires four photos and a slot ID")
+        return await self._publish_images(text, images, guid=guid)
+
+    def _failed(self, reason: str) -> PublishResult:
+        return PublishResult(
+            platform="vk",
+            channel_id=self.platform.channel_id,
+            success=False,
+            error=reason,
+        )
+
+    async def _publish_images(
+        self, text: str, images: tuple[bytes, ...], *, guid: str | None = None
+    ) -> PublishResult:
+        if any(not valid_vk_image(image) for image in images):
+            return self._failed("VK photo must be a non-empty PNG or JPEG")
+        if images and not self.platform.photo_token:
+            return self._failed("VK photo authorization missing or expired")
+        wall_started = False
         try:
             async with httpx.AsyncClient(timeout=self._timeout()) as client:
-                attachment = None
-                if image_bytes:
-                    attachment = await self._upload_photo(client, image_bytes)
+                attachments: list[str] = []
+                for image in images:
+                    attachment = await self._upload_photo(client, image)
                     if attachment is None:
-                        return PublishResult(
-                            platform="vk",
-                            channel_id=self.platform.channel_id,
-                            success=False,
-                            error="Failed to upload photo",
-                        )
-                return await self._wall_post(client, text, attachment)
+                        return self._failed("Failed to upload photo")
+                    attachments.append(attachment)
+                if len(set(attachments)) != len(attachments):
+                    return self._failed("VK returned duplicate photo IDs")
+                wall_started = True
+                return await self._wall_post(
+                    client,
+                    text,
+                    ",".join(attachments) or None,
+                    guid=guid,
+                )
         except httpx.HTTPError as exc:
             return PublishResult(
                 platform="vk",
                 channel_id=self.platform.channel_id,
                 success=False,
                 error=self._provider_error(exc),
-                unknown_outcome=not isinstance(exc, httpx.HTTPStatusError),
+                unknown_outcome=wall_started,
             )
+
+    async def delete_post(self, post_id: str) -> bool:
+        async with httpx.AsyncClient(timeout=self._timeout()) as client:
+            response = await client.post(
+                self.BASE.format(method="wall.delete"),
+                data=self._params(
+                    owner_id=f"-{self.platform.channel_id}", post_id=post_id
+                ),
+            )
+            response.raise_for_status()
+            body = response.json()
+            value = body.get("response")
+            return "error" not in body and type(value) in (int,) and value == 1
+
+    async def post_absent(self, post_id: str) -> bool | None:
+        async with httpx.AsyncClient(timeout=self._timeout()) as client:
+            response = await client.post(
+                self.BASE.format(method="wall.getById"),
+                data=self._params(posts=f"-{self.platform.channel_id}_{post_id}"),
+            )
+            response.raise_for_status()
+            body = response.json()
+            if "error" in body:
+                return None
+            payload = body.get("response")
+            if isinstance(payload, dict):
+                payload = payload.get("items")
+            if not isinstance(payload, list):
+                return None
+            if not payload:
+                return True
+            # A different owner/post or malformed response cannot prove absence.
+            if len(payload) != 1 or not isinstance(payload[0], dict):
+                return None
+            item = payload[0]
+            if (
+                type(item.get("id")) not in (int,)
+                or str(item["id"]) != post_id
+                or type(item.get("owner_id")) not in (int,)
+                or item["owner_id"] != -int(self.platform.channel_id)
+            ):
+                return None
+            deleted = item.get("is_deleted", 0)
+            if type(deleted) not in (int,) or deleted not in (0, 1):
+                return None
+            return deleted == 1
 
     async def _upload_photo(
         self,
         client: httpx.AsyncClient,
         image_bytes: bytes,
     ) -> str | None:
-        response = await client.get(
-            self.BASE.format(method="photos.getWallUploadServer"),
-            params=self._params(group_id=self.platform.channel_id),
-        )
-        response.raise_for_status()
-        upload_server = response.json()
-        if "error" in upload_server:
+        params = {
+            "access_token": self.platform.photo_token,
+            "v": self.VERSION,
+            "group_id": self.platform.channel_id,
+        }
+        try:
+            response = await client.post(
+                self.BASE.format(method="photos.getWallUploadServer"),
+                data=params,
+            )
+            response.raise_for_status()
+            upload_url = response.json()["response"]["upload_url"]
+            if not isinstance(upload_url, str) or not trusted_upload_url(upload_url):
+                return None
+            png = image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+            name, mime = (
+                ("image.png", "image/png") if png else ("image.jpg", "image/jpeg")
+            )
+            uploaded_response = await client.post(
+                upload_url,
+                files={"photo": (name, image_bytes, mime)},
+            )
+            uploaded_response.raise_for_status()
+            uploaded = uploaded_response.json()
+            if uploaded["photo"] == "[]":
+                return None
+            save_response = await client.post(
+                self.BASE.format(method="photos.saveWallPhoto"),
+                data={
+                    **params,
+                    **{key: uploaded[key] for key in ("photo", "server", "hash")},
+                },
+            )
+            save_response.raise_for_status()
+            photo = save_response.json()["response"][0]
+            owner, photo_id = photo["owner_id"], photo["id"]
+            if (
+                not isinstance(owner, int)
+                or isinstance(owner, bool)
+                or owner == 0
+                or not isinstance(photo_id, int)
+                or isinstance(photo_id, bool)
+                or photo_id <= 0
+            ):
+                return None
+            access_key = photo.get("access_key")
+            if access_key:
+                if not isinstance(access_key, str) or not re.fullmatch(
+                    r"[A-Za-z0-9_-]{1,256}", access_key
+                ):
+                    return None
+                return f"photo{owner}_{photo_id}_{access_key}"
+            return f"photo{owner}_{photo_id}"
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError):
             return None
 
-        upload_url = upload_server["response"]["upload_url"]
-        uploaded_response = await client.post(
-            upload_url,
-            files={"photo": ("image.jpg", image_bytes, "image/jpeg")},
+    @staticmethod
+    def _vk_error(data: dict) -> str:
+        error = data.get("error")
+        code = error.get("error_code") if isinstance(error, dict) else None
+        return (
+            f"VK error {code}"
+            if isinstance(code, int) and not isinstance(code, bool)
+            else "VK rejected publication"
         )
-        uploaded_response.raise_for_status()
-        uploaded = uploaded_response.json()
-
-        save_response = await client.post(
-            self.BASE.format(method="photos.saveWallPhoto"),
-            params=self._params(
-                group_id=self.platform.channel_id,
-                photo=uploaded["photo"],
-                server=uploaded["server"],
-                hash=uploaded["hash"],
-            ),
-        )
-        save_response.raise_for_status()
-        saved = save_response.json()
-        if "error" in saved:
-            return None
-
-        photo = saved["response"][0]
-        return f"photo{photo['owner_id']}_{photo['id']}"
 
     async def _wall_post(
         self,
         client: httpx.AsyncClient,
         text: str,
         attachment: str | None,
+        *,
+        guid: str | None = None,
     ) -> PublishResult:
         params = self._params(
             owner_id=f"-{self.platform.channel_id}",
@@ -218,23 +341,42 @@ class VKAdapter(BaseAdapter):
         )
         if attachment:
             params["attachments"] = attachment
+        if guid:
+            params["guid"] = guid
 
         response = await client.post(
             self.BASE.format(method="wall.post"),
-            params=params,
+            data=params,
         )
         response.raise_for_status()
-        data = response.json()
-
-        if "error" in data:
+        try:
+            data = response.json()
+            if isinstance(data, dict) and "error" in data:
+                error = data["error"]
+                if (
+                    isinstance(error, dict)
+                    and isinstance(error.get("error_code"), int)
+                    and not isinstance(error["error_code"], bool)
+                ):
+                    return PublishResult(
+                        platform="vk",
+                        channel_id=self.platform.channel_id,
+                        success=False,
+                        error=self._vk_error(data),
+                    )
+                raise ValueError
+            value = data["response"]["post_id"]
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise ValueError
+            post_id = str(value)
+        except (ValueError, KeyError, TypeError):
             return PublishResult(
                 platform="vk",
                 channel_id=self.platform.channel_id,
                 success=False,
-                error=data["error"].get("error_msg", "unknown error"),
+                unknown_outcome=True,
+                error="VK publication outcome is unknown: invalid response",
             )
-
-        post_id = str(data["response"]["post_id"])
         return PublishResult(
             platform="vk",
             channel_id=self.platform.channel_id,

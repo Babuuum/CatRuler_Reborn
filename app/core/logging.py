@@ -9,6 +9,11 @@ def setup_logging() -> None:
     settings = get_settings()
     log_level = getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO)
 
+    # Provider URLs may contain upload grants or bot tokens. Only log the
+    # sanitized, task-specific results emitted by our application.
+    for client_logger in ("httpx", "httpcore"):
+        logging.getLogger(client_logger).setLevel(logging.WARNING)
+
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,

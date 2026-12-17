@@ -1,0 +1,270 @@
+"""One-host, opt-in CatRuler schedule and a single gallery per Moscow slot."""
+
+import asyncio
+import hashlib
+import itertools
+import os
+import random
+import re
+import stat
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+from app.core.services.generation.post_generator import FreeOnlyDenied
+from app.core.services.generation.quota_denial import DefinitiveQuotaDeniedError
+from app.core.services.posters.poster import Platform, VKAdapter, valid_vk_image
+from app.services.catruler_prompts import ROLES, STYLES, render_cat_prompt
+
+MOSCOW = ZoneInfo("Europe/Moscow")
+HOURS = (12, 16, 20)
+
+
+def moscow_slot(now: datetime) -> str | None:
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("An aware timestamp is required")
+    local = now.astimezone(MOSCOW)
+    if local.hour not in HOURS or local.minute >= 5:
+        return None
+    return local.strftime("%Y%m%d-%H")
+
+
+def cat_prompts(slot: str) -> tuple[str, ...]:
+    # The original CatRuler combined a cat role and a visual style.
+    seed = int.from_bytes(hashlib.sha256(slot.encode()).digest()[:8], "big")
+    options = random.Random(seed).sample(list(itertools.product(ROLES, STYLES)), 4)
+    return tuple(render_cat_prompt(role, style) for role, style in options)
+
+
+def slot_guid(channel: UUID, slot: str) -> str:
+    return hashlib.sha256(f"catruler:{channel}:{slot}".encode()).hexdigest()[:32]
+
+
+def claim_slot(directory: Path, guid: str) -> bool:
+    if not directory.is_absolute() or not re.fullmatch(r"[a-f0-9]{32}", guid):
+        raise ValueError("An absolute persistent state directory is required")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        raise ValueError(
+            "The state directory must be owned by the operator and private"
+        )
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            marker = os.open(
+                f"{guid}.claimed",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=fd,
+            )
+        except FileExistsError:
+            return False
+        os.close(marker)
+        os.fsync(fd)
+        return True
+    finally:
+        os.close(fd)
+
+
+class LocalModelDisabledError(Exception):
+    """The database explicitly declined this selected model; no dispatch."""
+
+
+@dataclass(frozen=True)
+class RankedCandidate:
+    key: str
+    generator: object
+    # Set only by trusted server code after proving the independent quota pool.
+    pool: str | None = None
+
+
+class RankedUnavailableError(Exception):
+    """No authorized ranked route remains."""
+
+
+class RankedVerificationError(Exception):
+    """Metadata or policy response could not establish a safe refusal."""
+
+
+_PROVEN_LOCAL_DENIALS = {
+    ("unsupported", "no_verified_zero_cost_policy"),
+    ("blocked", "potential_billing"),
+    ("unknown", "missing_credential"),
+    ("unknown", "credential_invalid"),
+    ("unknown", "account_identifier_required"),
+    ("unknown", "verified_contract_and_decoder_missing"),
+    ("unknown", "no_verified_zero_cost_policy"),
+    ("blocked", "credential_not_hard_zero"),
+    ("blocked", "model_not_zero_cost"),
+    ("unknown", "zero_cap_live_readiness_unverified"),
+}
+
+
+def _caption_prompt(prompts):
+    return (
+        "Напиши одну короткую подпись на русском к посту ВК из этих четырёх "
+        "иллюстраций. Не добавляй ссылки, markdown, кавычки и пояснения.\n"
+        + "\n".join(prompts)
+    )
+
+
+async def _ranked_content(chains, admit, prompts):
+    blocked_pools = set()
+
+    def pool_allowed(candidate):
+        return not blocked_pools or (
+            candidate.pool is not None and candidate.pool not in blocked_pools
+        )
+
+    def classify_local(status, candidate):
+        if status.allowed:
+            return
+        if status.status == "exhausted" and status.reason == "free_request_limit":
+            if (
+                candidate.pool is None
+                or not isinstance(status.remaining, int)
+                or isinstance(status.remaining, bool)
+                or status.remaining != 0
+            ):
+                raise RankedVerificationError
+            blocked_pools.add(candidate.pool)
+        elif (status.status, status.reason) not in _PROVEN_LOCAL_DENIALS:
+            raise RankedVerificationError
+
+    async def preflight(kind, candidate):
+        if not pool_allowed(candidate):
+            return False
+        try:
+            await admit(kind, candidate.key)
+        except LocalModelDisabledError:
+            return False
+        status = await candidate.generator.provider_status(
+            candidate.key, image=kind == "image"
+        )
+        classify_local(status, candidate)
+        return status.allowed
+
+    # Find a feasible route for both modalities before any generation.
+    positions = {}
+    for kind in ("image", "text"):
+        for index, candidate in enumerate(chains[kind]):
+            if await preflight(kind, candidate):
+                positions[kind] = index
+                break
+        else:
+            raise RankedUnavailableError
+
+    async def generate(kind):
+        for candidate in chains[kind][positions[kind] :]:
+            if not await preflight(kind, candidate):
+                continue
+            generator = candidate.generator
+            try:
+                if kind == "text":
+                    await admit(kind, candidate.key)
+                    text, _ = await generator.generate_text(_caption_prompt(prompts))
+                    return text
+                images = []
+                for prompt in prompts:
+                    await admit(kind, candidate.key)
+                    image, _ = await generator.generate_image(prompt)
+                    if not valid_vk_image(image) or image in images:
+                        return None
+                    images.append(image)
+                return images
+            except LocalModelDisabledError:
+                # Any partial gallery is private and discarded.
+                continue
+            except FreeOnlyDenied as exc:
+                classify_local(exc.status, candidate)
+                # This typed exception represents local rejection before send.
+                continue
+            except DefinitiveQuotaDeniedError as exc:
+                if exc.scope == "pool":
+                    if exc.pool != candidate.pool:
+                        raise RankedUnavailableError from None
+                    blocked_pools.add(exc.pool)
+                continue
+        raise RankedUnavailableError
+
+    # Keep one valid caption even if an image route later reaches its cap.
+    text = await generate("text")
+    caption = text.strip() if isinstance(text, str) else ""
+    if not caption or len(caption) > 400:
+        return {"status": "invalid_caption"}
+    images = await generate("image")
+    if images is None:
+        return {"status": "invalid_or_duplicate_photo"}
+    return caption, images
+
+
+async def publish_slot(
+    slot: str,
+    channel: UUID,
+    state_dir: Path,
+    generator,
+    platform: Platform,
+    *,
+    adapter_factory=VKAdapter,
+    ranked_chains=None,
+    admit=None,
+    deadline=None,
+) -> dict:
+    if not platform.photo_token or not platform.token:
+        return {"status": "vk_authorization_required"}
+    guid = slot_guid(channel, slot)
+    if not claim_slot(state_dir, guid):
+        return {"status": "slot_already_claimed"}
+
+    prompts = cat_prompts(slot)
+    try:
+        async with asyncio.timeout_at(deadline):
+            if ranked_chains is not None:
+                try:
+                    content = await _ranked_content(ranked_chains, admit, prompts)
+                except RankedVerificationError:
+                    return {"status": "ranked_route_verification_unknown"}
+                except RankedUnavailableError:
+                    return {"status": "ranked_routes_unavailable"}
+                if isinstance(content, dict):
+                    return content
+                caption, images = content
+            else:
+                await generator.preflight_pair()
+                images = []
+                for prompt in prompts:
+                    image, _ = await generator.generate_image(prompt)
+                    if not valid_vk_image(image) or image in images:
+                        return {"status": "invalid_or_duplicate_photo"}
+                    images.append(image)
+                text, _ = await generator.generate_text(_caption_prompt(prompts))
+                caption = text.strip() if isinstance(text, str) else ""
+                if not caption or len(caption) > 400:
+                    return {"status": "invalid_caption"}
+    except TimeoutError:
+        return {"status": "generation_deadline_reached"}
+    if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+        return {"status": "generation_deadline_reached"}
+    try:
+        async with asyncio.timeout_at(deadline):
+            result = await adapter_factory(platform).publish_gallery(
+                caption, tuple(images), guid=guid
+            )
+    except TimeoutError:
+        return {"status": "publication_outcome_unknown"}
+    if result.unknown_outcome:
+        return {"status": "publication_outcome_unknown"}
+    if not result.success:
+        return {"status": "publication_failed"}
+    return {
+        "status": "published",
+        "post_id": result.post_id,
+        "post_url": result.post_url,
+    }

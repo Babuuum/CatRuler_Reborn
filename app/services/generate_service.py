@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -13,14 +14,26 @@ from app.core.generation_models import (
 from app.core.limits import get_daily_generation_limit
 from app.core.logger import get_logger
 from app.core.services import storage
-from app.core.services.generation.post_generator import PostGenerator, ProviderError
+from app.core.services.generation.post_generator import (
+    FreeOnlyDenied,
+    PostGenerator,
+    ProviderError,
+    build_image_registry,
+    build_text_registry,
+)
+from app.core.services.generation.quota_visibility import QuotaObservation
 from app.core.settings import get_settings
 from app.repositories import asset_repo, channel_repo, quota_reservation_repo, user_repo
 from app.schemas.generate import (
+    FreeOnlyFailure,
     GenerateImageResponse,
     GenerateTextImageResponse,
     GenerateTextResponse,
+    ProviderStatus,
+    ProviderStatusResponse,
 )
+from app.services import model_availability_service
+from app.services.model_usage import Blocker, ModelUsage, record_availability_failure
 
 logger = get_logger(__name__)
 _RESERVATION_TTL = timedelta(minutes=15)
@@ -99,6 +112,7 @@ async def _ensure_channel_access(
 async def _build_generator(
     db: AsyncSession,
     user_id: UUID,
+    kinds: tuple[str, ...] = ("text", "image"),
 ) -> PostGenerator:
     user = await user_repo.get_by_id(db, user_id)
     if user is None:
@@ -106,29 +120,61 @@ async def _build_generator(
 
     text_model_key = getattr(user, "text_model_key", DEFAULT_TEXT_MODEL_KEY)
     if not is_valid_text_model_key(text_model_key):
-        logger.warning(
-            "invalid_text_model_key_fallback",
-            user_id=str(user_id),
-            text_model_key=text_model_key,
-            fallback=DEFAULT_TEXT_MODEL_KEY,
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_model_selection", "kind": "text"},
         )
-        text_model_key = DEFAULT_TEXT_MODEL_KEY
 
     image_model_key = getattr(user, "image_model_key", DEFAULT_IMAGE_MODEL_KEY)
     if not is_valid_image_model_key(image_model_key):
-        logger.warning(
-            "invalid_image_model_key_fallback",
-            user_id=str(user_id),
-            image_model_key=image_model_key,
-            fallback=DEFAULT_IMAGE_MODEL_KEY,
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_model_selection", "kind": "image"},
         )
-        image_model_key = DEFAULT_IMAGE_MODEL_KEY
 
-    return PostGenerator(
-        get_settings(),
-        text_model=text_model_key,
-        image_model=image_model_key,
+    keys = {"text": text_model_key, "image": image_model_key}
+    generator = PostGenerator(
+        get_settings(), text_model=text_model_key, image_model=image_model_key
     )
+    usage = ModelUsage.from_session(db)
+    if usage is not None:
+        generator.usage = usage
+    await ensure_generation_models(db, generator, {kind: keys[kind] for kind in kinds})
+
+    async def retry_admission(kind, key):
+        await ensure_generation_models(db, generator, {kind: key})
+
+    generator.retry_admission = retry_admission
+    return generator
+
+
+async def ensure_generation_models(db, generator, models):
+    try:
+        await model_availability_service.ensure_enabled(db, models)
+    except HTTPException as exc:
+        await record_availability_failure(generator, models, exc)
+        raise
+
+
+async def reserve_with_analytics(db, user_id, generator, *, text_units, image_units):
+    try:
+        return await _reserve_generation(
+            db, user_id, text_units=text_units, image_units=image_units
+        )
+    except HTTPException as exc:
+        if exc.status_code == 403 and isinstance(
+            getattr(generator, "usage", None), ModelUsage
+        ):
+            reason = (
+                Blocker.PLAN_DAILY_LIMIT_PAIR
+                if text_units and image_units
+                else Blocker.PLAN_DAILY_LIMIT
+            )
+            for image, key, _ in generator.selected_models():
+                units = image_units if image else text_units
+                if units:
+                    await generator.record_blocker(reason, key=key, image=image)
+        raise
 
 
 def _ensure_storage_configured() -> None:
@@ -168,10 +214,22 @@ async def generate_text(
     channel_id: UUID | None = None,
 ) -> GenerateTextResponse:
     await _ensure_channel_access(db, user_id, channel_id)
-    operation_id = await _reserve_generation(db, user_id, text_units=1, image_units=0)
+    generator = await _build_generator(db, user_id, kinds=("text",))
+    operation_id = await reserve_with_analytics(
+        db, user_id, generator, text_units=1, image_units=0
+    )
     try:
-        generator = await _build_generator(db, user_id)
         text, provider_used = await generator.generate_text(prompt)
+    except FreeOnlyDenied as exc:
+        await _finalize_generation(db, operation_id, consumed=False)
+        raise HTTPException(
+            status_code=503,
+            detail=FreeOnlyFailure(
+                provider=exc.provider,
+                status=exc.status.public().status,
+                reason=exc.status.public().reason,
+            ).model_dump(mode="json"),
+        ) from exc
     except ProviderError as exc:
         await _finalize_generation(db, operation_id, consumed=False)
         raise HTTPException(
@@ -203,10 +261,22 @@ async def generate_image(
     channel_id: UUID | None = None,
 ) -> GenerateImageResponse:
     await _ensure_channel_access(db, user_id, channel_id)
-    operation_id = await _reserve_generation(db, user_id, text_units=0, image_units=1)
+    generator = await _build_generator(db, user_id, kinds=("image",))
+    operation_id = await reserve_with_analytics(
+        db, user_id, generator, text_units=0, image_units=1
+    )
     try:
-        generator = await _build_generator(db, user_id)
         image_bytes, provider_used = await generator.generate_image(prompt)
+    except FreeOnlyDenied as exc:
+        await _finalize_generation(db, operation_id, consumed=False)
+        raise HTTPException(
+            status_code=503,
+            detail=FreeOnlyFailure(
+                provider=exc.provider,
+                status=exc.status.public().status,
+                reason=exc.status.public().reason,
+            ).model_dump(mode="json"),
+        ) from exc
     except ProviderError as exc:
         await _finalize_generation(db, operation_id, consumed=False)
         raise HTTPException(
@@ -249,11 +319,39 @@ async def generate_text_image(
     channel_id: UUID | None = None,
 ) -> GenerateTextImageResponse:
     await _ensure_channel_access(db, user_id, channel_id)
-    operation_id = await _reserve_generation(db, user_id, text_units=1, image_units=1)
+    generator = await _build_generator(db, user_id, kinds=("text", "image"))
+    operation_id = await reserve_with_analytics(
+        db, user_id, generator, text_units=1, image_units=1
+    )
     try:
-        generator = await _build_generator(db, user_id)
+        await generator.preflight_pair()
         text, provider_used_text = await generator.generate_text(text_prompt)
+        # Re-read the exact captured image selection, not a possibly changed preference.
+        image_key = next(key for image, key, _ in generator.selected_models() if image)
+        await ensure_generation_models(db, generator, {"image": image_key})
         image_bytes, provider_used_image = await generator.generate_image(image_prompt)
+    except HTTPException:
+        try:
+            await _finalize_generation(db, operation_id, consumed=False)
+        except Exception:
+            # Preserve the safe policy response during a DB outage. The existing
+            # reservation TTL bounds recovery; never expose raw DB diagnostics.
+            logger.error(
+                "model_availability_quota_release_failed",
+                user_id=str(user_id),
+                operation_id=str(operation_id),
+            )
+        raise
+    except FreeOnlyDenied as exc:
+        await _finalize_generation(db, operation_id, consumed=False)
+        raise HTTPException(
+            status_code=503,
+            detail=FreeOnlyFailure(
+                provider=exc.provider,
+                status=exc.status.public().status,
+                reason=exc.status.public().reason,
+            ).model_dump(mode="json"),
+        ) from exc
     except ProviderError as exc:
         await _finalize_generation(db, operation_id, consumed=False)
         raise HTTPException(
@@ -292,3 +390,45 @@ async def generate_text_image(
         provider_used_text=provider_used_text,
         provider_used_image=provider_used_image,
     )
+
+
+async def provider_status(db: AsyncSession, user_id: UUID) -> ProviderStatusResponse:
+    # Authentication identifies the caller; preferences do not control the catalog.
+    if await user_repo.get_by_id(db, user_id) is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    catalog = await model_availability_service.get_catalog(db)
+    settings = SimpleNamespace(
+        OPEN_ROUTER_API_KEY="", HUGGING_FACE_API_KEY="", POLLEN_API_KEY=""
+    )
+    models = []
+    for kind, registry in (
+        ("text", build_text_registry(settings)),
+        ("image", build_image_registry(settings)),
+    ):
+        for key, config in registry.items():
+            disabled = key not in catalog[f"{kind}_model_keys"]
+            models.append(
+                ProviderStatus(
+                    model_key=key,
+                    model=config.model,
+                    provider=config.provider,
+                    kind=kind,
+                    status="blocked" if disabled else "unknown",
+                    eligible=False,
+                    billing_authorization="DENIED" if disabled else "UNKNOWN",
+                    quota=QuotaObservation(
+                        reason=(
+                            "model_disabled"
+                            if disabled
+                            else "shared_counters_restricted"
+                        ),
+                        access="restricted",
+                    ),
+                    reason=(
+                        "model_disabled"
+                        if disabled
+                        else "zero_cap_live_readiness_unverified"
+                    ),
+                )
+            )
+    return ProviderStatusResponse(models=models)

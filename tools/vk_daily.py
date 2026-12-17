@@ -1,0 +1,195 @@
+"""Opt-in runner for CatRuler (separate from the general queue)."""
+
+import argparse
+import asyncio
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID
+
+from fastapi import HTTPException
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.core.db.models.models import PlatformEnum
+from app.core.logging import setup_logging
+from app.core.services.generation.post_generator import PostGenerator
+from app.core.services.posters.poster import Platform
+from app.core.services.posters.vk_auth import load_grant
+from app.core.settings import get_settings
+from app.repositories import channel_repo
+from app.services.catruler_daily import (
+    LocalModelDisabledError,
+    RankedCandidate,
+    cat_prompts,
+    moscow_slot,
+    publish_slot,
+)
+from app.services.catruler_model_priority import get_model_priorities
+from app.services.model_availability_service import ensure_enabled
+from app.services.model_usage import ModelUsage, record_availability_failure
+
+
+async def run(slot: str) -> dict:
+    settings = get_settings()
+    if not settings.CATRULER_DAILY_ENABLED:
+        return {"status": "disabled"}
+    owner_id = UUID(settings.CATRULER_DAILY_OWNER_ID)
+    channel_id = UUID(settings.CATRULER_DAILY_CHANNEL_ID)
+    model = {
+        "image": settings.CATRULER_DAILY_IMAGE_MODEL,
+        "text": settings.CATRULER_DAILY_TEXT_MODEL,
+    }
+    deadline = asyncio.get_running_loop().time() + 14 * 60
+    engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    def generator_for(text, image):
+        generator = PostGenerator(settings, text_model=text, image_model=image)
+        generator.usage = ModelUsage(sessions)
+
+        async def retry_admission(kind, key):
+            async with sessions() as db:
+                try:
+                    await ensure_enabled(db, {kind: key})
+                except HTTPException as exc:
+                    await record_availability_failure(generator, {kind: key}, exc)
+                    raise
+
+        generator.retry_admission = retry_admission
+        return generator
+
+    async def ranked_admission(kind, key):
+        async with sessions() as db:
+            try:
+                await ensure_enabled(db, {kind: key})
+            except HTTPException as exc:
+                if (
+                    exc.status_code == 409
+                    and isinstance(exc.detail, dict)
+                    and exc.detail.get("code") == "model_disabled"
+                ):
+                    raise LocalModelDisabledError from None
+                raise
+
+    def pool_for(generator, kind, key):
+        for image, registered, config in generator.selected_models():
+            if registered == key and image == (kind == "image"):
+                if (
+                    config.provider == "cloudflare"
+                    and config.account_id
+                    and config.api_key
+                ):
+                    return "cloudflare"
+                if config.provider == "open_router" and config.api_key:
+                    return "open_router"
+        return None
+
+    try:
+        async with sessions() as db:
+            channel = await channel_repo.get_by_id(db, channel_id)
+            if (
+                channel is None
+                or channel.user_id != owner_id
+                or not channel.is_active
+                or channel.platform != PlatformEnum.vk
+                or channel.vk_config is None
+                or channel.vk_config.group_id != settings.CATRULER_DAILY_GROUP_ID
+            ):
+                return {"status": "channel_not_authorized"}
+            photo_token = load_grant(
+                settings.VK_PHOTO_AUTH_FILE,
+                channel_id,
+                channel.vk_config.group_id,
+                min_valid_seconds=15 * 60,
+            )
+            if not photo_token:
+                return {"status": "vk_authorization_required"}
+            priorities = await get_model_priorities(db, channel_id)
+            chains = {
+                kind: priorities[kind] or ((key,) if key else ())
+                for kind, key in model.items()
+            }
+            if not all(chains.values()):
+                return {"status": "model_configuration_required"}
+            if not any(priorities.values()):
+                generator = generator_for(model["text"], model["image"])
+                try:
+                    await ensure_enabled(db, model)
+                except HTTPException as exc:
+                    await record_availability_failure(generator, model, exc)
+                    raise
+                ranked = None
+            else:
+                generator = None
+                ranked = {}
+                for kind, keys in chains.items():
+                    candidates = []
+                    for key in keys:
+                        chosen = {name: values[0] for name, values in chains.items()}
+                        chosen[kind] = key
+                        instance = generator_for(chosen["text"], chosen["image"])
+                        candidates.append(
+                            RankedCandidate(
+                                key, instance, pool_for(instance, kind, key)
+                            )
+                        )
+                    ranked[kind] = tuple(candidates)
+            target = Platform(
+                "vk",
+                channel.vk_config.group_id,
+                channel.vk_config.community_token,
+                photo_token,
+            )
+        return await publish_slot(
+            slot,
+            channel_id,
+            Path(settings.CATRULER_DAILY_STATE_DIR),
+            generator,
+            target,
+            ranked_chains=ranked,
+            admit=ranked_admission,
+            deadline=deadline,
+        )
+    finally:
+        await engine.dispose()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dry-run", action="store_true", help="No DB, credentials or network calls"
+    )
+    args = parser.parse_args()
+    slot = moscow_slot(datetime.now(UTC))
+    try:
+        if args.dry_run:
+            result = {
+                "status": "dry_run",
+                "scheduled_slot": slot,
+                "example_prompts": cat_prompts(slot or "preview"),
+            }
+        elif slot is None:
+            result = {"status": "outside_schedule"}
+        else:
+            setup_logging()
+            result = asyncio.run(run(slot))
+    except Exception as exc:
+        # Never log parameter payloads or provider errors containing credentials.
+        result = {"status": "pipeline_failed", "reason": type(exc).__name__}
+    print(json.dumps(result, ensure_ascii=False))
+    return (
+        0
+        if result["status"]
+        in {
+            "published",
+            "dry_run",
+            "disabled",
+            "outside_schedule",
+            "slot_already_claimed",
+        }
+        else 1
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

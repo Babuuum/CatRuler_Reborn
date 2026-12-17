@@ -17,6 +17,7 @@ async def test_generation_requires_channel():
 
 @pytest.mark.asyncio
 async def test_generate_text_uses_user_model_keys(mocker):
+    mocker.patch.object(generate_service.model_availability_service, "ensure_enabled")
     db = object()
     user_id = uuid4()
     fake_generator = mocker.AsyncMock()
@@ -55,40 +56,14 @@ async def test_generate_text_uses_user_model_keys(mocker):
 
 
 @pytest.mark.asyncio
-async def test_generate_text_falls_back_for_invalid_model_keys(mocker):
-    db = object()
-    user_id = uuid4()
-    fake_generator = mocker.AsyncMock()
-    fake_generator.generate_text.return_value = ("hello", "open_router")
-
-    generator_cls = mocker.patch.object(
-        generate_service,
-        "PostGenerator",
-        return_value=fake_generator,
-    )
-    warning_mock = mocker.patch.object(generate_service.logger, "warning")
-    mocker.patch.object(generate_service, "_ensure_channel_access", mocker.AsyncMock())
-    mocker.patch.object(
-        generate_service,
-        "_reserve_generation",
-        mocker.AsyncMock(return_value=uuid4()),
-    )
-    mocker.patch.object(generate_service, "_finalize_generation", mocker.AsyncMock())
-    mocker.patch.object(
-        generate_service.user_repo,
-        "get_by_id",
-        return_value=SimpleNamespace(
-            text_model_key="broken-text-key",
-            image_model_key="broken-image-key",
-        ),
-    )
-
-    result = await generate_service.generate_text(db, user_id, "prompt")
-
-    generator_cls.assert_called_once_with(
-        generate_service.get_settings(),
-        text_model="or_gemini",
-        image_model="pollen_flux",
-    )
-    assert warning_mock.call_count == 2
-    assert result.text == "hello"
+@pytest.mark.parametrize("kind", ["text", "image"])
+async def test_invalid_selection_is_not_substituted(mocker, kind):
+    user = SimpleNamespace(text_model_key="or_gemini", image_model_key="pollen_flux")
+    setattr(user, f"{kind}_model_key", "invalid-private-value")
+    mocker.patch.object(generate_service.user_repo, "get_by_id", return_value=user)
+    generator_cls = mocker.patch.object(generate_service, "PostGenerator")
+    with pytest.raises(HTTPException) as error:
+        await generate_service._build_generator(object(), uuid4())
+    assert error.value.status_code == 422
+    assert error.value.detail == {"code": "invalid_model_selection", "kind": kind}
+    generator_cls.assert_not_called()

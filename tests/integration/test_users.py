@@ -4,6 +4,7 @@ import pytest
 
 from app.core.db.models.models import PlanEnum, User
 from app.core.jwt import create_access_token
+from app.services.model_availability_service import set_global_override
 
 
 async def _create_user(
@@ -50,6 +51,12 @@ async def test_get_me_returns_model_keys(client, db_session):
 
 @pytest.mark.asyncio
 async def test_patch_me_updates_model_keys(client, db_session):
+    # This compatibility test requires available choices; keep default-policy
+    # tests on the unmodified seed, and re-enable only these two selections.
+    for kind, key in (("text", "hf_llama"), ("image", "pollen_turbo")):
+        await set_global_override(
+            db_session, kind=kind, model_key=key, enabled=True, reason=None
+        )
     user = await _create_user(db_session, telegram_id=5002)
     token = create_access_token(str(user.id))
 
@@ -124,18 +131,28 @@ async def test_get_models_returns_available_model_keys(client):
 
     assert response.status_code == 200
     assert response.json() == {
-        "text_model_keys": [
-            "or_gemini",
-            "or_mistral",
-            "hf_deepseek",
-            "hf_llama",
-            "hf_qwen",
-            "hf_phi",
-        ],
-        "image_model_keys": [
-            "pollen_flux",
-            "pollen_flux_realism",
-            "pollen_turbo",
-            "hf_sd_spaces",
-        ],
+        "text_model_keys": ["or_gemma4_free"],
+        "image_model_keys": [],
     }
+
+
+@pytest.mark.asyncio
+async def test_patch_seeded_disabled_selection_keeps_stored_preferences(
+    client, db_session
+):
+    user = await _create_user(db_session, telegram_id=5006)
+    token = create_access_token(str(user.id))
+    response = await client.patch(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"image_model_key": "hf_sd_spaces"},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == {
+        "code": "model_disabled",
+        "kind": "image",
+        "reason": "free_unverified",
+    }
+    await db_session.refresh(user)
+    assert user.text_model_key == "or_gemini"
+    assert user.image_model_key == "pollen_flux"

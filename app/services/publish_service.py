@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.db.models.models import PlatformEnum, PostQueue, PostStatusEnum
 from app.core.services import storage
 from app.core.services.posters.poster import Platform, PublishResult, SocialPublisher
+from app.core.services.posters.vk_auth import load_grant
 from app.core.settings import get_settings
 from app.repositories import post_repo
 
@@ -33,6 +34,11 @@ def _build_platform(post: PostQueue) -> Platform:
             type="vk",
             channel_id=channel.vk_config.group_id,
             token=channel.vk_config.community_token,
+            photo_token=load_grant(
+                get_settings().VK_PHOTO_AUTH_FILE,
+                channel.id,
+                channel.vk_config.group_id,
+            ),
         )
     raise PublishContentError(f"Unsupported platform: {channel.platform}")
 

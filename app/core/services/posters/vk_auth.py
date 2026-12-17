@@ -1,0 +1,197 @@
+"""Operator-owned VK photo authorization, bound to one CatRuler channel."""
+
+import hmac
+import json
+import os
+import re
+import stat
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+from uuid import UUID
+
+import httpx
+from cryptography.fernet import InvalidToken
+
+from app.core.utils.crypto import decrypt, encrypt
+
+OAUTH_HOSTS = {"oauth.vk.com", "oauth.vk.ru"}
+CALLBACK = "https://oauth.vk.com/blank.html"
+API = "https://api.vk.com/method/"
+VERSION = "5.199"
+MAX_TTL = 86_400
+TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._-]{20,1024}\Z")
+
+
+class VKAuthError(ValueError):
+    """Safe operator diagnostic that does not contain credentials."""
+
+
+def positive_id(value: str) -> str:
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", value):
+        raise VKAuthError("Invalid VK identifier")
+    return value
+
+
+def authorization_url(app_id: str, state: str) -> str:
+    return "https://oauth.vk.com/authorize?" + urlencode(
+        {
+            "client_id": positive_id(app_id),
+            "display": "page",
+            "redirect_uri": CALLBACK,
+            "scope": "photos",
+            "response_type": "token",
+            "v": VERSION,
+            "state": state,
+        }
+    )
+
+
+def parse_callback(url: str, state: str) -> tuple[str, str, int]:
+    try:
+        if len(url) > 4096:
+            raise ValueError
+        p = urlsplit(url.strip())
+        if (
+            p.scheme != "https"
+            or p.netloc not in OAUTH_HOSTS
+            or p.path != "/blank.html"
+            or p.query
+            or not p.fragment
+        ):
+            raise ValueError
+        params = parse_qs(p.fragment, strict_parsing=True, max_num_fields=12)
+
+        def one(name: str) -> str:
+            [value] = params[name]
+            return value
+
+        if not hmac.compare_digest(one("state"), state):
+            raise ValueError
+        token = one("access_token")
+        user_id = positive_id(one("user_id"))
+        ttl = int(one("expires_in"))
+        if not TOKEN_PATTERN.fullmatch(token) or not 1 <= ttl <= MAX_TTL:
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise VKAuthError(
+            "Invalid or expired OAuth response; restart authorization"
+        ) from None
+    return token, user_id, ttl
+
+
+def trusted_upload_url(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        p = urlsplit(value)
+        host = p.hostname or ""
+        return (
+            p.scheme == "https"
+            and not p.username
+            and not p.password
+            and p.port in (None, 443)
+            and any(
+                host == root or host.endswith("." + root)
+                for root in ("vk.com", "vk.ru", "userapi.com", "vk-cdn.net")
+            )
+        )
+    except ValueError:
+        return False
+
+
+def verify_photo_rights(
+    client: httpx.Client, token: str, user_id: str, group_id: str
+) -> None:
+    def call(method: str, **params: str):
+        response = client.post(
+            API + method, data={"v": VERSION, "access_token": token, **params}
+        )
+        if response.status_code != 200:
+            raise VKAuthError(f"{method}: HTTP {response.status_code}")
+        data = response.json()
+        error = data.get("error")
+        if isinstance(error, dict):
+            code = error.get("error_code")
+            raise VKAuthError(
+                f"{method}: VK error {code if isinstance(code, int) and not isinstance(code, bool) else 'unknown'}"
+            )
+        return data["response"]
+
+    try:
+        people = call("users.get")
+        if (
+            not isinstance(people, list)
+            or len(people) != 1
+            or str(people[0]["id"]) != user_id
+        ):
+            raise VKAuthError("VK user does not match the authorized account")
+        response = call("photos.getWallUploadServer", group_id=group_id)
+        if not trusted_upload_url(response["upload_url"]):
+            raise VKAuthError("VK did not provide a trusted photo upload address")
+    except (httpx.HTTPError, AttributeError, KeyError, TypeError, json.JSONDecodeError):
+        raise VKAuthError("Could not verify VK photo authorization") from None
+
+
+def write_grant(
+    path: Path, channel_id: UUID, group_id: str, token: str, expires_at: int
+) -> None:
+    if not path.is_absolute():
+        raise VKAuthError("VK_PHOTO_AUTH_FILE must be an absolute path")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    encrypted = encrypt(
+        json.dumps(
+            {
+                "channel_id": str(channel_id),
+                "group_id": group_id,
+                "token": token,
+                "expires_at": expires_at,
+            }
+        )
+    )
+    fd, temp = tempfile.mkstemp(prefix=".vk-auth-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(encrypted)
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def load_grant(
+    path: str,
+    channel_id: UUID,
+    group_id: str,
+    *,
+    min_valid_seconds: int = 60,
+) -> str | None:
+    if not path or not Path(path).is_absolute():
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8") as file:
+            info = os.fstat(file.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+                or info.st_size > 8192
+            ):
+                return None
+            grant = json.loads(decrypt(file.read(8193)))
+        token = grant["token"]
+        if (
+            grant["channel_id"] == str(channel_id)
+            and grant["group_id"] == group_id
+            and isinstance(grant["expires_at"], int)
+            and not isinstance(grant["expires_at"], bool)
+            and grant["expires_at"] > time.time() + min_valid_seconds
+            and isinstance(token, str)
+            and TOKEN_PATTERN.fullmatch(token)
+        ):
+            return token
+    except (OSError, InvalidToken, KeyError, ValueError, TypeError):
+        pass
+    return None
