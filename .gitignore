@@ -8,6 +8,8 @@ htmlcov/
 *.py[cod]
 *.egg-info/
 .env
+.env.*
+!.env.example
 .codex/
 .vscode/
 

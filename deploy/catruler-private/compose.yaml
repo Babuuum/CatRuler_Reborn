@@ -1,0 +1,70 @@
+name: catruler-private-${CATRULER_PRIVATE_INSTANCE:?set a new private instance slug}
+
+x-app-settings: &app-settings
+  image: ${CATRULER_PRIVATE_APP_IMAGE:?use the reviewed application image digest}
+  pull_policy: never
+  networks: [private]
+  restart: "no"
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  environment:
+    DEV_MODE: "false"
+    DATABASE_URL: postgresql+asyncpg://catruler_private:${CATRULER_PRIVATE_DB_PASSWORD:?set a new URL-safe database password}@db:5432/catruler_private
+    ENCRYPTION_KEY: ${CATRULER_PRIVATE_ENCRYPTION_KEY:?set a new Fernet key}
+    JWT_SECRET_KEY: ${CATRULER_PRIVATE_JWT_SECRET:?set a new JWT secret}
+    INTERNAL_API_SHARED_SECRET: ${CATRULER_PRIVATE_INTERNAL_SECRET:?set a new internal secret}
+    CELERY_BROKER_URL: memory://
+    CELERY_RESULT_BACKEND: cache+memory://
+    CATRULER_DAILY_ENABLED: "false"
+    VK_PHOTO_AUTH_FILE: ""
+    PYTHONDONTWRITEBYTECODE: "1"
+  labels:
+    org.opencontainers.image.revision: ${CATRULER_PRIVATE_SOURCE_SHA:?set the verified full Git SHA}
+
+services:
+  db:
+    image: ${CATRULER_PRIVATE_POSTGRES_IMAGE:?use a reviewed PostgreSQL 16 image digest}
+    pull_policy: never
+    networks: [private]
+    restart: "no"
+    environment:
+      POSTGRES_DB: catruler_private
+      POSTGRES_USER: catruler_private
+      POSTGRES_PASSWORD: ${CATRULER_PRIVATE_DB_PASSWORD:?set a new URL-safe database password}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, catruler_private, -d, catruler_private]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  migrate:
+    <<: *app-settings
+    profiles: [maintenance]
+    command: [alembic, -c, /app/alembic.ini, upgrade, head]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app-settings
+    profiles: [review]
+    command: [uvicorn, app.api.main:app, --host, 0.0.0.0, --port, "8000"]
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  db-data:
+
+networks:
+  private:
+    internal: true
