@@ -238,16 +238,16 @@ async def publish_slot(
                 caption, images = content
             else:
                 await generator.preflight_pair()
+                text, _ = await generator.generate_text(_caption_prompt(prompts))
+                caption = text.strip() if isinstance(text, str) else ""
+                if not caption or len(caption) > 400:
+                    return {"status": "invalid_caption"}
                 images = []
                 for prompt in prompts:
                     image, _ = await generator.generate_image(prompt)
                     if not valid_vk_image(image) or image in images:
                         return {"status": "invalid_or_duplicate_photo"}
                     images.append(image)
-                text, _ = await generator.generate_text(_caption_prompt(prompts))
-                caption = text.strip() if isinstance(text, str) else ""
-                if not caption or len(caption) > 400:
-                    return {"status": "invalid_caption"}
     except TimeoutError:
         return {"status": "generation_deadline_reached"}
     if deadline is not None and asyncio.get_running_loop().time() >= deadline:

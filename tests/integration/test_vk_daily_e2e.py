@@ -117,18 +117,16 @@ raise SystemExit(vk_daily.main())
         (
             "ok",
             "published",
-            ["quota"]
+            ["quota", "generate_text"]
             + ["generate_image"] * 4
-            + ["generate_text"]
             + ["upload_url", "upload", "save"] * 4
             + ["wall"],
         ),
         (
             "unknown",
             "publication_outcome_unknown",
-            ["quota"]
+            ["quota", "generate_text"]
             + ["generate_image"] * 4
-            + ["generate_text"]
             + ["upload_url", "upload", "save"] * 4
             + ["wall"],
         ),
@@ -137,11 +135,15 @@ raise SystemExit(vk_daily.main())
         ("wrong_owner", "channel_not_authorized", []),
         ("model_disabled", "pipeline_failed", []),
         ("quota", "pipeline_failed", ["quota"]),
-        ("third_image", "pipeline_failed", ["quota"] + ["generate_image"] * 3),
+        (
+            "third_image",
+            "pipeline_failed",
+            ["quota", "generate_text"] + ["generate_image"] * 3,
+        ),
         (
             "empty_caption",
             "invalid_caption",
-            ["quota"] + ["generate_image"] * 4 + ["generate_text"],
+            ["quota", "generate_text"],
         ),
     ],
 )

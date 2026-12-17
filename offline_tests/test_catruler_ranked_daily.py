@@ -115,6 +115,45 @@ async def test_deadline_is_whole_slot_not_per_candidate(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caption", [None, "", "   ", "x" * 401])
+async def test_missing_caption_never_spends_on_images_or_posts(tmp_path, caption):
+    primary = candidate("primary", "cloudflare")
+    primary.generator.generate_text.return_value = (caption, "primary")
+    fallback = candidate("fallback", "independent")
+    image = candidate("image", "cloudflare")
+
+    result, publish = await invoke(tmp_path, (primary, fallback), (image,))
+
+    assert result["status"] == "invalid_caption"
+    fallback.generator.generate_text.assert_not_awaited()
+    image.generator.generate_image.assert_not_awaited()
+    publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_caption_timeout_never_switches_after_unknown_result(tmp_path):
+    async def stalled(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    primary = candidate("primary", "cloudflare")
+    primary.generator.generate_text.side_effect = stalled
+    fallback = candidate("fallback", "independent")
+    image = candidate("image", "cloudflare")
+
+    result, publish = await invoke(
+        tmp_path,
+        (primary, fallback),
+        (image,),
+        deadline=asyncio.get_running_loop().time() + 0.02,
+    )
+
+    assert result["status"] == "generation_deadline_reached"
+    fallback.generator.generate_text.assert_not_awaited()
+    image.generator.generate_image.assert_not_awaited()
+    publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_db_disable_between_images_discards_partial(monkeypatch, tmp_path):
     monkeypatch.setattr(daily, "valid_vk_image", bool)
     a = candidate("a", "first", [(b"partial", "a")])

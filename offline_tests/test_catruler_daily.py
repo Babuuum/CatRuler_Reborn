@@ -92,7 +92,7 @@ def test_full_slot_only_publishes_one_gallery_and_never_repeats(tmp_path):
     )
     assert first["status"] == "published"
     assert second["status"] == "slot_already_claimed"
-    assert core.events == ["quota", *cat_prompts(SLOT), "caption"]
+    assert core.events == ["quota", "caption", *cat_prompts(SLOT)]
     assert posted == [("Тестовая подпись", 4, slot_guid(channel, SLOT))]
 
 
@@ -112,7 +112,40 @@ def test_missing_token_and_duplicate_images_never_publish(tmp_path):
         publish_slot(SLOT, uuid4(), tmp_path, gen, target, adapter_factory=forbidden)
     )
     assert res["status"] == "invalid_or_duplicate_photo"
-    assert "caption" not in gen.events
+    assert gen.events == ["quota", "caption", *cat_prompts(SLOT)[:2]]
+
+
+@pytest.mark.parametrize(
+    "failure,status",
+    [("empty", "invalid_caption"), ("timeout", "generation_deadline_reached")],
+)
+def test_legacy_caption_failure_does_not_generate_images_or_publish(
+    tmp_path, failure, status
+):
+    class CaptionFailure(FakeGenerator):
+        async def generate_text(self, prompt):
+            self.events.append("caption")
+            if failure == "timeout":
+                raise TimeoutError
+            return "   ", "mock"
+
+        async def generate_image(self, prompt):
+            pytest.fail("image generation must not start")
+
+    def forbidden(*args):
+        pytest.fail("publication must not start")
+
+    gen = CaptionFailure()
+    channel = uuid4()
+    target = poster.Platform("vk", "123", GROUP, TOK)
+    result = asyncio.run(
+        publish_slot(SLOT, channel, tmp_path, gen, target, adapter_factory=forbidden)
+    )
+    assert result == {"status": status}
+    assert gen.events == ["quota", "caption"]
+    assert asyncio.run(
+        publish_slot(SLOT, channel, tmp_path, gen, target, adapter_factory=forbidden)
+    ) == {"status": "slot_already_claimed"}
 
 
 @pytest.mark.parametrize("fail_at", [None, 3])
