@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import json
 import os
 import re
 import stat
@@ -21,6 +22,13 @@ REQUIRED = {
     "JWT_SECRET",
     "INTERNAL_SECRET",
 }
+LOCAL_ID_PAIRS = (
+    ("APP_IMAGE", "APP_IMAGE_ID"),
+    ("POSTGRES_IMAGE", "POSTGRES_IMAGE_ID"),
+)
+LOCAL_ID_KEYS = {key for _, key in LOCAL_ID_PAIRS}
+LOCAL_ENGINE = ["docker", "--host", "unix:///var/run/docker.sock"]
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 SAFE_SECRET = re.compile(r"[A-Za-z0-9_-]{32,128}")
 DIGEST = re.compile(r"[a-z0-9./:_-]+@sha256:[0-9a-f]{64}")
 
@@ -46,10 +54,14 @@ def load_config(path: Path) -> dict[str, str]:
         if not line or line.startswith("#"):
             continue
         key, sep, value = line.partition("=")
-        if not sep or key not in {PREFIX + k for k in REQUIRED} or key in values:
+        if (
+            not sep
+            or key not in {PREFIX + k for k in REQUIRED | LOCAL_ID_KEYS}
+            or key in values
+        ):
             raise ValueError("Unexpected or duplicate private configuration field")
         values[key] = value
-    if values.keys() != {PREFIX + k for k in REQUIRED}:
+    if not {PREFIX + k for k in REQUIRED} <= values.keys():
         raise ValueError("Missing private configuration field")
 
     def get(key):
@@ -59,7 +71,22 @@ def load_config(path: Path) -> dict[str, str]:
         raise ValueError("Invalid private instance slug")
     if not re.fullmatch(r"[0-9a-f]{40}", get("SOURCE_SHA")):
         raise ValueError("Expected a full Git source SHA")
-    if not all(DIGEST.fullmatch(get(key)) for key in ("APP_IMAGE", "POSTGRES_IMAGE")):
+    local = {key for key in LOCAL_ID_KEYS if PREFIX + key in values}
+    if local:
+        if local != LOCAL_ID_KEYS or not all(
+            IMAGE_ID.fullmatch(get(key)) for key in local
+        ):
+            raise ValueError("Offline loading requires both exact image config IDs")
+        source = get("SOURCE_SHA")
+        if (
+            get("APP_IMAGE") != f"localhost/catruler-private/app:{source}"
+            or get("POSTGRES_IMAGE")
+            != f"localhost/catruler-private/postgres16:{source}"
+        ):
+            raise ValueError(
+                "Offline loading requires both exact source-bound local tags"
+            )
+    elif not all(DIGEST.fullmatch(get(key)) for key in ("APP_IMAGE", "POSTGRES_IMAGE")):
         raise ValueError("Both container images must use explicit SHA-256 digests")
     if not all(
         SAFE_SECRET.fullmatch(get(key))
@@ -79,16 +106,61 @@ def load_config(path: Path) -> dict[str, str]:
     return values
 
 
+def local_cli_env() -> dict[str, str]:
+    return {"HOME": os.environ.get("HOME", ""), "PATH": os.defpath}
+
+
+def verify_loaded_images(config: dict[str, str]) -> None:
+    if PREFIX + "APP_IMAGE_ID" not in config:
+        return
+    for image_key, id_key in LOCAL_ID_PAIRS:
+        try:
+            data = json.loads(
+                subprocess.check_output(
+                    [
+                        *LOCAL_ENGINE,
+                        "image",
+                        "inspect",
+                        "--format",
+                        "{{json .}}",
+                        config[PREFIX + image_key],
+                    ],
+                    cwd=ROOT,
+                    env=local_cli_env(),
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            )
+        except (OSError, subprocess.SubprocessError, ValueError):
+            raise ValueError("Local Docker image inspection failed") from None
+        if not isinstance(data, dict) or (
+            data.get("Id") != config[PREFIX + id_key]
+            or data.get("Os") != "linux"
+            or data.get("Architecture") != "amd64"
+        ):
+            raise ValueError("Loaded image ID or Linux amd64 platform did not match")
+        if image_key == "APP_IMAGE":
+            settings = data.get("Config")
+            labels = settings.get("Labels") if isinstance(settings, dict) else None
+            if (
+                not isinstance(labels, dict)
+                or labels.get("org.opencontainers.image.revision")
+                != config[PREFIX + "SOURCE_SHA"]
+            ):
+                raise ValueError(
+                    "Loaded application image revision did not match source"
+                )
+
+
 def render_command(config: dict[str, str]) -> tuple[list[str], dict[str, str]]:
     # Do not pass inherited Compose overrides, credentials or .env locations.
     env = {
-        "HOME": os.environ.get("HOME", ""),
-        "PATH": os.defpath,
+        **local_cli_env(),
         "COMPOSE_DISABLE_ENV_FILE": "1",
     }
     env.update(config)
     return [
-        "docker",
+        *LOCAL_ENGINE,
         "compose",
         "-f",
         str(COMPOSE),
@@ -104,7 +176,7 @@ def render_command(config: dict[str, str]) -> tuple[list[str], dict[str, str]]:
 def checkout_identity() -> tuple[str, bytes]:
     # Never let inherited Git worktree, object, config or index overrides
     # redirect validation to a checkout other than ROOT.
-    env = {"PATH": os.defpath, "HOME": os.environ.get("HOME", "")}
+    env = local_cli_env()
     base = {"cwd": ROOT, "env": env, "stderr": subprocess.DEVNULL, "timeout": 5}
     head = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], encoding="ascii", **base
@@ -128,6 +200,7 @@ def main() -> int:
             raise ValueError(
                 "Checkout must be clean and match the pinned Git source SHA"
             )
+        verify_loaded_images(config)
         command, env = render_command(config)
         result = subprocess.run(
             command,

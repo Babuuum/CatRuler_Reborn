@@ -51,6 +51,38 @@ override основной установки. Не объединять его �
    используя обычный .env и внешние переменные проекта. Не запускайте
    `config` без `--quiet` с реальными секретами: полный рендер содержит DSN.
 
+## Опционально: передать образы без публикации в реестр
+
+[Docker load](https://docs.docker.com/reference/cli/docker/image/load/) восстанавливает
+теги архива. Не считать ID конфигурации образа (`docker image inspect .Id`) manifest
+digest и не подставлять его в `registry/repo@sha256:…`. Это другой режим:
+
+1. На стороне сборки подготовить два linux/amd64 образа для согласованного релиза
+   и точные одноразовые локальные теги: `localhost/catruler-private/app:<полный Git SHA>`
+   и `localhost/catruler-private/postgres16:<тот же полный Git SHA>`. Приложение обязано
+   иметь OCI label `org.opencontainers.image.revision` с тем же полным SHA
+   в **самом образе**. Использовать проверенный PostgreSQL 16 и записать его
+   исходную ссылку и digest отдельно.
+2. Подготовить docker-archive с этими тегами и `SHA256SUMS` архива/архивов.
+   Передать файлы приватным каналом, а ожидаемые SHA-256 архива, ID обоих
+   образов и source SHA подтвердить по независимому доверенному каналу.
+   Сверить `sha256sum -c SHA256SUMS` на цели и сравнить ожидаемые хеши перед
+   отдельно разрешённой загрузкой. Эта проверка не разрешает запуск.
+3. Для уже загруженных образов записать два точных тега в прежние поля
+   `CATRULER_PRIVATE_APP_IMAGE`, `CATRULER_PRIVATE_POSTGRES_IMAGE`, а
+   ожидаемые независимые ID формата `sha256:<64 hex>` в
+   `CATRULER_PRIVATE_APP_IMAGE_ID`, `CATRULER_PRIVATE_POSTGRES_IMAGE_ID`.
+   Оба ID обязательны вместе; не смешивать этот режим с repo digest.
+   Подстановка плавающих тегов и загрузка при отсутствии образа запрещены.
+4. Прогнать `preflight.py` непосредственно перед каждой командой изменения
+   состояния ниже. Он не вызывает load, а только сверяет оба локальных
+   образа по ID и linux/amd64 через системный Unix-сокет Docker; проверяет
+   исходный SHA приложения по label образа и не печатает вывод инспекции.
+   Не менять теги между сверкой и запуском. После старта db/api оператор
+   должен проверить `docker --host unix:///var/run/docker.sock container inspect --format '{{.Image}}' <ID из private_compose ps -q db|api>`.
+   Сравнить оба ID с доверенной записью; при расхождении остановить только
+   приватный проект, сохранить том и не продолжать миграцию или запуск API.
+
 ## Только после явного допуска: порядок действий
 
 Операции запуска ниже — только после подтверждения владельцем точного
@@ -64,7 +96,7 @@ override основной установки. Не объединять его �
 config='/absolute/path/private.env'
 private_compose() {
   env -i PATH=/usr/bin:/bin HOME="$HOME" COMPOSE_DISABLE_ENV_FILE=1 \
-    docker compose --env-file "$config" \
+    docker --host unix:///var/run/docker.sock compose --env-file "$config" \
     -f deploy/catruler-private/compose.yaml "$@"
 }
 private_compose up -d --wait db

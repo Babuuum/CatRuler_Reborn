@@ -1,7 +1,7 @@
 name: catruler-private-${CATRULER_PRIVATE_INSTANCE:?set a new private instance slug}
 
 x-app-settings: &app-settings
-  image: ${CATRULER_PRIVATE_APP_IMAGE:?use the reviewed application image digest}
+  image: ${CATRULER_PRIVATE_APP_IMAGE:?use a reviewed app digest or verified offline-loaded tag}
   pull_policy: never
   networks: [private]
   restart: "no"
@@ -25,7 +25,7 @@ x-app-settings: &app-settings
 
 services:
   db:
-    image: ${CATRULER_PRIVATE_POSTGRES_IMAGE:?use a reviewed PostgreSQL 16 image digest}
+    image: ${CATRULER_PRIVATE_POSTGRES_IMAGE:?use a reviewed PostgreSQL 16 digest or verified offline-loaded tag}
     pull_policy: never
     networks: [private]
     restart: "no"
