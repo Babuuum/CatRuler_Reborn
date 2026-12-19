@@ -190,7 +190,9 @@ class VKAdapter(BaseAdapter):
             pending = []
             blocked = []
             rejected_errors = {}
-            async with httpx.AsyncClient(timeout=self._timeout()) as client:
+            async with httpx.AsyncClient(
+                timeout=self._timeout(), trust_env=False, follow_redirects=False
+            ) as client:
                 for index, image in enumerate(images):
                     with vk_scope(frame=index + 1):
                         attachment = await progress.attachment(index, image)
@@ -286,7 +288,9 @@ class VKAdapter(BaseAdapter):
             return self._failed("VK photo authorization missing or expired")
         wall_started = False
         try:
-            async with httpx.AsyncClient(timeout=self._timeout()) as client:
+            async with httpx.AsyncClient(
+                timeout=self._timeout(), trust_env=False, follow_redirects=False
+            ) as client:
                 attachments: list[str] = []
                 for index, image in enumerate(images):
                     with vk_scope(frame=index + 1 if guid is not None else None):
@@ -455,7 +459,8 @@ class VKAdapter(BaseAdapter):
                 return response.json()
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
-                if status not in {500, 502, 503, 504}:
+                # A temporary upload URL can disappear after it is issued.
+                if status not in {404, 500, 502, 503, 504}:
                     raise
             except (
                 httpx.ConnectError,
