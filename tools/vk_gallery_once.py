@@ -7,15 +7,18 @@ import json
 import os
 import re
 import stat
+import sys
 from pathlib import Path
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.db.models.models import PlatformEnum
+from app.core.logging import setup_logging
 from app.core.services.posters.poster import Platform, VKAdapter, valid_vk_image
 from app.core.services.posters.vk_auth import load_grant
 from app.core.services.posters.vk_id_refresh import renewable_photo_token
+from app.core.services.posters.vk_logging import vk_event, vk_scope
 from app.core.settings import get_settings
 from app.repositories import channel_repo
 from app.services.catruler_daily import claim_slot
@@ -159,10 +162,13 @@ async def send(owner, channel, group, caption, state, guid, images):
                     except Exception:
                         pass
             return {"status": "gallery_already_claimed"}
+        vk_event("authorization", "dispatch")
         async with asyncio.timeout(TIMEOUT):
             platform = await authorize(settings, owner, channel, group)
         if platform is None:
+            vk_event("authorization", "vk_authorization_required")
             return {"status": "vk_authorization_required"}
+        vk_event("authorization", "finish")
         if getattr(settings, "CATRULER_PROGRESS_REDIS_ENABLED", False) is True:
             return await send_resumable(
                 settings, owner, channel, group, caption, state, guid, images, platform
@@ -272,19 +278,25 @@ def main(argv=None):
         result = {"status": "approval_or_state_required"}
     else:
         try:
-            result = asyncio.run(
-                send(
-                    args.owner,
-                    args.channel,
-                    args.group,
-                    args.caption,
-                    args.state_dir,
-                    guid,
-                    images,
+            setup_logging(stream=sys.stderr, json_output=True)
+            with vk_scope(guid=guid):
+                vk_event("job", "start")
+                result = asyncio.run(
+                    send(
+                        args.owner,
+                        args.channel,
+                        args.group,
+                        args.caption,
+                        args.state_dir,
+                        guid,
+                        images,
+                    )
                 )
-            )
+                vk_event("job", result["status"])
         except Exception:
             result = {"status": "preflight_unavailable"}
+            with vk_scope(guid=guid):
+                vk_event("job", "preflight_unavailable")
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result["status"] in {"dry_run", "published"} else 2
 

@@ -46,3 +46,12 @@ with `generation_result_unresolved`, even if the rest of the cache survives.
 It only continues work for frames not dispatched, or switches ranked routes
 after a separately verified typed denial. It does not risk charging twice to
 recover a missing body.
+
+The two CatRuler CLI entry points emit the result as one JSON document on
+stdout and lifecycle events as JSON on stderr during real runs. Dry-run
+remains offline and quiet. Events include the opaque job GUID, one-based
+frame number when applicable, stage, attempt, HTTP status and allowlisted
+VK error codes/reasons. For VK code 100 the logger may identify `photo`,
+`group_id` or another known parameter, but never includes its value, the raw
+error message, request parameters, signed URLs, private photo IDs, content
+or credentials. HTTP client request logging is suppressed.

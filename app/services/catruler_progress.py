@@ -13,6 +13,7 @@ from pathlib import Path
 from cryptography.fernet import InvalidToken
 from redis.asyncio import Redis
 
+from app.core.services.posters.vk_logging import vk_event, vk_scope
 from app.core.utils.crypto import decrypt, encrypt
 
 TTL = 48 * 3600
@@ -137,6 +138,8 @@ class GalleryProgress:
 
     async def _put(self, key, data):
         await self.client.set(self.prefix + key, data, ex=TTL)
+        if key in {"caption", "prompt", "profile", "image_route", "post_url"}:
+            vk_event("redis", "stored", asset=key)
 
     @staticmethod
     def _text_size(name):
@@ -151,7 +154,10 @@ class GalleryProgress:
 
     async def text(self, name):
         data = await self._get(name, 4 * self._text_size(name))
-        return data.decode() if data is not None else None
+        if data is not None:
+            vk_event("redis", "reused", asset=name)
+            return data.decode()
+        return None
 
     async def save_rejection(self, index, code):
         if isinstance(code, int) and not isinstance(code, bool) and 0 < code <= 100000:
@@ -176,12 +182,18 @@ class GalleryProgress:
         return f"image:{self._index(index)}{suffix}"
 
     async def image(self, index, variant=None):
-        return await self._get(self._image_key(index, variant), MAX_FRAME)
+        data = await self._get(self._image_key(index, variant), MAX_FRAME)
+        if data is not None:
+            with vk_scope(frame=index + 1):
+                vk_event("redis", "reused", asset="frame")
+        return data
 
     async def save_image(self, index, image, variant=None):
         if not isinstance(image, bytes) or not 8 < len(image) <= MAX_FRAME:
             raise ValueError("Invalid frame size")
         await self._put(self._image_key(index, variant), image)
+        with vk_scope(frame=index + 1):
+            vk_event("redis", "stored", asset="frame")
 
     def _attachment_scope(self, index, image):
         return f"{self.prefix}{self._index(index)}:{hashlib.sha256(image).hexdigest()}:"
@@ -207,6 +219,8 @@ class GalleryProgress:
             raise ValueError("Invalid VK attachment")
         value = encrypt(self._attachment_scope(index, image) + attachment)
         await self._put(f"attachment:{self._index(index)}", value.encode())
+        with vk_scope(frame=index + 1):
+            vk_event("redis", "stored", asset="attachment")
 
     async def save_post(self, post_id):
         if not re.fullmatch(r"[1-9][0-9]{0,18}", str(post_id)):
@@ -245,6 +259,7 @@ async def save_terminal_receipt(state, guid, result, progress):
         write_receipt(state, guid, result)
     except OSError:
         return {**result, "receipt_saved": False}
+    vk_event("wall", "receipt_saved")
     if result["status"] == "published":
         try:
             await progress.save_post(result["post_id"])
@@ -284,6 +299,7 @@ async def restore_terminal_result(state, guid, progress, status):
     result.update(post_id=str(post_id), post_url=url)
     try:
         await progress.save_post(post_id)
+        vk_event("redis", "cache_backfilled", asset="post_url")
     except Exception:
         result["cache_saved"] = False
     return result

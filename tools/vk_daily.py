@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -16,6 +17,7 @@ from app.core.services.generation.post_generator import PostGenerator
 from app.core.services.posters.poster import Platform
 from app.core.services.posters.vk_auth import load_grant
 from app.core.services.posters.vk_id_refresh import renewable_photo_token
+from app.core.services.posters.vk_logging import vk_event, vk_scope
 from app.core.settings import get_settings
 from app.repositories import channel_repo
 from app.services.catruler_daily import (
@@ -25,6 +27,7 @@ from app.services.catruler_daily import (
     cat_prompt,
     moscow_slot,
     publish_slot,
+    slot_guid,
 )
 from app.services.catruler_model_priority import get_model_priorities
 from app.services.model_availability_service import ensure_enabled
@@ -33,6 +36,22 @@ from app.services.model_usage import ModelUsage, record_availability_failure
 
 async def run(slot: str) -> dict:
     settings = get_settings()
+    try:
+        guid = slot_guid(UUID(settings.CATRULER_DAILY_CHANNEL_ID), slot)
+    except (ValueError, TypeError, AttributeError):
+        guid = None
+    with vk_scope(guid=guid):
+        vk_event("job", "start")
+        try:
+            result = await _run(slot, settings)
+        except Exception as exc:
+            vk_event("job", "pipeline_failed", error_type=type(exc).__name__)
+            raise
+        vk_event("job", result["status"])
+        return result
+
+
+async def _run(slot: str, settings) -> dict:
     if not settings.CATRULER_DAILY_ENABLED:
         return {"status": "disabled"}
     owner_id = UUID(settings.CATRULER_DAILY_OWNER_ID)
@@ -87,6 +106,7 @@ async def run(slot: str) -> dict:
         return None
 
     try:
+        vk_event("authorization", "dispatch")
         async with sessions() as db:
             channel = await channel_repo.get_by_id(db, channel_id)
             if (
@@ -123,6 +143,8 @@ async def run(slot: str) -> dict:
                 )
             if not photo_token:
                 return {"status": "vk_authorization_required"}
+            vk_event("authorization", "finish")
+            vk_event("model_preflight", "dispatch")
             priorities = await get_model_priorities(db, channel_id)
             chains = {
                 kind: priorities[kind] or ((key,) if key else ())
@@ -153,6 +175,7 @@ async def run(slot: str) -> dict:
                             )
                         )
                     ranked[kind] = tuple(candidates)
+            vk_event("model_preflight", "finish")
             target = Platform(
                 "vk",
                 channel.vk_config.group_id,
@@ -199,7 +222,7 @@ def main() -> int:
         elif slot is None:
             result = {"status": "outside_schedule"}
         else:
-            setup_logging()
+            setup_logging(stream=sys.stderr, json_output=True)
             result = asyncio.run(run(slot))
     except Exception as exc:
         # Never log parameter payloads or provider errors containing credentials.

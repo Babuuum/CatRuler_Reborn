@@ -17,6 +17,7 @@ from app.core.services.generation.post_generator import FreeOnlyDenied
 from app.core.services.generation.provider_foundation.routes import MAX_IMAGE_SEED
 from app.core.services.generation.quota_denial import DefinitiveQuotaDeniedError
 from app.core.services.posters.poster import Platform, VKAdapter, valid_vk_image
+from app.core.services.posters.vk_logging import vk_event, vk_scope
 from app.services.catruler_progress import GalleryProgress, progress_lock
 from app.services.catruler_prompts import ROLES, STYLES, render_cat_prompt
 
@@ -52,10 +53,40 @@ def slot_image_seeds(slot: str) -> tuple[int, ...]:
     return tuple(random.Random(seed).sample(range(1, MAX_IMAGE_SEED + 1), IMAGE_COUNT))
 
 
-async def _generate_slot_image(generator, prompt, seed):
-    if getattr(generator, "supports_image_seed", False) is True:
-        return await generator.generate_image(prompt, seed=seed)
-    return await generator.generate_image(prompt)
+async def _generate_slot_image(generator, prompt, seed, index=None):
+    with vk_scope(frame=index + 1 if index is not None else None):
+        vk_event("generation", "dispatch", asset="frame")
+        try:
+            if getattr(generator, "supports_image_seed", False) is True:
+                result = await generator.generate_image(prompt, seed=seed)
+            else:
+                result = await generator.generate_image(prompt)
+        except Exception as exc:
+            vk_event(
+                "generation",
+                "pipeline_failed",
+                asset="frame",
+                error_type=type(exc).__name__,
+            )
+            raise
+        vk_event("generation", "finish", asset="frame")
+        return result
+
+
+async def _generate_slot_caption(generator, prompt):
+    vk_event("generation", "dispatch", asset="caption")
+    try:
+        result = await generator.generate_text(prompt)
+    except Exception as exc:
+        vk_event(
+            "generation",
+            "pipeline_failed",
+            asset="caption",
+            error_type=type(exc).__name__,
+        )
+        raise
+    vk_event("generation", "finish", asset="caption")
+    return result
 
 
 def slot_guid(channel: UUID, slot: str) -> str:
@@ -184,8 +215,13 @@ async def _ranked_content(chains, admit, prompt, seeds, progress=None):
             await admit(kind, candidate.key)
         except LocalModelDisabledError:
             return False
+        asset = "frame" if kind == "image" else "caption"
+        vk_event("model_preflight", "dispatch", asset=asset)
         status = await candidate.generator.provider_status(
             candidate.key, image=kind == "image"
+        )
+        vk_event(
+            "model_preflight", "finish" if status.allowed else "blocked", asset=asset
         )
         classify_local(status, candidate)
         return status.allowed
@@ -214,7 +250,7 @@ async def _ranked_content(chains, admit, prompt, seeds, progress=None):
                     await admit(kind, candidate.key)
                     operation = f"ranked:text:{candidate.key}"
                     _claim_generation(progress, operation, "caption")
-                    text, _ = await generator.generate_text(prompt)
+                    text, _ = await _generate_slot_caption(generator, prompt)
                     return text
                 images = []
                 for index, seed in enumerate(seeds):
@@ -227,7 +263,9 @@ async def _ranked_content(chains, admit, prompt, seeds, progress=None):
                         await admit(kind, candidate.key)
                         operation = f"ranked:image:{candidate.key}:{index}"
                         _claim_generation(progress, operation, "image", index + 1)
-                        image, _ = await _generate_slot_image(generator, prompt, seed)
+                        image, _ = await _generate_slot_image(
+                            generator, prompt, seed, index
+                        )
                         if not valid_vk_image(image) or image in images:
                             return None
                         if progress is not None:
@@ -325,14 +363,18 @@ async def publish_slot(
                     return content
                 caption, images = content
             else:
+                vk_event("model_preflight", "dispatch")
                 await generator.preflight_pair()
-                text, _ = await generator.generate_text(prompt)
+                vk_event("model_preflight", "finish")
+                text, _ = await _generate_slot_caption(generator, prompt)
                 caption = text.strip() if isinstance(text, str) else ""
                 if not caption or len(caption) > 400:
                     return {"status": "invalid_caption"}
                 images = []
-                for seed in seeds:
-                    image, _ = await _generate_slot_image(generator, prompt, seed)
+                for index, seed in enumerate(seeds):
+                    image, _ = await _generate_slot_image(
+                        generator, prompt, seed, index
+                    )
                     if not valid_vk_image(image) or image in images:
                         return {"status": "invalid_or_duplicate_photo"}
                     images.append(image)
@@ -455,10 +497,12 @@ async def _publish_resumable_slot(
                         return content
                     caption, images = content
                 else:
+                    vk_event("model_preflight", "dispatch")
                     await generator.preflight_pair()
+                    vk_event("model_preflight", "finish")
                     if cached_caption is None:
                         _claim_generation(progress, "single:caption", "caption")
-                        text, _ = await generator.generate_text(prompt)
+                        text, _ = await _generate_slot_caption(generator, prompt)
                         caption = text.strip() if isinstance(text, str) else ""
                         if not caption or len(caption) > 400:
                             return {"status": "invalid_caption"}
@@ -473,7 +517,7 @@ async def _publish_resumable_slot(
                                 progress, f"single:image:{index}", "image", index + 1
                             )
                             image, _ = await _generate_slot_image(
-                                generator, prompt, seed
+                                generator, prompt, seed, index
                             )
                             if not valid_vk_image(image) or image in images:
                                 return {"status": "invalid_or_duplicate_photo"}

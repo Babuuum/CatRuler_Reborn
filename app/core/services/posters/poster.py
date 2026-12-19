@@ -7,6 +7,7 @@ import httpx
 import structlog
 
 from app.core.services.posters.vk_auth import trusted_upload_url
+from app.core.services.posters.vk_logging import vk_event, vk_http_post, vk_scope
 from app.core.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -171,82 +172,102 @@ class VKAdapter(BaseAdapter):
     ) -> PublishResult:
         if len(images) != 4 or not re.fullmatch(r"[a-f0-9]{32}", guid):
             return self._failed("CatRuler gallery requires four photos and a slot ID")
-        return await self._publish_images(text, images, guid=guid)
+        with vk_scope(guid=guid):
+            return await self._publish_images(text, images, guid=guid)
 
     async def publish_resumable_gallery(self, text, images, *, guid, progress, claim):
         """Cache saved photos, but dispatch wall.post only after the durable claim."""
-        if (
-            len(images) != 4
-            or not re.fullmatch(r"[a-f0-9]{32}", guid)
-            or not all(valid_vk_image(image) for image in images)
-            or len(set(images)) != 4
-            or not self.platform.photo_token
-        ):
-            return {"status": "invalid_gallery"}
-        attachments = []
-        pending = []
-        blocked = []
-        rejected_errors = {}
-        async with httpx.AsyncClient(timeout=self._timeout()) as client:
-            for index, image in enumerate(images):
-                attachment = await progress.attachment(index, image)
-                if attachment is None:
-                    if index:
-                        await asyncio.sleep(1)
-                    if progress.frame_save_started(index):
-                        blocked.append(index + 1)
-                        code = await progress.rejection(index)
-                        if code is not None:
-                            rejected_errors[index + 1] = code
-                        continue
-                    try:
-                        attachment = await self._upload_photo(
-                            client,
-                            image,
-                            before_save=lambda: progress.claim_frame_save(index),
-                        )
-                    except VKPhotoSaveRejectedError as exc:
-                        await progress.save_rejection(index, exc.code)
-                        rejected_errors[index + 1] = exc.code
-                        attachment = None
-                    except httpx.HTTPError:
-                        attachment = None
-                    if attachment is not None:
-                        await progress.save_attachment(index, image, attachment)
-                if attachment is None:
-                    (blocked if progress.frame_save_started(index) else pending).append(
-                        index + 1
+        with vk_scope(guid=guid):
+            if (
+                len(images) != 4
+                or not re.fullmatch(r"[a-f0-9]{32}", guid)
+                or not all(valid_vk_image(image) for image in images)
+                or len(set(images)) != 4
+                or not self.platform.photo_token
+            ):
+                return {"status": "invalid_gallery"}
+            attachments = []
+            pending = []
+            blocked = []
+            rejected_errors = {}
+            async with httpx.AsyncClient(timeout=self._timeout()) as client:
+                for index, image in enumerate(images):
+                    with vk_scope(frame=index + 1):
+                        attachment = await progress.attachment(index, image)
+                        if attachment is not None:
+                            vk_event("redis", "reused", asset="attachment")
+                        if attachment is None:
+                            if index:
+                                await asyncio.sleep(1)
+                            if progress.frame_save_started(index):
+                                vk_event("save", "blocked")
+                                blocked.append(index + 1)
+                                code = await progress.rejection(index)
+                                if code is not None:
+                                    rejected_errors[index + 1] = code
+                                continue
+                            try:
+                                attachment = await self._upload_photo(
+                                    client,
+                                    image,
+                                    before_save=lambda: progress.claim_frame_save(
+                                        index
+                                    ),
+                                )
+                            except VKPhotoSaveRejectedError as exc:
+                                await progress.save_rejection(index, exc.code)
+                                rejected_errors[index + 1] = exc.code
+                                attachment = None
+                            except httpx.HTTPError:
+                                attachment = None
+                            if attachment is not None:
+                                await progress.save_attachment(index, image, attachment)
+                        if attachment is None:
+                            vk_event(
+                                "job",
+                                (
+                                    "blocked"
+                                    if progress.frame_save_started(index)
+                                    else "pending"
+                                ),
+                                asset="frame",
+                            )
+                            (
+                                blocked
+                                if progress.frame_save_started(index)
+                                else pending
+                            ).append(index + 1)
+                        else:
+                            attachments.append(attachment)
+                if pending or blocked:
+                    return {
+                        "status": "gallery_pending",
+                        "pending_frames": pending,
+                        "blocked_frames": blocked,
+                        **({"save_errors": rejected_errors} if rejected_errors else {}),
+                    }
+                if len(set(attachments)) != 4:
+                    return {"status": "duplicate_attachments"}
+                if not claim():
+                    vk_event("wall", "claim_rejected")
+                    return {"status": "gallery_already_claimed"}
+                try:
+                    result = await self._wall_post(
+                        client, text, ",".join(attachments), guid=guid
                     )
-                else:
-                    attachments.append(attachment)
-            if pending or blocked:
-                return {
-                    "status": "gallery_pending",
-                    "pending_frames": pending,
-                    "blocked_frames": blocked,
-                    **({"save_errors": rejected_errors} if rejected_errors else {}),
-                }
-            if len(set(attachments)) != 4:
-                return {"status": "duplicate_attachments"}
-            if not claim():
-                return {"status": "gallery_already_claimed"}
-            try:
-                result = await self._wall_post(
-                    client, text, ",".join(attachments), guid=guid
-                )
-            except Exception:
+                except Exception:
+                    return {"status": "publication_outcome_unknown"}
+            if result.unknown_outcome:
                 return {"status": "publication_outcome_unknown"}
-        if result.unknown_outcome:
-            return {"status": "publication_outcome_unknown"}
-        if not result.success:
-            return {"status": "publication_failed"}
-        if not re.fullmatch(r"[1-9][0-9]{0,18}", str(result.post_id)):
-            return {"status": "publication_outcome_unknown"}
-        return {
-            "status": "published",
-            "post_id": str(result.post_id),
-            "post_url": f"https://vk.com/wall-{self.platform.channel_id}_{result.post_id}",
-        }
+            if not result.success:
+                return {"status": "publication_failed"}
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", str(result.post_id)):
+                return {"status": "publication_outcome_unknown"}
+            return {
+                "status": "published",
+                "post_id": str(result.post_id),
+                "post_url": f"https://vk.com/wall-{self.platform.channel_id}_{result.post_id}",
+            }
 
     def _failed(self, reason: str) -> PublishResult:
         return PublishResult(
@@ -268,12 +289,13 @@ class VKAdapter(BaseAdapter):
             async with httpx.AsyncClient(timeout=self._timeout()) as client:
                 attachments: list[str] = []
                 for index, image in enumerate(images):
-                    if guid is not None and index:
-                        await asyncio.sleep(1)
-                    attachment = await self._upload_photo(client, image)
-                    if attachment is None:
-                        return self._failed("Failed to upload photo")
-                    attachments.append(attachment)
+                    with vk_scope(frame=index + 1 if guid is not None else None):
+                        if guid is not None and index:
+                            await asyncio.sleep(1)
+                        attachment = await self._upload_photo(client, image)
+                        if attachment is None:
+                            return self._failed("Failed to upload photo")
+                        attachments.append(attachment)
                 if len(set(attachments)) != len(attachments):
                     return self._failed("VK returned duplicate photo IDs")
                 wall_started = True
@@ -367,8 +389,8 @@ class VKAdapter(BaseAdapter):
             }
             if before_save is not None and not before_save():
                 return None
-            save_response = await client.post(
-                base.format(method="photos.saveWallPhoto"), data=data
+            save_response = await vk_http_post(
+                client, "save", base.format(method="photos.saveWallPhoto"), data=data
             )
             save_response.raise_for_status()
             response = save_response.json()
@@ -410,16 +432,24 @@ class VKAdapter(BaseAdapter):
         png = image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
         name, mime = ("image.png", "image/png") if png else ("image.jpg", "image/jpeg")
         for attempt in range(len(delays) + 1):
-            grant = await client.post(
-                base.format(method="photos.getWallUploadServer"), data=params
+            grant = await vk_http_post(
+                client,
+                "upload_address",
+                base.format(method="photos.getWallUploadServer"),
+                data=params,
+                attempt=attempt + 1,
             )
             grant.raise_for_status()
             upload_url = grant.json()["response"]["upload_url"]
             if not isinstance(upload_url, str) or not trusted_upload_url(upload_url):
                 return None
             try:
-                response = await client.post(
-                    upload_url, files={"photo": (name, image_bytes, mime)}
+                response = await vk_http_post(
+                    client,
+                    "upload",
+                    upload_url,
+                    files={"photo": (name, image_bytes, mime)},
+                    attempt=attempt + 1,
                 )
                 response.raise_for_status()
                 return response.json()
@@ -427,26 +457,19 @@ class VKAdapter(BaseAdapter):
                 status = exc.response.status_code
                 if status not in {500, 502, 503, 504}:
                     raise
-                reason = "temporary_http"
             except (
                 httpx.ConnectError,
                 httpx.TimeoutException,
                 httpx.RemoteProtocolError,
             ):
-                status, reason = None, "upload_transport"
+                status = None
             except ValueError:
-                status, reason = response.status_code, "upload_not_json"
+                status = response.status_code
+                vk_event("upload", "malformed", http_status=status, attempt=attempt + 1)
             if attempt == len(delays):
-                logger.warning(
-                    "vk_photo_upload_exhausted", reason=reason, http_status=status
-                )
+                vk_event("upload", "exhausted", http_status=status, attempt=attempt + 1)
                 return None
-            logger.warning(
-                "vk_photo_upload_retry",
-                reason=reason,
-                http_status=status,
-                delay_seconds=delays[attempt],
-            )
+            vk_event("upload", "retry", http_status=status, attempt=attempt + 1)
             await asyncio.sleep(delays[attempt])
         return None
 
@@ -478,9 +501,8 @@ class VKAdapter(BaseAdapter):
         if guid:
             params["guid"] = guid
 
-        response = await client.post(
-            self.BASE.format(method="wall.post"),
-            data=params,
+        response = await vk_http_post(
+            client, "wall", self.BASE.format(method="wall.post"), data=params
         )
         response.raise_for_status()
         try:
