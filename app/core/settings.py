@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     CATRULER_DAILY_ENABLED: bool = False
     CATRULER_DAILY_STATE_DIR: str = ""
     CATRULER_GALLERY_STATE_DIR: str = ""
+    CATRULER_PROGRESS_REDIS_ENABLED: bool = False
     CATRULER_DAILY_OWNER_ID: str = ""
     CATRULER_DAILY_CHANNEL_ID: str = ""
     CATRULER_DAILY_GROUP_ID: str = ""

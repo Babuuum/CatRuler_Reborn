@@ -7,7 +7,6 @@ import json
 import os
 import re
 import stat
-import tempfile
 from pathlib import Path
 from uuid import UUID
 
@@ -20,6 +19,13 @@ from app.core.services.posters.vk_id_refresh import renewable_photo_token
 from app.core.settings import get_settings
 from app.repositories import channel_repo
 from app.services.catruler_daily import claim_slot
+from app.services.catruler_progress import (
+    GalleryProgress,
+    progress_lock,
+    restore_terminal_result,
+    save_terminal_receipt,
+    write_receipt,
+)
 from tools.functional.image_validation import image_extension
 
 MAX_IMAGE = 10 * 1024 * 1024
@@ -113,24 +119,6 @@ async def authorize(settings, owner, channel, group):
     )
 
 
-def write_receipt(state, guid, result):
-    fd, filename = tempfile.mkstemp(prefix=f"{guid}.", suffix=".tmp", dir=state)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as file:
-            json.dump(result, file)
-            file.write("\n")
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(filename, state / f"{guid}.receipt.json")
-        directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        Path(filename).unlink(missing_ok=True)
-
-
 async def send(owner, channel, group, caption, state, guid, images):
     settings = get_settings()
     try:
@@ -157,11 +145,28 @@ async def send(owner, channel, group, caption, state, guid, images):
         except FileNotFoundError:
             pass
         else:
+            if getattr(settings, "CATRULER_PROGRESS_REDIS_ENABLED", False) is True:
+                progress = GalleryProgress.connect(
+                    settings.REDIS_URL, f"{owner}:{channel}", group, guid
+                )
+                try:
+                    return await restore_terminal_result(
+                        state, guid, progress, "gallery_already_claimed"
+                    )
+                finally:
+                    try:
+                        await progress.close()
+                    except Exception:
+                        pass
             return {"status": "gallery_already_claimed"}
         async with asyncio.timeout(TIMEOUT):
             platform = await authorize(settings, owner, channel, group)
         if platform is None:
             return {"status": "vk_authorization_required"}
+        if getattr(settings, "CATRULER_PROGRESS_REDIS_ENABLED", False) is True:
+            return await send_resumable(
+                settings, owner, channel, group, caption, state, guid, images, platform
+            )
         if not claim_slot(state, guid):
             return {"status": "gallery_already_claimed"}
     except Exception:
@@ -191,6 +196,50 @@ async def send(owner, channel, group, caption, state, guid, images):
     except OSError:
         return {**receipt, "receipt_saved": False}
     return {**receipt, "receipt_saved": True}
+
+
+async def send_resumable(
+    settings, owner, channel, group, caption, state, guid, images, platform
+):
+    with progress_lock(state, guid) as acquired:
+        if not acquired:
+            return {"status": "gallery_busy"}
+        progress = GalleryProgress.connect(
+            settings.REDIS_URL, f"{owner}:{channel}", group, guid
+        )
+        try:
+            if (state / f"{guid}.claimed").exists():
+                return await restore_terminal_result(
+                    state, guid, progress, "gallery_already_claimed"
+                )
+            if not await progress.bind(state, guid, claim_slot):
+                return {"status": "gallery_progress_lost"}
+            await progress.save_text("caption", caption)
+            for index, image in enumerate(images):
+                if await progress.image(index) != image:
+                    await progress.save_image(index, image)
+            async with asyncio.timeout(TIMEOUT):
+                result = await VKAdapter(platform).publish_resumable_gallery(
+                    caption,
+                    images,
+                    guid=guid,
+                    progress=progress,
+                    claim=lambda: claim_slot(state, guid),
+                )
+            return await save_terminal_receipt(state, guid, result, progress)
+        except Exception as exc:
+            if (state / f"{guid}.claimed").exists():
+                result = {"status": "publication_outcome_unknown"}
+                return await save_terminal_receipt(state, guid, result, progress)
+            return {
+                "status": "gallery_progress_unavailable",
+                "reason": type(exc).__name__,
+            }
+        finally:
+            try:
+                await progress.close()
+            except Exception:
+                pass
 
 
 def main(argv=None):

@@ -169,6 +169,13 @@ async def run(slot: str) -> dict:
             ranked_chains=ranked,
             admit=ranked_admission,
             deadline=deadline,
+            progress_redis_url=(
+                settings.REDIS_URL
+                if getattr(settings, "CATRULER_PROGRESS_REDIS_ENABLED", False) is True
+                else None
+            ),
+            owner=owner_id,
+            progress_profile=f'{model["text"]}:{model["image"]}',
         )
     finally:
         await engine.dispose()
