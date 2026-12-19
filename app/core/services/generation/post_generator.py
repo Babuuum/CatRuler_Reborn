@@ -273,6 +273,25 @@ class _GenerationFoundationTransport(httpx.AsyncBaseTransport):
         self._metadata_client = metadata_client
 
     async def handle_async_request(self, request):
+        manual = self._generator._daily_workers_free_policy
+        if manual is not None:
+            if not manual.matches_request(self._config, request):
+                raise FoundationError("Owner Workers Free route mismatch")
+            route = self._generator._usage_route(self._config)
+            if route is None:
+                raise FoundationError("Owner Workers Free route unavailable")
+            if self._generator.retry_admission is not None:
+                await self._generator.retry_admission(route.kind, route.model_key)
+            await self._generator._check_dispatch(self._config, self._metadata_client)
+            remaining = self._generator._retry_budget().remaining
+            if remaining <= 0:
+                raise GenerationTransportLimitError("generation_deadline_reached")
+            request.extensions["timeout"] = timeout_fields(remaining)
+            # Strictly one transport call. Even a typed pre-send timeout never
+            # increases the one-caption/four-frame attempt budget of this pilot.
+            return await self._generator._observed_request(
+                self._config, lambda: self._transport.handle_async_request(request)
+            )
         # The foundation contract uses POST only to initiate inference.
         # Subsequent task-status and result fetches use GET.
         if request.method != "POST":
@@ -362,6 +381,7 @@ class PostGenerator:
         self._timeout = timeout
         self._free_guard = FreeOnlyGuard()
         self._foundation_policy = FoundationFreePolicy()
+        self._daily_workers_free_policy = None
         self.quota_visibility = QuotaVisibility()
         self.usage: ModelUsage | None = None
         self.retry_admission = None
@@ -510,13 +530,21 @@ class PostGenerator:
             if not status.allowed:
                 await self._deny(config, status)
 
+    def _bind_daily_workers_free(self, policy):
+        self._daily_workers_free_policy = policy
+
+    async def _foundation_status(self, config):
+        if self._daily_workers_free_policy is not None:
+            return await self._daily_workers_free_policy.status(config)
+        return self._foundation_policy.status(config)
+
     async def provider_status(self, model_key: str, *, image: bool = False):
         registry = self._image_registry if image else self._text_registry
         config = registry[model_key]
         if config.route_key in CREDENTIAL_TEXT_MODEL_KEYS:
             return self._credential_status()
         if config.route_key is not None:
-            return self._foundation_policy.status(config)
+            return await self._foundation_status(config)
         async with self._make_client() as client:
             return await self._free_guard.check(config, client)
 
@@ -554,7 +582,7 @@ class PostGenerator:
         if config.route_key in CREDENTIAL_TEXT_MODEL_KEYS:
             await self._deny(config, self._credential_status())
         status = (
-            self._foundation_policy.status(config)
+            await self._foundation_status(config)
             if config.route_key is not None
             else await self._free_guard.check(config, client)
         )
@@ -683,7 +711,7 @@ class PostGenerator:
                 transport=_GenerationFoundationTransport(
                     httpx.AsyncHTTPTransport(retries=0), self, config, client
                 ),
-                policy=self._foundation_policy,
+                policy=self._daily_workers_free_policy or self._foundation_policy,
             )
             try:
                 # The transport wait stops at response headers. The enclosing

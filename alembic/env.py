@@ -9,6 +9,7 @@ from app.core.db.base import Base
 from app.core.db.models import catruler_model_priority as _priority  # noqa: F401
 from app.core.db.models import model_availability as _availability  # noqa: F401
 from app.core.db.models import models as _models  # noqa: F401
+from app.core.db.models import provider_account_billing as _billing  # noqa: F401
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

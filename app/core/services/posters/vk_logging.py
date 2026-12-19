@@ -75,6 +75,7 @@ _TERMINAL_WARNINGS = {
     "ranked_routes_unavailable",
     "generation_deadline_reached",
     "invalid_trial_date",
+    "workers_free_not_authorized",
 }
 _OUTCOMES |= _TERMINAL_WARNINGS | {
     "disabled",

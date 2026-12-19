@@ -325,6 +325,7 @@ async def publish_slot(
     progress_redis_url=None,
     owner=None,
     progress_profile=None,
+    publication_admission=None,
 ) -> dict:
     if not platform.photo_token or not platform.token:
         return {"status": "vk_authorization_required"}
@@ -344,6 +345,7 @@ async def publish_slot(
             deadline,
             progress_redis_url,
             progress_profile,
+            publication_admission,
         )
     if not claim_slot(state_dir, guid):
         return {"status": "slot_already_claimed"}
@@ -384,6 +386,13 @@ async def publish_slot(
         return {"status": "generation_deadline_reached"}
     try:
         async with asyncio.timeout_at(deadline):
+            if publication_admission is not None:
+                status = await publication_admission()
+                if not status.allowed:
+                    return {
+                        "status": "workers_free_not_authorized",
+                        "reason": status.reason,
+                    }
             result = await adapter_factory(platform).publish_gallery(
                 caption, tuple(images), guid=guid
             )
@@ -414,6 +423,7 @@ async def _publish_resumable_slot(
     deadline,
     redis_url,
     profile,
+    publication_admission=None,
 ):
     # The CLI/cron owns the schedule and has already checked the target owner.
     # This never searches previous slots or widens the authorized slot window.
@@ -527,6 +537,13 @@ async def _publish_resumable_slot(
                         images.append(image)
                 if not caption or len(caption) > 400:
                     return {"status": "invalid_caption"}
+                if publication_admission is not None:
+                    status = await publication_admission()
+                    if not status.allowed:
+                        return {
+                            "status": "workers_free_not_authorized",
+                            "reason": status.reason,
+                        }
                 result = await adapter_factory(platform).publish_resumable_gallery(
                     caption,
                     tuple(images),

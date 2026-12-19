@@ -3,8 +3,9 @@
 import argparse
 import asyncio
 import json
+import re
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -20,8 +21,12 @@ from app.core.services.posters.vk_id_refresh import renewable_photo_token
 from app.core.services.posters.vk_logging import vk_event, vk_scope
 from app.core.settings import get_settings
 from app.repositories import channel_repo
+from app.repositories.provider_account_billing_repo import (
+    ProviderAccountBillingRepository,
+)
 from app.services.catruler_daily import (
     IMAGE_COUNT,
+    MOSCOW,
     LocalModelDisabledError,
     RankedCandidate,
     cat_prompt,
@@ -30,11 +35,12 @@ from app.services.catruler_daily import (
     slot_guid,
 )
 from app.services.catruler_model_priority import get_model_priorities
+from app.services.catruler_workers_free import DAILY_PAIR, DailyWorkersFreePolicy
 from app.services.model_availability_service import ensure_enabled
 from app.services.model_usage import ModelUsage, record_availability_failure
 
 
-async def run(slot: str) -> dict:
+async def run(slot: str, *, workers_free_trial_date=None) -> dict:
     settings = get_settings()
     try:
         guid = slot_guid(UUID(settings.CATRULER_DAILY_CHANNEL_ID), slot)
@@ -43,7 +49,9 @@ async def run(slot: str) -> dict:
     with vk_scope(guid=guid):
         vk_event("job", "start")
         try:
-            result = await _run(slot, settings)
+            result = await _run(
+                slot, settings, workers_free_trial_date=workers_free_trial_date
+            )
         except Exception as exc:
             vk_event("job", "pipeline_failed", error_type=type(exc).__name__)
             raise
@@ -51,22 +59,48 @@ async def run(slot: str) -> dict:
         return result
 
 
-async def _run(slot: str, settings) -> dict:
+async def _run(slot: str, settings, *, workers_free_trial_date=None) -> dict:
     if not settings.CATRULER_DAILY_ENABLED:
         return {"status": "disabled"}
+    remaining = 14 * 60
+    if workers_free_trial_date is not None:
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", workers_free_trial_date):
+            return {"status": "invalid_trial_date"}
+        try:
+            trial_day = date.fromisoformat(workers_free_trial_date)
+        except ValueError:
+            return {"status": "invalid_trial_date"}
+        now = datetime.now(UTC)
+        local = now.astimezone(MOSCOW)
+        if trial_day != local.date() or slot != moscow_slot(now):
+            return {"status": "outside_trial_schedule"}
+        cutoff = local.replace(minute=0, second=0, microsecond=0) + timedelta(
+            minutes=14
+        )
+        remaining = (cutoff - local).total_seconds()
     owner_id = UUID(settings.CATRULER_DAILY_OWNER_ID)
     channel_id = UUID(settings.CATRULER_DAILY_CHANNEL_ID)
     model = {
         "image": settings.CATRULER_DAILY_IMAGE_MODEL,
         "text": settings.CATRULER_DAILY_TEXT_MODEL,
     }
-    deadline = asyncio.get_running_loop().time() + 14 * 60
+    if workers_free_trial_date is not None and model != DAILY_PAIR:
+        return {"status": "model_configuration_required"}
+    deadline = asyncio.get_running_loop().time() + remaining
     engine = create_async_engine(settings.database_url, pool_pre_ping=True)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def read_billing(account):
+        async with sessions() as db:
+            return await ProviderAccountBillingRepository(db).get("cloudflare", account)
+
+    policy = None
 
     def generator_for(text, image):
         generator = PostGenerator(settings, text_model=text, image_model=image)
         generator.usage = ModelUsage(sessions)
+        if policy is not None:
+            generator._bind_daily_workers_free(policy)
 
         async def retry_admission(kind, key):
             async with sessions() as db:
@@ -106,6 +140,31 @@ async def _run(slot: str, settings) -> dict:
         return None
 
     try:
+        if workers_free_trial_date is not None:
+            try:
+                policy = DailyWorkersFreePolicy(
+                    settings.CLOUDFLARE_ACCOUNT_ID, read_billing
+                )
+            except ValueError:
+                return {
+                    "status": "workers_free_not_authorized",
+                    "reason": "invalid_account",
+                }
+            evidence = await policy.evidence()
+            if not evidence.allowed:
+                return {
+                    "status": "workers_free_not_authorized",
+                    "reason": evidence.reason,
+                }
+            # Gate the exact configured pair before VK renewal or legacy use.
+            worker = generator_for(model["text"], model["image"])
+            for image, key, _ in worker.selected_models():
+                status = await worker.provider_status(key, image=image)
+                if not status.allowed:
+                    return {
+                        "status": "workers_free_not_authorized",
+                        "reason": status.reason,
+                    }
         vk_event("authorization", "dispatch")
         async with sessions() as db:
             channel = await channel_repo.get_by_id(db, channel_id)
@@ -145,7 +204,11 @@ async def _run(slot: str, settings) -> dict:
                 return {"status": "vk_authorization_required"}
             vk_event("authorization", "finish")
             vk_event("model_preflight", "dispatch")
-            priorities = await get_model_priorities(db, channel_id)
+            priorities = (
+                {"text": (), "image": ()}
+                if policy is not None
+                else await get_model_priorities(db, channel_id)
+            )
             chains = {
                 kind: priorities[kind] or ((key,) if key else ())
                 for kind, key in model.items()
@@ -153,7 +216,11 @@ async def _run(slot: str, settings) -> dict:
             if not all(chains.values()):
                 return {"status": "model_configuration_required"}
             if not any(priorities.values()):
-                generator = generator_for(model["text"], model["image"])
+                generator = (
+                    worker
+                    if policy is not None
+                    else generator_for(model["text"], model["image"])
+                )
                 try:
                     await ensure_enabled(db, model)
                 except HTTPException as exc:
@@ -198,7 +265,14 @@ async def _run(slot: str, settings) -> dict:
                 else None
             ),
             owner=owner_id,
-            progress_profile=f'{model["text"]}:{model["image"]}',
+            progress_profile=(
+                f'{model["text"]}:{model["image"]}:' + policy.progress_identity()
+                if policy is not None
+                else f'{model["text"]}:{model["image"]}'
+            ),
+            **(
+                {"publication_admission": policy.evidence} if policy is not None else {}
+            ),
         )
     finally:
         await engine.dispose()
@@ -209,6 +283,7 @@ def main() -> int:
     parser.add_argument(
         "--dry-run", action="store_true", help="No DB, credentials or network calls"
     )
+    parser.add_argument("--owner-confirmed-workers-free", metavar="YYYY-MM-DD")
     args = parser.parse_args()
     slot = moscow_slot(datetime.now(UTC))
     try:
@@ -223,7 +298,11 @@ def main() -> int:
             result = {"status": "outside_schedule"}
         else:
             setup_logging(stream=sys.stderr, json_output=True)
-            result = asyncio.run(run(slot))
+            result = asyncio.run(
+                run(slot, workers_free_trial_date=args.owner_confirmed_workers_free)
+                if args.owner_confirmed_workers_free is not None
+                else run(slot)
+            )
     except Exception as exc:
         # Never log parameter payloads or provider errors containing credentials.
         result = {"status": "pipeline_failed", "reason": type(exc).__name__}
