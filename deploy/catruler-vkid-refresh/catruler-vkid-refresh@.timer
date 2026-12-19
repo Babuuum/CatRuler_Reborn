@@ -1,0 +1,11 @@
+[Unit]
+Description=Check VK ID photos token expiry for %i every five minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+AccuracySec=15s
+Persistent=false
+Unit=catruler-vkid-refresh@%i.service
+
+[Install]
+WantedBy=timers.target

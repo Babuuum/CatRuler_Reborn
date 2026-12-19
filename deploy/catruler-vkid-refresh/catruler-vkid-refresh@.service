@@ -1,0 +1,28 @@
+[Unit]
+Description=VK ID photos-only token rotation for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=%i
+WorkingDirectory=/opt/catruler-vkid-refresh/source
+EnvironmentFile=/etc/catruler-vkid-refresh/%i.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/catruler-vkid-refresh/venv/bin/python -m tools.vk_id_refresh_once
+StateDirectory=catruler-vkid-refresh/%i
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=35s
+Restart=no
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=

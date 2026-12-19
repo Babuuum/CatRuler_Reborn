@@ -9,6 +9,7 @@ import stat
 import tempfile
 import time
 from contextlib import contextmanager
+from enum import StrEnum
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -71,7 +72,7 @@ def _valid_redirect(value):
     )
 
 
-def _rotate(path, grant, client, margin):
+def _rotate(path, grant, client, margin, *, verify_rights=True):
     state = secrets.token_urlsafe(24)
     started = int(time.time())
     # Consume before send. A crash or unclear response must never replay it.
@@ -110,9 +111,10 @@ def _rotate(path, grant, client, margin):
         or str(reply.get("token_type", "")).lower() != "bearer"
     ):
         return None
-    verify_photo_rights(
-        client, access, grant["user_id"], grant["group_id"], api_domain="api.vk.ru"
-    )
+    if verify_rights:
+        verify_photo_rights(
+            client, access, grant["user_id"], grant["group_id"], api_domain="api.vk.ru"
+        )
     expiry = started + ttl
     if expiry <= time.time() + margin:
         return None
@@ -209,6 +211,116 @@ def import_photo_grant(
         )
 
 
+def _load_bound_grant(path, channel_id, group_id, client_id, redirect_uri, user_id):
+    source = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(source, encoding="utf-8") as file:
+        meta = os.fstat(file.fileno())
+        if not _private(meta, stat.S_ISREG) or meta.st_size > 16384:
+            raise ValueError
+        grant = json.loads(decrypt(file.read(16385)))
+    if grant == {"kind": "vk_id_rotation_requires_reauthorization"}:
+        return None
+    if (
+        grant["kind"] != "vk_id_renewable_photos"
+        or grant["client_id"] != positive_id(client_id)
+        or grant["user_id"] != positive_id(user_id)
+        or grant["redirect_uri"] != redirect_uri
+        or grant["channel_id"] != str(channel_id)
+        or grant["group_id"] != positive_id(group_id)
+        or not _token(grant["access_token"])
+        or not _token(grant["refresh_token"])
+        or grant["access_token"] == grant["refresh_token"]
+        or not isinstance(grant["expires_at"], int)
+        or isinstance(grant["expires_at"], bool)
+        or not isinstance(grant["device_id"], str)
+        or not 1 <= len(grant["device_id"]) <= 256
+        or not _valid_redirect(redirect_uri)
+    ):
+        raise ValueError
+    positive_id(grant["user_id"])
+    positive_id(grant["client_id"])
+    return grant
+
+
+class RefreshStatus(StrEnum):
+    DISABLED = "disabled"
+    NOT_ENROLLED = "not_enrolled"
+    NOT_DUE = "not_due"
+    ROTATED = "rotated"
+    REAUTHORIZATION_REQUIRED = "reauthorization_required"
+    LOCKED = "already_running"
+    INVALID = "invalid_configuration_or_grant"
+
+
+_REFRESH_ERRORS = (
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+    InvalidToken,
+    httpx.HTTPError,
+)
+
+
+def refresh_if_due(
+    location: str,
+    channel_id: UUID,
+    group_id: str,
+    *,
+    client_id: str,
+    redirect_uri: str,
+    user_id: str,
+    margin: int = 900,
+) -> RefreshStatus:
+    """One bounded refresh exchange, never a post or a photo API request."""
+    path = Path(location)
+    if (
+        not path.is_absolute()
+        or not isinstance(margin, int)
+        or isinstance(margin, bool)
+        or not 1 <= margin <= 900
+    ):
+        return RefreshStatus.INVALID
+    try:
+        # A missing grant is the normal pre-authorization state. Do not even
+        # create a lock file (or resolve any provider hostname) for that state.
+        path.lstat()
+    except FileNotFoundError:
+        return RefreshStatus.NOT_ENROLLED
+    except OSError:
+        return RefreshStatus.INVALID
+    try:
+        with _locked(path):
+            grant = _load_bound_grant(
+                path, channel_id, group_id, client_id, redirect_uri, user_id
+            )
+            if grant is None:
+                return RefreshStatus.REAUTHORIZATION_REQUIRED
+            if grant["expires_at"] > time.time() + margin:
+                return RefreshStatus.NOT_DUE
+            try:
+                with httpx.Client(
+                    timeout=httpx.Timeout(15, connect=5),
+                    follow_redirects=False,
+                    trust_env=False,
+                ) as client:
+                    access = _rotate(path, grant, client, margin, verify_rights=False)
+            except _REFRESH_ERRORS:
+                # The durable consume-before-send marker remains authoritative
+                # on uncertain outcomes. Never catch and replay the exchange.
+                return RefreshStatus.REAUTHORIZATION_REQUIRED
+            return (
+                RefreshStatus.ROTATED
+                if access
+                else RefreshStatus.REAUTHORIZATION_REQUIRED
+            )
+    except BlockingIOError:
+        return RefreshStatus.LOCKED
+    except _REFRESH_ERRORS:
+        return RefreshStatus.INVALID
+
+
 def renewable_photo_token(
     location: str,
     channel_id: UUID,
@@ -224,30 +336,11 @@ def renewable_photo_token(
         return None
     try:
         with _locked(path):
-            source = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-            with os.fdopen(source, encoding="utf-8") as file:
-                meta = os.fstat(file.fileno())
-                if not _private(meta, stat.S_ISREG) or meta.st_size > 16384:
-                    return None
-                grant = json.loads(decrypt(file.read(16385)))
-            if (
-                grant["kind"] != "vk_id_renewable_photos"
-                or grant["client_id"] != positive_id(client_id)
-                or grant["user_id"] != positive_id(user_id)
-                or grant["redirect_uri"] != redirect_uri
-                or grant["channel_id"] != str(channel_id)
-                or grant["group_id"] != positive_id(group_id)
-                or not _token(grant["access_token"])
-                or not _token(grant["refresh_token"])
-                or grant["access_token"] == grant["refresh_token"]
-                or not isinstance(grant["expires_at"], int)
-                or isinstance(grant["expires_at"], bool)
-                or not 1 <= len(grant["device_id"]) <= 256
-                or not _valid_redirect(redirect_uri)
-            ):
+            grant = _load_bound_grant(
+                path, channel_id, group_id, client_id, redirect_uri, user_id
+            )
+            if grant is None:
                 return None
-            positive_id(grant["user_id"])
-            positive_id(grant["client_id"])
             with httpx.Client(
                 timeout=httpx.Timeout(15, connect=5),
                 follow_redirects=False,

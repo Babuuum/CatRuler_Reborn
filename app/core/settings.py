@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     PUBLISH_REQUEST_TIMEOUT: float = 60.0
     VK_PHOTO_AUTH_FILE: str = ""
     VK_ID_REFRESH_ENABLED: bool = False
+    VK_ID_STANDALONE_REFRESH_ENABLED: bool = False
     VK_ID_REFRESH_FILE: str = ""
     VK_ID_REFRESH_CLIENT_ID: str = ""
     VK_ID_REFRESH_REDIRECT_URI: str = ""
