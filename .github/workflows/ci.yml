@@ -138,6 +138,7 @@ jobs:
           }
           run_fixture f6_tests/test_fixture_upload.py
           run_fixture f6_tests/test_fixture_wall.py
+          run_fixture f6_tests/test_photo_grant_candidate.py
       - name: Require both F6 tests including PostgreSQL 16 and VK fixture cases
         run: |
           podman --remote=false pull docker.io/library/postgres:16-alpine
