@@ -53,6 +53,91 @@ jobs:
           if not report.findall(".//testcase") or report.findall(".//skipped"):
               raise SystemExit("Daily tests missing or skipped")
           PYTEST
+      - name: Run offline F6 upload and wall fixtures
+        run: |
+          set -e
+          py="$(poetry env info --executable)"
+          run_fixture() {
+            env -i HOME="$RUNNER_TEMP" PATH="$PATH" LANG=C.UTF-8 \
+              PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+              "$py" - "$1" <<'PYTEST'
+          import sys
+          import xml.etree.ElementTree as ET
+          from collections import Counter, defaultdict
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          import pytest
+
+          module = sys.argv[1]
+          collected = []
+          selected = []
+          reports = defaultdict(list)
+          problems = []
+
+
+          def pytest_itemcollected(item):
+              collected.append(item.nodeid)
+
+
+          def pytest_collection_finish(session):
+              selected.extend(item.nodeid for item in session.items)
+
+
+          def pytest_deselected(items):
+              problems.extend(item.nodeid for item in items)
+
+
+          def pytest_collectreport(report):
+              if not report.passed:
+                  problems.append(report.nodeid)
+
+
+          def pytest_runtest_logreport(report):
+              reports[report.nodeid].append(report.when)
+              if not report.passed or hasattr(report, "wasxfail"):
+                  problems.append(report.nodeid)
+
+
+          with TemporaryDirectory() as tmp:
+              xml = Path(tmp) / "results.xml"
+              status = pytest.main([
+                  "-q", "--tb=short", "-c", "/dev/null", "--rootdir=.",
+                  "--confcutdir=f6_tests", "-p", "no:cacheprovider",
+                  "-o", "xfail_strict=true", "-o", "junit_family=xunit2",
+                  f"--junitxml={xml}", module,
+              ], plugins=[sys.modules[__name__]])
+              if status:
+                  raise SystemExit(status)
+
+              count = len(collected)
+              if (problems or not count or len(set(collected)) != count
+                      or any(node.partition("::")[0] != module or not node.partition("::")[2]
+                             for node in collected)
+                      or Counter(selected) != Counter(collected)
+                      or set(reports) != set(collected)
+                      or any(phases != ["setup", "call", "teardown"] for phases in reports.values())):
+                  raise SystemExit(f"{module}: incomplete collection or invalid pytest outcomes")
+
+              root = ET.parse(xml).getroot()
+              if root.tag != "testsuites" or len(root) != 1 or root[0].tag != "testsuite":
+                  raise SystemExit(f"{module}: unexpected JUnit structure")
+              suite = root[0]
+              expected = Counter()
+              for node in collected:
+                  path, bracket, params = node.partition("[")
+                  parent, _, name = path.rpartition("::")
+                  classname = parent.replace(".py", "", 1).replace("/", ".").replace("::", ".")
+                  expected[classname, name + bracket + params] += 1
+              actual = Counter((case.get("classname"), case.get("name")) for case in suite)
+              if (suite.get("tests") != str(count) or actual != expected
+                      or any(suite.get(key) != "0" for key in ("errors", "failures", "skipped"))
+                      or any(case.tag != "testcase" or len(case) for case in suite)):
+                  raise SystemExit(f"{module}: JUnit does not match passed tests")
+          PYTEST
+          }
+          run_fixture f6_tests/test_fixture_upload.py
+          run_fixture f6_tests/test_fixture_wall.py
       - name: Require both F6 tests including PostgreSQL 16 and VK fixture cases
         run: |
           podman --remote=false pull docker.io/library/postgres:16-alpine
