@@ -1,0 +1,510 @@
+"""PostgreSQL transactions end at each method boundary; adapters stay outside."""
+
+from datetime import datetime, timedelta
+from uuid import uuid4
+
+from sqlalchemy import BigInteger, LargeBinary, String, bindparam, text
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from .domain import (
+    Claim,
+    Evidence,
+    Material,
+    Proof,
+    Receipt,
+    Result,
+    Slot,
+    digest,
+    utc,
+    valid_post_id,
+)
+
+# All SQL choices are compile-time constants, not caller text.
+_MATCH = "a.target=:target AND a.due=:due AND a.owner=:owner AND a.epoch=:epoch"
+_PREDECESSOR = """(NOT EXISTS (
+    SELECT 1 FROM publication_f6.appointment earlier
+    WHERE earlier.target=a.target AND earlier.due<a.due AND earlier.state<>'confirmed'
+) AND (a.predecessor IS NULL OR EXISTS (
+    SELECT 1 FROM publication_f6.appointment prior
+    WHERE prior.target=a.target AND prior.due=a.predecessor AND prior.state='confirmed'
+)))"""
+
+
+class Queue:
+    bridge_fixture = False
+
+    def __init__(self, engine: AsyncEngine, *, fixture_clock=None):
+        if engine.echo or not engine.sync_engine.hide_parameters:
+            raise ValueError("queue requires hidden SQL parameters and disabled echo")
+        self.engine = engine
+        self.fixture_clock = fixture_clock
+
+    async def _now(self, conn: AsyncConnection) -> datetime:
+        if self.fixture_clock is not None:
+            return utc(self.fixture_clock())
+        return (await conn.execute(text("SELECT clock_timestamp()"))).scalar_one()
+
+    @staticmethod
+    async def _event(conn, target, due, at, kind):
+        await conn.execute(
+            text(
+                "INSERT INTO publication_f6.event(target,due,at,kind) VALUES (:target,:due,:at,:kind)"
+            ),
+            dict(target=target, due=due, at=at, kind=kind),
+        )
+
+    @staticmethod
+    def _identity(claim: Claim) -> dict:
+        return dict(
+            target=claim.target, due=claim.due, owner=claim.owner, epoch=claim.epoch
+        )
+
+    async def schedule(self, slots: tuple[Slot, ...]) -> int:
+        if len(slots) > 336:
+            raise ValueError("materialization bound exceeded")
+        added = 0
+        async with self.engine.begin() as conn:
+            now = await self._now(conn)
+            for slot in slots:
+                p = slot.params()
+                if p["due"] < now:
+                    continue
+                new = await conn.execute(
+                    text(
+                        """
+                    INSERT INTO publication_f6.appointment(target,due,prepare_at,deadline,predecessor)
+                    VALUES (:target,:due,:prepare_at,:deadline,:predecessor)
+                    ON CONFLICT (target,due) DO NOTHING RETURNING due
+                    """
+                    ),
+                    p,
+                )
+                if new.scalar_one_or_none() is not None:
+                    await self._event(conn, slot.target, slot.due, now, "scheduled")
+                    added += 1
+        return added
+
+    async def _gate(self, conn, e: Evidence, now: datetime):
+        if e.free is not True or e.scoped is not True or utc(e.expires) <= now:
+            return None
+        # SHARE prevents unarming/restore ownership change while admitting a claim;
+        # it is released before any remote work.
+        result = await conn.execute(
+            text(
+                """
+            SELECT p.daily_prep_limit FROM publication_f6.target t JOIN publication_f6.free_policy p
+              ON p.account=t.free_account
+            WHERE t.name=:target AND t.epoch=:epoch AND t.wall_group_id=:group
+              AND t.armed AND t.legacy_stopped AND t.restore_verified
+              AND t.bridge_fixture=:bridge_fixture
+              AND t.free_account=:account AND t.free_model=:model FOR SHARE OF t,p
+            """
+            ),
+            dict(
+                target=e.target,
+                epoch=e.epoch,
+                account=e.account,
+                model=e.model,
+                group=e.group_id,
+                bridge_fixture=self.bridge_fixture,
+            ),
+        )
+        return result.scalar_one_or_none()
+
+    async def claim_prep(self, e: Evidence, *, lease: timedelta) -> Claim | None:
+        if not timedelta(seconds=1) <= lease <= timedelta(minutes=10):
+            raise ValueError("invalid prep lease")
+        return await self._claim(e, prep_lease=lease)
+
+    async def claim_send(self, e: Evidence) -> Claim | None:
+        return await self._claim(e, prep_lease=None)
+
+    async def _claim(
+        self, e: Evidence, *, prep_lease: timedelta | None
+    ) -> Claim | None:
+        prep = prep_lease is not None
+        async with self.engine.begin() as conn:
+            now = await self._now(conn)
+            allowance = await self._gate(conn, e, now)
+            if allowance is None:
+                return None
+            where = (
+                """a.prepare_at <= :now AND a.prep_attempts < 2 AND
+                (a.state='pending' OR (a.state='preparing' AND NOT a.prepare_started AND a.lease_until<=:now))"""
+                if prep
+                else "a.state='ready' AND a.due<=:now"
+            )
+            p = dict(target=e.target, now=now)
+            if not prep:
+                p["epoch"] = e.epoch
+                where += " AND a.epoch=:epoch"
+            columns = "a.due" if prep else "a.due,a.frames,a.caption,a.frame_hashes"
+            query = text(
+                f"""
+                SELECT {columns} FROM publication_f6.appointment a
+                WHERE a.target=:target AND a.deadline>:now AND {where} AND {_PREDECESSOR}
+                ORDER BY a.due FOR UPDATE OF a SKIP LOCKED LIMIT 1
+            """
+            )
+            row = (await conn.execute(query, p)).mappings().one_or_none()
+            if row is None:
+                return None
+            now = await self._now(conn)
+            if utc(e.expires) <= now:
+                return None
+            owner = uuid4()
+            lease_until = now + prep_lease if prep_lease is not None else None
+            p.update(
+                due=row["due"],
+                owner=owner,
+                epoch=e.epoch,
+                lease=lease_until,
+                now=now,
+                group=e.group_id,
+            )
+            if prep:
+                quota = await conn.execute(
+                    text(
+                        """
+                    INSERT INTO publication_f6.prep_budget(account,utc_day,used)
+                    VALUES (:account,:day,1)
+                    ON CONFLICT (account,utc_day) DO UPDATE SET used=prep_budget.used+1
+                    WHERE prep_budget.used < :limit RETURNING used
+                    """
+                    ),
+                    dict(account=e.account, day=utc(now).date(), limit=allowance),
+                )
+                if quota.scalar_one_or_none() is None:
+                    return None
+                change = "state='preparing', lease_until=:lease, prepare_started=false, prep_attempts=prep_attempts+1"
+                event = "preparing"
+                bound = "prepare_at<=:now AND deadline>:now"
+                material = None
+            else:
+                material = Material(tuple(map(bytes, row["frames"])), row["caption"])
+                try:
+                    valid = material.hashes() == tuple(row["frame_hashes"])
+                except ValueError:
+                    valid = False
+                if not valid:
+                    await conn.execute(
+                        text(
+                            """
+                        UPDATE publication_f6.appointment SET state='missed'
+                        WHERE target=:target AND due=:due
+                        """
+                        ),
+                        p,
+                    )
+                    await self._event(
+                        conn, e.target, row["due"], now, "invalid_material"
+                    )
+                    return None
+                change = "state='intent',lease_until=NULL"
+                event = "intent"
+                bound = "due<=:now AND deadline>:now"
+            result = await conn.execute(
+                text(
+                    f"""
+                UPDATE publication_f6.appointment SET {change}, owner=:owner, epoch=:epoch, wall_group_id=:group
+                WHERE target=:target AND due=:due AND {bound} RETURNING due
+            """
+                ),
+                p,
+            )
+            if result.scalar_one_or_none() is None:
+                return None
+            await self._event(conn, e.target, row["due"], now, event)
+            return Claim(e.target, row["due"], owner, e.epoch, e.group_id, material)
+
+    async def prep_fence(self, claim: Claim, e: Evidence) -> bool:
+        async with self.engine.begin() as conn:
+            now = await self._now(conn)
+            if (claim.target, claim.epoch, claim.group_id) != (
+                e.target,
+                e.epoch,
+                e.group_id,
+            ) or await self._gate(conn, e, now) is None:
+                return False
+            now = await self._now(conn)
+            p = self._identity(claim) | dict(now=now, expires=utc(e.expires))
+            clock = (
+                "CAST(:now AS timestamptz)"
+                if self.fixture_clock is not None
+                else "clock_timestamp()"
+            )
+            row = await conn.execute(
+                text(
+                    f"""
+                UPDATE publication_f6.appointment a SET prepare_started=true
+                WHERE {_MATCH} AND a.state='preparing' AND NOT a.prepare_started
+                  AND a.prepare_at<={clock} AND a.deadline>{clock}
+                  AND a.lease_until>{clock} AND CAST(:expires AS timestamptz)>{clock}
+                  AND {_PREDECESSOR}
+                RETURNING due
+            """
+                ),
+                p,
+            )
+            if row.scalar_one_or_none() is None:
+                return False
+            await self._event(conn, claim.target, claim.due, now, "prepare_started")
+            return True
+
+    async def finish_prep(self, claim: Claim, e: Evidence, material: Material) -> bool:
+        hashes = material.hashes()
+        async with self.engine.begin() as conn:
+            now = await self._now(conn)
+            if (claim.target, claim.epoch, claim.group_id) != (
+                e.target,
+                e.epoch,
+                e.group_id,
+            ) or await self._gate(conn, e, now) is None:
+                return False
+            stmt = text(
+                f"""
+                UPDATE publication_f6.appointment a SET state='ready',caption=:caption,
+                    frames=:frames,frame_hashes=:hashes,lease_until=NULL
+                WHERE {_MATCH} AND a.state='preparing' AND a.prepare_started AND a.deadline>:now
+                  AND a.lease_until>:now AND {_PREDECESSOR}
+                RETURNING due
+            """
+            ).bindparams(
+                bindparam("frames", type_=ARRAY(LargeBinary)),
+                bindparam("hashes", type_=ARRAY(String)),
+            )
+            p = self._identity(claim) | dict(
+                now=now,
+                caption=material.caption,
+                frames=list(material.frames),
+                hashes=list(hashes),
+            )
+            if (await conn.execute(stmt, p)).scalar_one_or_none() is None:
+                return False
+            await self._event(conn, claim.target, claim.due, now, "ready")
+            return True
+
+    async def send_fence(self, claim: Claim, e: Evidence) -> bool:
+        """Fresh DB gate before injected transport; this cannot fence an external provider."""
+        async with self.engine.begin() as conn:
+            now = await self._now(conn)
+            if (claim.target, claim.epoch, claim.group_id) != (
+                e.target,
+                e.epoch,
+                e.group_id,
+            ) or await self._gate(conn, e, now) is None:
+                return False
+            now = await self._now(conn)
+            if utc(e.expires) <= now:
+                return False
+            p = self._identity(claim) | dict(now=now, expires=utc(e.expires))
+            clock = (
+                "CAST(:now AS timestamptz)"
+                if self.fixture_clock is not None
+                else "clock_timestamp()"
+            )
+            row = await conn.execute(
+                text(
+                    f"""
+                UPDATE publication_f6.appointment a SET dispatch_started=true
+                WHERE {_MATCH} AND a.state='intent' AND NOT a.dispatch_started
+                  AND a.due<={clock} AND a.deadline>{clock}
+                  AND CAST(:expires AS timestamptz)>{clock} AND {_PREDECESSOR}
+                RETURNING due
+            """
+                ),
+                p,
+            )
+            if row.scalar_one_or_none() is not None:
+                await self._event(
+                    conn, claim.target, claim.due, now, "transport_started"
+                )
+                return True
+            return False
+
+    async def transport_still_allowed(self, claim: Claim, e: Evidence) -> bool:
+        """Observe the committed marker/fence again in a separate transaction."""
+        async with self.engine.begin() as conn:
+            now = await self._now(conn)
+            if (claim.target, claim.epoch, claim.group_id) != (
+                e.target,
+                e.epoch,
+                e.group_id,
+            ):
+                return False
+            if await self._gate(conn, e, now) is None:
+                return False
+            now = await self._now(conn)
+            p = self._identity(claim) | dict(now=now, expires=utc(e.expires))
+            clock = (
+                "CAST(:now AS timestamptz)"
+                if self.fixture_clock is not None
+                else "clock_timestamp()"
+            )
+            row = await conn.execute(
+                text(
+                    f"""
+                SELECT 1 FROM publication_f6.appointment a
+                WHERE {_MATCH} AND a.state='intent' AND a.dispatch_started
+                  AND a.due<={clock} AND a.deadline>{clock}
+                  AND CAST(:expires AS timestamptz)>{clock} AND {_PREDECESSOR}
+            """
+                ),
+                p,
+            )
+            return row.scalar_one_or_none() is not None
+
+    async def record_receipt(self, claim: Claim, receipt: Receipt) -> bool:
+        result, post = receipt.result, receipt.post_id
+        if (
+            result is Result.ACCEPTED
+            and valid_post_id(post)
+            and receipt.group_id == claim.group_id
+        ):
+            state = "accepted"
+        elif result is Result.REJECTED and post is None:
+            state = "rejected"
+        else:
+            state, post = "unknown", None
+        async with self.engine.begin() as conn:
+            now = await self._now(conn)
+            p = self._identity(claim) | dict(state=state, post=post, now=now)
+            stmt = text(
+                f"""
+                UPDATE publication_f6.appointment a SET state=:state,post_id=:post,
+                    accepted_at=CASE WHEN :post IS NOT NULL THEN CAST(:now AS timestamptz) END
+                WHERE {_MATCH} AND a.state='intent' AND a.dispatch_started
+                RETURNING due
+            """
+            ).bindparams(bindparam("post", type_=BigInteger))
+            if (await conn.execute(stmt, p)).scalar_one_or_none() is None:
+                return False
+            await self._event(conn, claim.target, claim.due, now, state)
+            return True
+
+    async def known_acceptance(
+        self, target: str, due: datetime
+    ) -> tuple[Claim, int] | None:
+        """Recover exactly the durably known positive ID; no global or uncertain lookup."""
+        async with self.engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    text(
+                        """
+                SELECT owner,epoch,post_id,wall_group_id FROM publication_f6.appointment
+                WHERE target=:target AND due=:due AND state='accepted'
+            """
+                    ),
+                    dict(target=target, due=utc(due)),
+                )
+            ).one_or_none()
+            if row is None:
+                return None
+            return (
+                Claim(target, utc(due), row.owner, row.epoch, row.wall_group_id),
+                row.post_id,
+            )
+
+    async def record_proof(self, claim: Claim, proof: Proof) -> bool:
+        match = (claim.target, claim.due, claim.owner) == (
+            proof.target,
+            utc(proof.due),
+            proof.owner,
+        )
+        async with self.engine.begin() as conn:
+            now = await self._now(conn)
+            row = (
+                (
+                    await conn.execute(
+                        text(
+                            f"""
+                SELECT a.caption,a.frame_hashes,a.post_id,a.wall_group_id,a.accepted_at FROM publication_f6.appointment a
+                WHERE {_MATCH} AND a.state='accepted' FOR UPDATE
+            """
+                        ),
+                        self._identity(claim),
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if row is None:
+                return False
+            valid = (
+                match
+                and proof.visible is True
+                and valid_post_id(proof.post_id)
+                and proof.post_id == row["post_id"]
+                and valid_post_id(proof.group_id)
+                and proof.group_id == claim.group_id == row["wall_group_id"]
+                and row["accepted_at"] <= utc(proof.observed_at) <= now
+                and now - utc(proof.observed_at) <= timedelta(minutes=2)
+                and digest(row["caption"].encode()) == proof.caption_hash
+                and tuple(row["frame_hashes"]) == proof.frame_hashes
+            )
+            if valid:
+                await conn.execute(
+                    text(
+                        f"""
+                    UPDATE publication_f6.appointment a SET state='confirmed' WHERE {_MATCH}
+                """
+                    ),
+                    self._identity(claim),
+                )
+            await self._event(
+                conn,
+                claim.target,
+                claim.due,
+                now,
+                "confirmed" if valid else "proof_mismatch",
+            )
+            return valid
+
+    async def sweep(self, limit: int = 40) -> int:
+        if not 1 <= limit <= 100:
+            raise ValueError("invalid sweep bound")
+        async with self.engine.begin() as conn:
+            now = await self._now(conn)
+            rows = (
+                await conn.execute(
+                    text(
+                        """
+              WITH picked AS MATERIALIZED (
+                SELECT target,due,state,prepare_started FROM publication_f6.appointment
+                WHERE (deadline<=:now AND state IN ('pending','preparing','ready','uploading','intent'))
+                   OR (state='preparing' AND prepare_started AND lease_until<=:now)
+                ORDER BY due,target FOR UPDATE SKIP LOCKED LIMIT :limit
+              )
+              UPDATE publication_f6.appointment a
+              SET state=CASE WHEN picked.state='intent' THEN 'unknown'
+                WHEN picked.state='uploading' THEN 'upload_unknown'
+                WHEN picked.state='preparing' AND picked.prepare_started THEN 'prep_unknown' ELSE 'missed' END
+              FROM picked WHERE a.target=picked.target AND a.due=picked.due
+              RETURNING a.target,a.due,a.state
+            """
+                    ),
+                    dict(now=now, limit=limit),
+                )
+            ).all()
+            for target, due, state in rows:
+                await self._event(conn, target, due, now, state)
+            return len(rows)
+
+    async def inspect(self, target: str, *, after: int = 0, limit: int = 40) -> tuple:
+        if after < 0 or not 1 <= limit <= 100:
+            raise ValueError("invalid inspection bound")
+        async with self.engine.connect() as conn:
+            return tuple(
+                (
+                    await conn.execute(
+                        text(
+                            """
+                SELECT seq,due,at,kind FROM publication_f6.operator_events
+                WHERE target=:target AND seq>:after ORDER BY seq LIMIT :limit
+            """
+                        ),
+                        dict(target=target, after=after, limit=limit),
+                    )
+                ).all()
+            )
