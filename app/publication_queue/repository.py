@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from .domain import (
+    _WALL_EVENTS,
     Claim,
     Evidence,
     Material,
@@ -15,6 +16,7 @@ from .domain import (
     Receipt,
     Result,
     Slot,
+    WallEvent,
     digest,
     utc,
     valid_post_id,
@@ -135,7 +137,14 @@ class Queue:
                 if prep
                 else "a.state='ready' AND a.due<=:now"
             )
-            p = dict(target=e.target, now=now)
+            if prep and self.bridge_fixture:
+                where = """a.prepare_at<=:now AND a.prep_attempts<2 AND
+                  (a.state='pending' OR (a.state='preparing' AND a.lease_until<=:now
+                  AND a.epoch=:epoch AND a.wall_group_id=:group AND
+                  (NOT a.prepare_started OR (a.fixture_checkpoint IS NOT NULL AND NOT EXISTS (
+                    SELECT FROM publication_f6.fixture_item i WHERE (i.target,i.due)=(a.target,a.due)
+                    AND NOT i.completed)))))"""
+            p = dict(target=e.target, now=now, epoch=e.epoch, group=e.group_id)
             if not prep:
                 p["epoch"] = e.epoch
                 where += " AND a.epoch=:epoch"
@@ -360,6 +369,7 @@ class Queue:
         if (
             result is Result.ACCEPTED
             and valid_post_id(post)
+            and valid_post_id(receipt.group_id)
             and receipt.group_id == claim.group_id
         ):
             state = "accepted"
@@ -473,7 +483,7 @@ class Queue:
               WITH picked AS MATERIALIZED (
                 SELECT target,due,state,prepare_started FROM publication_f6.appointment
                 WHERE (deadline<=:now AND state IN ('pending','preparing','ready','uploading','intent'))
-                   OR (state='preparing' AND prepare_started AND lease_until<=:now)
+                   OR (state='preparing' AND prepare_started AND lease_until<=:now AND (fixture_checkpoint IS NULL OR prep_attempts>=2))
                 ORDER BY due,target FOR UPDATE SKIP LOCKED LIMIT :limit
               )
               UPDATE publication_f6.appointment a
@@ -508,3 +518,24 @@ class Queue:
                     )
                 ).all()
             )
+
+    async def wall_events(
+        self, target: str, *, after: int = 0, limit: int = 40
+    ) -> tuple[WallEvent, ...]:
+        """Project only fixed diagnostics, retaining the original event sequence."""
+        if after < 0 or not 1 <= limit <= 100:
+            raise ValueError("invalid inspection bound")
+        async with self.engine.connect() as conn:
+            rows = await conn.execute(
+                text(
+                    """
+                    SELECT seq,due,at,kind FROM publication_f6.operator_events
+                    WHERE target=:target AND seq>:after AND kind IN :kinds
+                    ORDER BY seq LIMIT :limit
+                    """
+                ).bindparams(bindparam("kinds", expanding=True)),
+                dict(
+                    target=target, after=after, kinds=tuple(_WALL_EVENTS), limit=limit
+                ),
+            )
+            return tuple(WallEvent.from_event(target, *row) for row in rows)

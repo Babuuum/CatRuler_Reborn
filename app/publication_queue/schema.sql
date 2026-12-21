@@ -29,6 +29,8 @@ CREATE TABLE publication_f6.appointment (
     epoch integer,
     lease_until timestamptz,
     prep_attempts integer NOT NULL DEFAULT 0,
+    fixture_checkpoint bytea,
+    fixture_recipe text,
     caption text CHECK (octet_length(caption) BETWEEN 1 AND 4096),
     frames bytea[],
     frame_hashes text[],
@@ -131,6 +133,13 @@ CREATE TABLE publication_f6.fixture_item (
     due timestamptz NOT NULL,
     ordinal integer NOT NULL CHECK (ordinal BETWEEN 0 AND 4),
     completed boolean NOT NULL DEFAULT false,
+    source bytea,
+    source_hash text,
+    phase text NOT NULL DEFAULT 'reserved',
+    attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 2),
+    address_hash text,
+    upload_body text,
+    photo bigint CHECK (photo > 0),
     PRIMARY KEY (target,due,ordinal),
     FOREIGN KEY (target,due) REFERENCES publication_f6.appointment(target,due)
 );

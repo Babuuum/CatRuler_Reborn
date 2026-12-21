@@ -147,3 +147,29 @@ class Proof:
     visible: bool
     caption_hash: str
     frame_hashes: tuple[str, ...]
+
+
+_WALL_EVENTS = {
+    "intent": ("intent", "reserved"),
+    "transport_started": ("attempt", "fenced"),
+    "accepted": ("response", "accepted"),
+    "rejected": ("response", "rejected"),
+    # Sweep can produce unknown without a provider response.
+    "unknown": ("response", "unresolved"),
+    "proof_mismatch": ("verification", "mismatch"),
+    "confirmed": ("verification", "confirmed"),
+}
+
+
+@dataclass(frozen=True)
+class WallEvent:
+    seq: int
+    target: str
+    due: datetime
+    at: datetime
+    phase: str
+    outcome: str
+
+    @classmethod
+    def from_event(cls, target, seq, due, at, kind):
+        return cls(seq, target, due, at, *_WALL_EVENTS[kind])

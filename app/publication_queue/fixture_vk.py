@@ -1,5 +1,6 @@
 """Experimental VK-shaped bridge. Constructor accepts only an explicit fixture capability."""
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
@@ -30,6 +31,13 @@ class Temporary:
     ordinal: int
     group: int
     opaque: str = field(repr=False)
+
+
+def valid_receipt_id(value: object) -> bool:
+    # Only canonical SHA-256 hex identifiers cross the fixture storage boundary.
+    if type(value) is not str:  # noqa: E721 - reject subclasses
+        return False
+    return re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 @dataclass(frozen=True)
@@ -127,3 +135,7 @@ class Recipe:
             or len(self.prompt.encode()) > 4096
         ):
             raise ValueError("invalid fixture prompt")
+
+
+class TemporaryRefusedError(Exception):
+    """Fixture guarantees the temporary endpoint rejected bytes before ingestion."""

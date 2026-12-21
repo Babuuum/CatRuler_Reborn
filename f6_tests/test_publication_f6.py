@@ -75,6 +75,7 @@ GROUP_IDS = count(1000)
 class Fixture:
     def __init__(self, q, engine, target, clock):
         self.q, self.engine, self.target, self.clock = q, engine, target, clock
+        self.invocations = 0
         self.ledger = []
         self.preps = 0
         self.e = Evidence(
@@ -128,6 +129,7 @@ class Fixture:
         return self.pack
 
     async def publish(self, claim):
+        self.invocations += 1
         if self.before_publish is not None:
             await self.before_publish()
         post = len(self.ledger) + 1
@@ -274,7 +276,7 @@ async def pg_contract():
             "confirmed": 1,
             "idle": 4,
         }
-        assert len(f.ledger) == 1 and await f.state() == "confirmed"
+        assert f.invocations == len(f.ledger) == 1 and await f.state() == "confirmed"
 
         # No cross-target evidence, unknown billing, expired grants, stale restore/legacy writer.
         clock[0] = T - LEAD
@@ -318,7 +320,7 @@ async def pg_contract():
             assert await Worker(q2, f).verify_known(f.target, T) == "no_known_receipt"
             clock[0] = T + timedelta(hours=4) - LEAD
             assert await Worker(q2, f).prep_once() == "idle"
-            assert len(f.ledger) == 1 and f.preps == 1
+            assert f.invocations == len(f.ledger) == 1 and f.preps == 1
         finally:
             await restarted.dispose()
 
@@ -333,7 +335,7 @@ async def pg_contract():
             await asyncio.gather(*[q.send_fence(intent, f.e) for _ in range(5)])
         ) == {True: 1, False: 4}
         assert await w.send_once() == "idle"
-        assert not f.ledger
+        assert f.invocations == 0
         clock[0] = T + W
         assert await q.sweep() >= 1
         assert await f.state() == "unknown"
@@ -363,7 +365,7 @@ async def pg_contract():
             )
         f.mode = "ok"
         assert await w.verify_known(f.target, T) == "confirmed"
-        assert len(f.ledger) == 1
+        assert f.invocations == len(f.ledger) == 1
         events = repr(await q.inspect(f.target))
         assert all(
             w not in events
@@ -380,7 +382,7 @@ async def pg_contract():
         clock[0] = T + W
         assert await w.prep_once() == "idle" and await w.send_once() == "idle"
         assert await q.sweep(limit=1) == 1 and await f.state() == "prep_unknown"
-        assert not f.ledger
+        assert f.invocations == 0
 
         # Quota enforced transactionally; all prep failures charged as reserved fake budget.
         clock[0] = T - LEAD
@@ -433,7 +435,7 @@ async def pg_contract():
         assert await w.prep_once() == "idle"
         await q.sweep()
         assert await f.state() == "prep_unknown"
-        assert await w.prep_once() == "idle" and f.preps == 1 and not f.ledger
+        assert await w.prep_once() == "idle" and f.preps == 1 and f.invocations == 0
         async with engine.connect() as c:
             assert (
                 await c.execute(
@@ -464,7 +466,7 @@ async def pg_contract():
 
         with patch.object(q, "send_fence", late_fence):
             assert await w.send_once() == "intent_unresolved"
-        assert not f.ledger and await w.send_once() == "idle"
+        assert f.invocations == 0 and await w.send_once() == "idle"
 
         # Advance >100 fixtures in explicitly bounded cycles, distinct wall/receipt pairs.
         observed = set()
@@ -479,6 +481,7 @@ async def pg_contract():
             clock[0] = slot_due
             for fake, worker in batch:
                 assert await worker.send_once() == "confirmed"
+                assert fake.invocations == 1
                 observed.add((fake.e.group_id, fake.ledger[0][1]))
         assert len(observed) == 120
         async with engine.connect() as c:
