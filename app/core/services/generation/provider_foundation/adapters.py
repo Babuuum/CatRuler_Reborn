@@ -227,21 +227,32 @@ class ProviderRegistry:
             if seed is not None:
                 payload["seed"] = seed
             kwargs = {"json": payload}
-        response = await self._request(
-            client, "POST", url, cloudflare_quota=True, **kwargs
-        )
-        if (
-            route.key == "cf_glm_flash"
-            and self._caption_rejected is not None
-            and response.status_code == 200
-        ):
-            from .caption_contract import CaptionContractError, cloudflare_caption
+        if route.key == "cf_glm_flash" and self._caption_rejected is not None:
+            from .caption_body import read_caption_body
+            from .caption_contract import (
+                CaptionContractError,
+                cloudflare_caption,
+                cloudflare_quota,
+            )
 
             try:
-                return cloudflare_caption(response.content)
+                reply = await read_caption_body(
+                    client, url, cap=MAX_RESPONSE_BYTES, **kwargs
+                )
+                if reply.status == 200:
+                    return cloudflare_caption(reply.data)
+                if reply.status == 429:
+                    cloudflare_quota(reply.data)
+                    raise DefinitiveQuotaDeniedError(
+                        "pool", "cloudflare", provider="cloudflare"
+                    )
+                raise ProviderError("Provider returned unsuccessful HTTP status")
             except CaptionContractError as exc:
                 self._caption_rejected(exc.reason)
                 raise ProviderError("Invalid daily caption response") from None
+        response = await self._request(
+            client, "POST", url, cloudflare_quota=True, **kwargs
+        )
         envelope = self._json(response)
         if response.status_code == 429:
             errors = envelope.get("errors")

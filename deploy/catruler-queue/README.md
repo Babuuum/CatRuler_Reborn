@@ -339,3 +339,10 @@ The runtime rejects ambiguous, incomplete, malformed or overlong captions
 without truncating or cleaning them; diagnostics contain fixed reason codes
 and the existing HTTP status only. These codes do not resolve past unknown
 effects. Existing v1 ledger entries are not recovered by replaying them.
+
+Apply `caption-body-v3.sql` after `caption-projection-v2.sql` before running the
+bounded V2 caption transport. It extends reason checks without reclassifying
+historic attempts. Only this Cloudflare caption route advertises identity and
+accepts one bounded identity, gzip or zlib-wrapped deflate response stream; the
+image and legacy response paths retain their existing formats. A response
+read, framing, size or decoding failure cannot make an attempt accepted.

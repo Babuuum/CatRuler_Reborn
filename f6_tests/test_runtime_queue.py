@@ -1,7 +1,9 @@
 """Real PG and actual composed generation/VK routes. No external socket."""
 
 import asyncio
+import gzip
 import os
+import socket
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -28,6 +30,7 @@ from app.publication_queue.runtime_vk import (
     VKPhotoVerifier,
 )
 from app.services.catruler_workers_free import DailyWorkersFreePolicy
+from f6_tests.test_caption_body_v3 import PAYLOAD, SENTINEL, Raw
 from f6_tests.test_generation_adapter import ACCOUNT, TOKEN
 from f6_tests.test_generation_adapter import runtime_response as response
 from f6_tests.test_vk_durable import cluster, scenario  # noqa: F401
@@ -534,5 +537,132 @@ def test_two_actual_runtime_workers_one_preparation(cluster):  # noqa: F811
             release.set()
             assert await task == "ready"
         assert len(calls) == 5
+
+    asyncio.run(scenario(cluster, check))
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["gzip", "bad_gzip", "bad_quota", "read", "close", "migration", "historical"],
+)
+def test_ranked_runtime_caption_response_v3(
+    cluster, case, capsys, caplog, monkeypatch  # noqa: F811
+):  # noqa: F811
+    original_dns = socket.getaddrinfo
+
+    def fixture_dns(host, *args, **kwargs):
+        assert host == "127.0.0.1"
+        return original_dns(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fixture_dns)
+
+    async def check(f):
+        calls = []
+        raw = None
+
+        def physical(req):
+            nonlocal raw
+            calls.append(req)
+            assert req.url.host == "api.cloudflare.com"
+            if len(calls) > 1:
+                return response(len(calls) - 1)
+            assert req.headers["Accept-Encoding"] == "identity"
+            status = 200
+            fault = None
+            value = gzip.compress(PAYLOAD)
+            headers = {"Content-Encoding": "gzip"}
+            if case in ("bad_gzip", "migration"):
+                value = value[:-1] + SENTINEL.encode()
+            if case == "bad_quota":
+                status = 429
+                value = gzip.compress(b'{"success":false,"errors":[{"code":3036.0}]}')
+            if case in ("read", "close"):
+                fault = case
+            if case == "historical":
+                value = gzip.compress(b'{"success":true,"result":{}}')
+            raw = Raw(value, fault=fault)
+            return httpx.Response(status, headers=headers, stream=raw)
+
+        async def migrate(filename):
+            from pathlib import Path
+
+            async with f.engine.connect() as conn:
+                connraw = await conn.get_raw_connection()
+                await connraw.driver_connection.execute(
+                    Path("deploy/catruler-queue", filename).read_text()
+                )
+
+        if case in ("migration", "historical"):
+            await migrate("caption-projection-v2.sql")
+            if case == "migration":
+                await migrate("caption-body-v3.sql")
+
+        runtime = await provision(f, physical, seconds=100)
+        provider = runtime.roles.provider.side_effect
+
+        async def ranked():
+            return replace(await provider(), caption_roles=(None, None))
+
+        runtime.roles.provider.side_effect = ranked
+        assert await cli(runtime, "preflight") == "preflight_ok"
+        assert not calls
+        result = await cli(runtime, "run-once")
+        assert raw.closes == 1
+        history = (
+            await f.sql(
+                """
+            SELECT rank,state,stage,reason,http_status,handler_entered
+            FROM publication_f6.caption_attempt ORDER BY rank
+        """
+            )
+        ).all()
+        assert (
+            await f.sql("SELECT count(*) FROM publication_f6.vk_intent")
+        ).scalar_one() == 0
+        if case == "historical":
+            before = (
+                await f.sql(
+                    "SELECT * FROM publication_f6.caption_attempt ORDER BY rank"
+                )
+            ).all()
+            assert before[0].reason == "caption_shape"
+            await migrate("caption-body-v3.sql")
+            assert (
+                await f.sql(
+                    "SELECT * FROM publication_f6.caption_attempt ORDER BY rank"
+                )
+            ).all() == before
+        if case == "gzip":
+            assert result == "ready" and len(calls) == 5
+            assert list(map(tuple, history)) == [
+                (0, "winner", "response", "caption_accepted", 200, True)
+            ]
+        else:
+            assert result == "prep_unresolved" and len(calls) == 1
+            reasons = {
+                "bad_gzip": "caption_decode",
+                "historical": "caption_shape",
+                "migration": "caption_decode",
+                "bad_quota": "caption_quota_unconfirmed",
+                "read": "caption_body_read",
+                "close": "caption_body_close",
+            }
+            reason = reasons[case]
+            assert tuple(history[0]) == (
+                0,
+                "unknown",
+                "transport" if case in ("read", "close") else "response",
+                reason,
+                429 if case == "bad_quota" else 200,
+                True,
+            )
+            assert [r.state for r in history[1:]] == ["skipped", "skipped"]
+            await cli(runtime, "run-once")
+            assert len(calls) == 1
+        logs = capsys.readouterr()
+        evidence = str(history) + logs.out + logs.err + caplog.text
+        assert all(
+            secret not in evidence for secret in (TOKEN, SENTINEL, PHOTO, WALL, READER)
+        )
 
     asyncio.run(scenario(cluster, check))

@@ -12,6 +12,7 @@ from PIL import Image, ImageFile
 
 from app.core.services.generation.post_generator import APIConfig, PostGenerator
 from app.core.services.generation.provider_foundation.adapters import ProviderError
+from app.core.services.generation.provider_foundation.caption_body import BODY_REASONS
 from app.core.services.generation.provider_foundation.caption_contract import (
     REASONS,
     CaptionContractError,
@@ -171,6 +172,13 @@ class GenerationObservation:
             stage, reason = "storage", "storage_or_ack_unconfirmed"
         elif not self.handler_entered:
             stage, reason = "pre_wire", "pre_wire_unconfirmed"
+        elif self.caption_reason in BODY_REASONS:
+            reason = self.caption_reason
+            stage = (
+                "transport"
+                if reason in ("caption_body_read", "caption_body_close")
+                else "response"
+            )
         elif self.transport_reason:
             stage, reason = "transport", self.transport_reason
         elif timed_out:
@@ -359,6 +367,8 @@ class DailyGeneration:
                     recipe.prompt, seed=seed
                 )
             if not called or provider != "cloudflare":
+                if ordinal == 0 and recipe.caption_version == 2:
+                    observation.caption_reason = "caption_result_binding"
                 raise ProviderError("Generation result not bound to dispatch")
             return item_bytes(ordinal, result, caption_version=recipe.caption_version)
         except CaptionContractError as exc:

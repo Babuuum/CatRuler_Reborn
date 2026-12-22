@@ -64,17 +64,48 @@ def choice_caption(value):
     return caption_text(message.get("content"))
 
 
-def cloudflare_caption(body):
+def _strict_json(body, reason):
     def unique(pairs):
         data = dict(pairs)
         if len(data) != len(pairs):
-            raise CaptionContractError("caption_shape")
+            raise CaptionContractError(reason)
         return data
 
+    def reject_constant(_):
+        raise CaptionContractError(reason)
+
     try:
-        envelope = json.loads(body, object_pairs_hook=unique)
+        return json.loads(
+            body, object_pairs_hook=unique, parse_constant=reject_constant
+        )
     except (UnicodeError, ValueError, RecursionError):
-        raise CaptionContractError("caption_shape") from None
+        raise CaptionContractError(reason) from None
+
+
+def cloudflare_quota(body):
+    reason = "caption_quota_unconfirmed"
+    data = _strict_json(body, reason)
+    if type(data) not in (dict,):
+        raise CaptionContractError(reason)
+    errors = data.get("errors")
+    if not (
+        data.get("success") is False
+        and data.get("result") is None
+        and ("messages" not in data or data["messages"] == [])
+        and set(data) <= {"success", "errors", "messages", "result"}
+        and type(errors) in (list,)
+        and len(errors) == 1
+        and type(errors[0]) in (dict,)
+        and set(errors[0]) <= {"code", "message"}
+        and ("message" not in errors[0] or type(errors[0]["message"]) in (str,))
+        and type(errors[0].get("code")) in (int,)
+        and errors[0]["code"] == 3036
+    ):
+        raise CaptionContractError(reason)
+
+
+def cloudflare_caption(body):
+    envelope = _strict_json(body, "caption_shape")
     if (
         type(envelope) not in (dict,)
         or envelope.get("success") is not True
