@@ -374,11 +374,16 @@ class PostGenerator:
         image_model: str = DEFAULT_IMAGE_MODEL_KEY,
         proxy: ProxyConfig | None = None,
         timeout: int = 30,
+        *,
+        foundation_transport_factory: (
+            Callable[[], httpx.AsyncBaseTransport] | None
+        ) = None,
     ):
         self._text_model = text_model
         self._image_model = image_model
         self._proxy = proxy
         self._timeout = timeout
+        self._foundation_transport_factory = foundation_transport_factory
         self._free_guard = FreeOnlyGuard()
         self._foundation_policy = FoundationFreePolicy()
         self._daily_workers_free_policy = None
@@ -709,7 +714,14 @@ class PostGenerator:
             credentials = Credentials(config.api_key, config.account_id)
             registry = ProviderRegistry(
                 transport=_GenerationFoundationTransport(
-                    httpx.AsyncHTTPTransport(retries=0), self, config, client
+                    (
+                        self._foundation_transport_factory()
+                        if self._foundation_transport_factory is not None
+                        else httpx.AsyncHTTPTransport(retries=0)
+                    ),
+                    self,
+                    config,
+                    client,
                 ),
                 policy=self._daily_workers_free_policy or self._foundation_policy,
             )

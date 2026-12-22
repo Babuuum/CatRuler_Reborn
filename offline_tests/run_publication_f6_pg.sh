@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 py="${FR6_PYTHON:-python3.13}"
-if [[ "${1:-}" == --vk-durable ]]; then
+if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable ]]; then
   [[ $# == 1 ]]
   pod=(podman --remote=false)
   test "$("${pod[@]}" info --format '{{.Host.Security.Rootless}}')" = true
@@ -56,7 +56,7 @@ if [[ "${1:-}" == --vk-durable ]]; then
   (( port >= 1024 && port <= 65535 ))
   env -i HOME="$work" PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD" VK_FIXTURE_PORT="$port" \
-    VK_FIXTURE_PASSWORD="$pass" VK_FIXTURE_MARKER="$marker" "$py" -B - <<'PYTEST'
+    VK_FIXTURE_PASSWORD="$pass" VK_FIXTURE_MARKER="$marker" "$py" -B - "$1" <<'PYTEST'
 from collections import Counter, defaultdict
 import sys
 import pytest
@@ -67,6 +67,11 @@ minimum = {
     "tests/test_vk_upload_retry.py": 1,
     "offline_tests/test_vk_gallery_once.py": 1,
 }
+if sys.argv[1] == "--gen-durable":
+    minimum = {
+        "f6_tests/test_generation_adapter.py": 18,
+        "f6_tests/test_generation_pg.py": 10,
+    }
 collected, reports, problems = [], defaultdict(list), []
 
 

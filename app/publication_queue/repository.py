@@ -35,6 +35,7 @@ _PREDECESSOR = """(NOT EXISTS (
 
 class Queue:
     bridge_fixture = False
+    resume_generation = False
 
     def __init__(self, engine: AsyncEngine, *, fixture_clock=None):
         if engine.echo or not engine.sync_engine.hide_parameters:
@@ -137,6 +138,16 @@ class Queue:
                 if prep
                 else "a.state='ready' AND a.due<=:now"
             )
+            if prep and self.resume_generation:
+                where = """a.prepare_at<=:now AND a.prep_attempts<2 AND
+                  (a.state='pending' OR (a.state='preparing' AND a.lease_until<=:now
+                  AND a.epoch=:epoch AND a.wall_group_id=:group AND
+                  (NOT a.prepare_started OR (
+                    (SELECT count(*) FROM publication_f6.generation_item i
+                     WHERE (i.target,i.due)=(a.target,a.due))=5 AND NOT EXISTS (
+                     SELECT FROM publication_f6.generation_item i
+                     WHERE (i.target,i.due)=(a.target,a.due)
+                       AND i.status NOT IN ('planned','ready'))))))"""
             if prep and self.bridge_fixture:
                 where = """a.prepare_at<=:now AND a.prep_attempts<2 AND
                   (a.state='pending' OR (a.state='preparing' AND a.lease_until<=:now
@@ -271,28 +282,31 @@ class Queue:
                 e.group_id,
             ) or await self._gate(conn, e, now) is None:
                 return False
-            stmt = text(
-                f"""
-                UPDATE publication_f6.appointment a SET state='ready',caption=:caption,
-                    frames=:frames,frame_hashes=:hashes,lease_until=NULL
-                WHERE {_MATCH} AND a.state='preparing' AND a.prepare_started AND a.deadline>:now
-                  AND a.lease_until>:now AND {_PREDECESSOR}
-                RETURNING due
-            """
-            ).bindparams(
-                bindparam("frames", type_=ARRAY(LargeBinary)),
-                bindparam("hashes", type_=ARRAY(String)),
-            )
-            p = self._identity(claim) | dict(
-                now=now,
-                caption=material.caption,
-                frames=list(material.frames),
-                hashes=list(hashes),
-            )
-            if (await conn.execute(stmt, p)).scalar_one_or_none() is None:
-                return False
-            await self._event(conn, claim.target, claim.due, now, "ready")
-            return True
+            return await self._finish_prep_locked(conn, claim, material, hashes, now)
+
+    async def _finish_prep_locked(self, conn, claim, material, hashes, now):
+        stmt = text(
+            f"""
+            UPDATE publication_f6.appointment a SET state='ready',caption=:caption,
+                frames=:frames,frame_hashes=:hashes,lease_until=NULL
+            WHERE {_MATCH} AND a.state='preparing' AND a.prepare_started AND a.deadline>:now
+              AND a.lease_until>:now AND {_PREDECESSOR}
+            RETURNING due
+        """
+        ).bindparams(
+            bindparam("frames", type_=ARRAY(LargeBinary)),
+            bindparam("hashes", type_=ARRAY(String)),
+        )
+        p = self._identity(claim) | dict(
+            now=now,
+            caption=material.caption,
+            frames=list(material.frames),
+            hashes=list(hashes),
+        )
+        if (await conn.execute(stmt, p)).scalar_one_or_none() is None:
+            return False
+        await self._event(conn, claim.target, claim.due, now, "ready")
+        return True
 
     async def send_fence(self, claim: Claim, e: Evidence) -> bool:
         """Fresh DB gate before injected transport; this cannot fence an external provider."""

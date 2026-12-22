@@ -248,3 +248,54 @@ CREATE TRIGGER vk_item_sealed BEFORE INSERT OR UPDATE OR DELETE ON publication_f
 FOR EACH ROW EXECUTE FUNCTION publication_f6.vk_seal();
 CREATE TRIGGER vk_intent_sealed BEFORE INSERT OR UPDATE OR DELETE ON publication_f6.vk_intent
 FOR EACH ROW EXECUTE FUNCTION publication_f6.vk_seal();
+
+-- Lifetime per-appointment generation intents. Units are calls, not Neurons.
+CREATE TABLE publication_f6.generation_item (
+    target text NOT NULL,
+    due timestamptz NOT NULL,
+    ordinal smallint NOT NULL CHECK (ordinal BETWEEN 0 AND 4),
+    recipe_hash text NOT NULL CHECK (recipe_hash ~ '^[0-9a-f]{64}$'),
+    account text NOT NULL,
+    prompt text NOT NULL,
+    route text NOT NULL,
+    model text NOT NULL,
+    seed integer,
+    status text NOT NULL DEFAULT 'planned'
+      CHECK (status IN ('planned','reserved','ready','free_cap_exhausted')),
+    reserved_at timestamptz,
+    utc_day date,
+    reserved_owner uuid,
+    payload bytea,
+    payload_hash text CHECK (payload_hash ~ '^[0-9a-f]{64}$'),
+    PRIMARY KEY (target,due,ordinal),
+    FOREIGN KEY (target,due) REFERENCES publication_f6.appointment(target,due),
+    CHECK ((ordinal=0 AND seed IS NULL) OR (ordinal>0 AND seed IS NOT NULL AND seed>0)),
+    CHECK ((status='planned' AND reserved_at IS NULL AND utc_day IS NULL AND reserved_owner IS NULL)
+        OR (status<>'planned' AND reserved_at IS NOT NULL AND utc_day IS NOT NULL AND reserved_owner IS NOT NULL)),
+    CHECK ((status='ready' AND payload IS NOT NULL AND octet_length(payload) BETWEEN 1 AND 1048576 AND payload_hash IS NOT NULL)
+        OR (status<>'ready' AND payload IS NULL AND payload_hash IS NULL))
+);
+
+CREATE FUNCTION publication_f6.seal_generation_item() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP='INSERT' THEN
+        IF NEW.status='planned' THEN RETURN NEW; END IF;
+    ELSIF TG_OP='UPDATE' AND (
+        NEW.target,NEW.due,NEW.ordinal,NEW.recipe_hash,NEW.account,NEW.prompt,NEW.route,NEW.model,NEW.seed
+    ) IS NOT DISTINCT FROM (
+        OLD.target,OLD.due,OLD.ordinal,OLD.recipe_hash,OLD.account,OLD.prompt,OLD.route,OLD.model,OLD.seed
+    ) THEN
+        IF OLD.status='planned' AND NEW.status='reserved' THEN RETURN NEW; END IF;
+        IF OLD.status='reserved' AND NEW.status IN ('ready','free_cap_exhausted')
+            AND (NEW.reserved_at,NEW.utc_day,NEW.reserved_owner) =
+                (OLD.reserved_at,OLD.utc_day,OLD.reserved_owner)
+            THEN RETURN NEW; END IF;
+    END IF;
+    RAISE EXCEPTION 'invalid generation item transition' USING ERRCODE='check_violation';
+END;
+$$;
+CREATE TRIGGER generation_item_sealed
+BEFORE INSERT OR UPDATE OR DELETE ON publication_f6.generation_item
+FOR EACH ROW EXECUTE FUNCTION publication_f6.seal_generation_item();
+REVOKE ALL ON publication_f6.generation_item FROM PUBLIC;
