@@ -16,7 +16,8 @@ from cryptography.fernet import Fernet
 from app.publication_queue.deployment_resolver import RESOLVER
 from app.publication_queue.runtime import RuntimeSpec
 from f6_tests.test_cloudflare_billing_evidence import BILLING_TOKEN, CANONICAL
-from f6_tests.test_generation_adapter import ACCOUNT, TOKEN, response
+from f6_tests.test_generation_adapter import ACCOUNT, TOKEN
+from f6_tests.test_generation_adapter import runtime_response as response
 from f6_tests.test_runtime_queue import PHOTO, READER, WALL, candidate
 from f6_tests.test_vk_durable import cluster, scenario  # noqa: F401
 from tools.catruler_queue_run import execute, parse

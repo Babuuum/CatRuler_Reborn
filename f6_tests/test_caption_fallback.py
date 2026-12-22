@@ -76,6 +76,20 @@ def test_caption_migration_matches_fresh_schema():
         "vk_drift",
         "late_value",
         "no_image_reserve",
+        "v2_119",
+        "v2_120",
+        "v2_121",
+        "v2_301",
+        "v2_bad_shape",
+        "v2_errors",
+        "v2_conflicting_response",
+        "v2_duplicate_keys",
+        "v2_cap_exhausted",
+        "v2_empty",
+        "v2_length",
+        "v2_unknown_finish",
+        "v2_migration",
+        "v2_legacy_no_replay",
     ],
 )
 def test_ordered_durable_caption_routes(
@@ -143,6 +157,40 @@ def test_ordered_durable_caption_routes(
                 payload = json.loads(req.content)
                 assert payload["chat_template_kwargs"] == {"enable_thinking": False}
                 assert payload["max_completion_tokens"] == 160
+                if case == "v2_cap_exhausted":
+                    return httpx.Response(
+                        429,
+                        json={
+                            "success": False,
+                            "errors": [{"code": 3036}],
+                        },
+                    )
+                if case == "v2_duplicate_keys":
+                    return httpx.Response(
+                        200, content=b'{"success":false,"success":true,"result":{}}'
+                    )
+                if case.startswith("v2_"):
+                    assert "не больше 120 символов" in payload["messages"][0]["content"]
+                    n = int(case[3:]) if case[3:].isdigit() else 120
+                    content = "К" * (n - 1) + "."
+                    choice = {
+                        "message": {"content": "" if case == "v2_empty" else content},
+                        "finish_reason": {
+                            "v2_length": "length",
+                            "v2_unknown_finish": "other",
+                        }.get(case, "stop"),
+                    }
+                    result = {
+                        "choices": (
+                            [choice, choice] if case == "v2_bad_shape" else [choice]
+                        )
+                    }
+                    envelope = {"success": True, "result": result}
+                    if case == "v2_errors":
+                        envelope["errors"] = [{"code": 3036}]
+                    if case == "v2_conflicting_response":
+                        result["response"] = "Другая подпись."
+                    return json_reply(envelope)
                 if case in ("first_wins", "old_migration"):
                     return response(0)
                 if case == "late_value":
@@ -275,6 +323,40 @@ def test_ordered_durable_caption_routes(
                     Path("deploy/catruler-queue/caption-fallback.sql").read_text()
                 )
 
+        if case.startswith("v2_"):
+            worker.caption_version = 2
+        if case == "v2_migration":
+            from sqlalchemy import text
+
+            async with f.engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        """
+                    ALTER TABLE publication_f6.caption_attempt
+                    DROP CONSTRAINT caption_attempt_reason_check,
+                    ADD CONSTRAINT caption_attempt_reason_check CHECK (reason IS NULL OR reason != 'caption_too_long')
+                """
+                    )
+                )
+            async with f.engine.connect() as conn:
+                raw = await conn.get_raw_connection()
+                await raw.driver_connection.execute(
+                    Path("deploy/catruler-queue/caption-projection-v2.sql").read_text()
+                )
+        if case == "v2_legacy_no_replay":
+            from app.publication_queue.generation_adapter import Recipe
+
+            legacy = Recipe.from_due(ACCOUNT, due)
+            await f.sql(
+                """
+                INSERT INTO publication_f6.generation_item
+                    (target,due,ordinal,recipe_hash,account,prompt,route,model,seed)
+                VALUES ('one',:due,:n,:fingerprint,:account,:prompt,:route,:model,:seed)
+            """,
+                due=due,
+                **q._plan(legacy, 0),
+            )
+
         def role(name, key, scope):
             def secret():
                 opens.append(name)
@@ -376,9 +458,46 @@ def test_ordered_durable_caption_routes(
             ),
             "lost_rank_ack": ("prep_unresolved", [], ["reserved"]),
         }
+        rejections = {
+            "v2_121": "caption_too_long",
+            "v2_301": "caption_too_long",
+            "v2_bad_shape": "caption_shape",
+            "v2_errors": "caption_shape",
+            "v2_conflicting_response": "caption_shape",
+            "v2_duplicate_keys": "caption_shape",
+            "v2_empty": "caption_content_missing",
+            "v2_length": "caption_finish_length",
+            "v2_unknown_finish": "caption_finish_unconfirmed",
+        }
+        if case in rejections:
+            # Disable alternates for rejection cases; assert zero physical image calls.
+            worker.caption = CaptionFallback(
+                ACCOUNT, None, None, lambda: httpx.MockTransport(physical), gate
+            )
+            expected[case] = (
+                "prep_unresolved",
+                ["cf"],
+                ["unknown", "skipped", "skipped"],
+            )
+        if case == "v2_cap_exhausted":
+            expected[case] = ("free_cap_exhausted", ["cf"], ["pool_exhausted"])
+        if case in ("v2_119", "v2_120", "v2_migration"):
+            expected[case] = ("ready", ["cf"], ["winner"])
+        if case == "v2_legacy_no_replay":
+            expected[case] = ("prep_unresolved", [], [])
         status, prefix, states = expected[case]
         assert await worker.prep_once() == status
         assert calls == prefix + (["image"] * 4 if status == "ready" else [])
+        if case in rejections:
+            diag = (
+                await f.sql(
+                    "SELECT reason,handler_entered,http_status FROM publication_f6.caption_attempt WHERE rank=0"
+                )
+            ).one()
+            assert tuple(diag) == (rejections[case], True, 200)
+            assert (
+                await f.sql("SELECT count(*) FROM publication_f6.vk_intent")
+            ).scalar_one() == 0
         assert (
             await f.sql(
                 "SELECT state FROM publication_f6.caption_attempt ORDER BY rank"

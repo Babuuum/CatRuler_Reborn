@@ -74,6 +74,22 @@ def provider_image(n):
     return encoded("JPEG") if n == 1 else image(n)
 
 
+def runtime_response(n):
+    if n:
+        return response(n)
+    return httpx.Response(
+        200,
+        json={
+            "success": True,
+            "result": {
+                "choices": [
+                    {"message": {"content": "Кот и дебют."}, "finish_reason": "stop"},
+                ]
+            },
+        },
+    )
+
+
 def response(n):
     result = (
         {"response": "  Кот и дебют.  "}

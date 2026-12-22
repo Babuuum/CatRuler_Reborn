@@ -28,7 +28,8 @@ from app.publication_queue.runtime_vk import (
     VKPhotoVerifier,
 )
 from app.services.catruler_workers_free import DailyWorkersFreePolicy
-from f6_tests.test_generation_adapter import ACCOUNT, TOKEN, response
+from f6_tests.test_generation_adapter import ACCOUNT, TOKEN
+from f6_tests.test_generation_adapter import runtime_response as response
 from f6_tests.test_vk_durable import cluster, scenario  # noqa: F401
 from tools.catruler_queue_run import execute, parse, read_spec
 

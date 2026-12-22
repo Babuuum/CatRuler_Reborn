@@ -106,6 +106,7 @@ class ProviderRegistry:
         transport: httpx.AsyncBaseTransport,
         policy: DispatchPolicy | None = None,
         status_decoder: StatusDecoder | None = None,
+        caption_rejected: Callable[[str], None] | None = None,
         max_polls: int = 20,
         poll_interval: float = 1,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -113,6 +114,7 @@ class ProviderRegistry:
         if not 1 <= max_polls <= 60 or not 0 <= poll_interval <= 10:
             raise ProviderError("Invalid polling bounds")
         self._transport = transport
+        self._caption_rejected = caption_rejected
         self._policy = policy if policy is not None else DenyDispatch()
         self._status_decoder = status_decoder
         self._max_polls = max_polls
@@ -228,6 +230,18 @@ class ProviderRegistry:
         response = await self._request(
             client, "POST", url, cloudflare_quota=True, **kwargs
         )
+        if (
+            route.key == "cf_glm_flash"
+            and self._caption_rejected is not None
+            and response.status_code == 200
+        ):
+            from .caption_contract import CaptionContractError, cloudflare_caption
+
+            try:
+                return cloudflare_caption(response.content)
+            except CaptionContractError as exc:
+                self._caption_rejected(exc.reason)
+                raise ProviderError("Invalid daily caption response") from None
         envelope = self._json(response)
         if response.status_code == 429:
             errors = envelope.get("errors")

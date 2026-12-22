@@ -11,6 +11,10 @@ from hmac import compare_digest
 import httpx
 
 from app.core.services.generation.credential_routes import text as credential_text
+from app.core.services.generation.provider_foundation.caption_contract import (
+    CaptionContractError,
+    choice_caption,
+)
 
 from .domain import digest
 from .generation_adapter import (
@@ -252,7 +256,9 @@ class CaptionFallback:
         except Exception:
             return None
 
-    async def infer(self, choice, prompt, auth, deadline, observation):
+    async def infer(
+        self, choice, prompt, auth, deadline, observation, *, caption_version=1
+    ):
         token, proof_end = auth
         role = self._roles[choice.rank]
         seen = set()
@@ -307,6 +313,7 @@ class CaptionFallback:
                 prompt,
                 token,
                 scope=role.scope,
+                daily_caption=caption_version == 2,
                 transport=transport,
                 policy=lambda provider, model, scope: (provider, model, scope)
                 == ("gigachat", choice.model, role.scope)
@@ -331,13 +338,17 @@ class CaptionFallback:
                     },
                 },
             )
+            if caption_version == 2:
+                if body.get("model") != OPEN_MODEL:
+                    raise CaptionContractError("caption_shape")
+                return choice_caption(body).encode("utf-8")
             if (
                 body.get("model") != OPEN_MODEL
                 or body["choices"][0]["finish_reason"] != "stop"
             ):
                 raise CaptionDeniedError("openrouter_response_scope")
             val = body["choices"][0]["message"]["content"]
-        return item_bytes(0, val)
+        return item_bytes(0, val, caption_version=caption_version)
 
 
 def caption_role(raw, read_secret):

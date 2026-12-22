@@ -231,7 +231,9 @@ class FixturePolicy:
 async def test_glm_healthy_shapes(result):
     def respond(request):
         assert json.loads(request.content) == {
-            "messages": [{"role": "user", "content": TEXT_PROMPTS[0]}]
+            "messages": [{"role": "user", "content": TEXT_PROMPTS[0]}],
+            "chat_template_kwargs": {"enable_thinking": False},
+            "max_completion_tokens": 160,
         }
         return httpx.Response(200, json={"success": True, "result": result})
 

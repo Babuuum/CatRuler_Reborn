@@ -12,11 +12,16 @@ from PIL import Image, ImageFile
 
 from app.core.services.generation.post_generator import APIConfig, PostGenerator
 from app.core.services.generation.provider_foundation.adapters import ProviderError
+from app.core.services.generation.provider_foundation.caption_contract import (
+    REASONS,
+    CaptionContractError,
+    caption_text,
+)
 from app.core.services.generation.provider_foundation.routes import (
     MAX_IMAGE_SEED,
     ROUTES,
 )
-from app.services.catruler_daily import cat_prompt, slot_image_seeds
+from app.services.catruler_daily import cat_caption_prompt, cat_prompt, slot_image_seeds
 from app.services.catruler_workers_free import DAILY_PAIR, DailyWorkersFreePolicy
 from app.services.provider_account_billing import normalize_account
 
@@ -29,11 +34,21 @@ class Recipe:
     slot: str
     prompt: str = field(repr=False)
     seeds: tuple[int, ...]
+    caption_version: int = 1
 
     @classmethod
-    def from_due(cls, account, due):
+    def from_due(cls, account, due, *, caption_version=1):
         slot = utc(due).astimezone(ZoneInfo("Europe/Moscow")).strftime("%Y%m%d-%H")
-        return cls(account, slot, cat_prompt(slot), slot_image_seeds(slot))
+        return cls(
+            account, slot, cat_prompt(slot), slot_image_seeds(slot), caption_version
+        )
+
+    def item_prompt(self, ordinal):
+        return (
+            cat_caption_prompt(self.slot)
+            if ordinal == 0 and self.caption_version == 2
+            else self.prompt
+        )
 
     def item(self, ordinal):
         if type(ordinal) not in (int,) or not 0 <= ordinal <= 4:
@@ -51,10 +66,14 @@ class Recipe:
         return digest(
             json.dumps(
                 (
-                    "catruler-workers-free-v1",
+                    (
+                        "catruler-workers-free-caption-v2"
+                        if ordinal == 0 and self.caption_version == 2
+                        else "catruler-workers-free-v1"
+                    ),
                     self.account,
                     self.slot,
-                    self.prompt,
+                    self.item_prompt(ordinal),
                     self.item(ordinal),
                     ordinal,
                 ),
@@ -64,8 +83,10 @@ class Recipe:
         )
 
 
-def item_bytes(ordinal, value):
+def item_bytes(ordinal, value, *, caption_version=1):
     if ordinal == 0:
+        if caption_version == 2:
+            return caption_text(value).encode("utf-8")
         caption = value.strip() if type(value) in (str,) else ""
         if not caption or len(caption) > 400:
             raise ValueError("Invalid generation caption")
@@ -131,6 +152,7 @@ class GenerationObservation:
     handler_entered: bool = False
     http_status: int | None = None
     transport_reason: str | None = None
+    caption_reason: str | None = None
 
     def transport_failed(self, error):
         for kind, reason in (
@@ -160,7 +182,11 @@ class GenerationObservation:
         elif not 200 <= self.http_status < 300:
             stage, reason = "response", "upstream_http"
         else:
-            stage, reason = "response", "response_invalid_or_unconfirmed"
+            stage, reason = "response", (
+                self.caption_reason
+                if self.caption_reason in REASONS
+                else "response_invalid_or_unconfirmed"
+            )
         return dict(
             stage=stage,
             reason=reason,
@@ -242,6 +268,8 @@ class DailyGeneration:
     async def preflight(self, recipe):
         if (
             type(recipe) not in (Recipe,)
+            or type(recipe.caption_version) not in (int,)
+            or recipe.caption_version not in (1, 2)
             or not re.fullmatch(r"[0-9]{8}-[0-9]{2}", recipe.slot)
             or recipe.prompt != cat_prompt(recipe.slot)
             or type(recipe.seeds) not in (tuple,)
@@ -310,6 +338,10 @@ class DailyGeneration:
                 ),
             )
             generator._bind_daily_workers_free(self.policy)
+            if ordinal == 0 and recipe.caption_version == 2:
+                generator._daily_caption_rejected = lambda reason: setattr(
+                    observation, "caption_reason", reason
+                )
 
             async def consume(actual_kind, actual_route):
                 nonlocal called
@@ -319,13 +351,18 @@ class DailyGeneration:
 
             generator.retry_admission = consume
             if kind == "text":
-                result, provider = await generator.generate_text(recipe.prompt)
+                result, provider = await generator.generate_text(
+                    recipe.item_prompt(ordinal)
+                )
             else:
                 result, provider = await generator.generate_image(
                     recipe.prompt, seed=seed
                 )
             if not called or provider != "cloudflare":
                 raise ProviderError("Generation result not bound to dispatch")
-            return item_bytes(ordinal, result)
+            return item_bytes(ordinal, result, caption_version=recipe.caption_version)
+        except CaptionContractError as exc:
+            observation.caption_reason = exc.reason
+            raise
         finally:
             self._busy = False

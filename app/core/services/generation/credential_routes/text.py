@@ -154,6 +154,7 @@ async def gigachat_text(
     scope: str,
     policy: TrustedPolicy | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    daily_caption=False,
 ) -> str:
     if scope not in GIGACHAT_SCOPES:
         raise CredentialRouteError("invalid_oauth_scope")
@@ -190,6 +191,10 @@ async def gigachat_text(
             "stream": False,
         },
     )
+    if daily_caption:
+        from ..provider_foundation.caption_contract import choice_caption
+
+        return choice_caption(result)
     try:
         choice = result["choices"][0]
         text = choice["message"]["content"]

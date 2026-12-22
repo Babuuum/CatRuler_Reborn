@@ -561,3 +561,23 @@ BEFORE INSERT OR UPDATE OR DELETE ON publication_f6.caption_attempt
 FOR EACH ROW EXECUTE FUNCTION publication_f6.seal_caption_attempt();
 REVOKE ALL ON publication_f6.caption_attempt FROM PUBLIC;
 -- END CAPTION FALLBACK SCHEMA
+
+ALTER TABLE publication_f6.generation_diagnostic
+    DROP CONSTRAINT generation_diagnostic_reason_check,
+    ADD CONSTRAINT generation_diagnostic_reason_check CHECK (reason IN (
+        'caption_shape','caption_finish_length','caption_finish_unconfirmed',
+        'caption_content_missing','caption_too_long','caption_format',
+        'pre_wire_unconfirmed','connect_timeout','read_timeout','write_timeout','pool_timeout',
+        'operation_timeout','transport_error','upstream_http','response_invalid_or_unconfirmed',
+        'storage_or_ack_unconfirmed','free_cap_exhausted'
+    ));
+ALTER TABLE publication_f6.caption_attempt
+    DROP CONSTRAINT caption_attempt_reason_check,
+    ADD CONSTRAINT caption_attempt_reason_check CHECK (reason IN (
+        'caption_shape','caption_finish_length','caption_finish_unconfirmed',
+        'caption_content_missing','caption_too_long','caption_format',
+        'authority_unverified','pre_wire_unconfirmed','connect_timeout','read_timeout',
+        'write_timeout','pool_timeout','operation_timeout','transport_error','upstream_http',
+        'response_invalid_or_unconfirmed','storage_or_ack_unconfirmed','free_cap_exhausted',
+        'caption_accepted'
+    ));

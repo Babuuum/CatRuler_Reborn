@@ -71,7 +71,8 @@ if sys.argv[1] == "--gen-durable":
     minimum = {
         "f6_tests/test_generation_adapter.py": 18,
         "f6_tests/test_generation_pg.py": 10,
-        "f6_tests/test_caption_fallback.py": 16,
+        "f6_tests/test_caption_fallback.py": 30,
+        "f6_tests/test_caption_projection_v2.py": 11,
     }
 if sys.argv[1] == "--runtime-durable":
     minimum = {

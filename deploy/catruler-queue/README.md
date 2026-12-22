@@ -330,3 +330,12 @@ at most 18 per inference rank and at least 60 seconds before the scheduled
 time reserved for four images. The shared Cloudflare quota signal stops the
 entire preparation because no approved image route remains. No late result
 creates or replaces a winner.
+
+Apply `caption-projection-v2.sql` after `caption-fallback.sql` and before
+starting the v2 runtime. It extends reason checks without rewriting attempt
+history. Newly prepared captions use a versioned short Russian projection of
+the existing slot role and style. Image prompt bytes and seeds are unchanged.
+The runtime rejects ambiguous, incomplete, malformed or overlong captions
+without truncating or cleaning them; diagnostics contain fixed reason codes
+and the existing HTTP status only. These codes do not resolve past unknown
+effects. Existing v1 ledger entries are not recovered by replaying them.

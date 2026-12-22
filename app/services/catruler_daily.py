@@ -35,14 +35,29 @@ def moscow_slot(now: datetime) -> str | None:
     return local.strftime("%Y%m%d-%H")
 
 
-def cat_prompt(slot: str) -> str:
+def _slot_role_style(slot: str) -> tuple[str, str]:
     # Choose one stable role and style per slot, not a new prompt per modality.
     seed = int.from_bytes(hashlib.sha256(slot.encode()).digest()[:8], "big")
-    role, style = random.Random(seed).choice(tuple(itertools.product(ROLES, STYLES)))
+    return random.Random(seed).choice(tuple(itertools.product(ROLES, STYLES)))
+
+
+def cat_prompt(slot: str) -> str:
+    role, style = _slot_role_style(slot)
     return (
         render_cat_prompt(role, style)
         + " Если ответ текстовый, дай только одну короткую подпись на русском, "
         "без ссылок, разметки и пояснений."
+    )
+
+
+def cat_caption_prompt(slot: str) -> str:
+    role, style = _slot_role_style(slot)
+    return (
+        f"Герой: кот. Роль: {role}. Художественный стиль: {style}. "
+        "Напиши подпись к картинке на русском: одна строка, одно предложение, "
+        "не больше 120 символов вместе с пробелами и знаком в конце. "
+        "Без кавычек вокруг ответа, ссылок, разметки, эмодзи и пояснений. "
+        "Заверши точкой, вопросительным или восклицательным знаком."
     )
 
 

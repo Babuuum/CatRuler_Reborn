@@ -421,7 +421,12 @@ class Runtime:
                 else None
             )
             return await PreparationWorker(
-                queue, generator, self._prep_evidence, role.authority, caption=fallback
+                queue,
+                generator,
+                self._prep_evidence,
+                role.authority,
+                caption=fallback,
+                caption_version=2,
             ).prep_once()
         if status.state not in ("ready", "accepted"):
             return "standby"

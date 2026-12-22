@@ -6,6 +6,9 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import text
 
+from app.core.services.generation.provider_foundation.caption_contract import (
+    CaptionContractError,
+)
 from app.core.services.generation.quota_denial import (
     DefinitiveQuotaDeniedError,
     ProviderError,
@@ -113,7 +116,7 @@ class GenerationQueue(Queue):
             n=n,
             fingerprint=recipe.fingerprint(n),
             account=recipe.account,
-            prompt=recipe.prompt,
+            prompt=recipe.item_prompt(n),
             route=route,
             model=model,
             seed=seed,
@@ -163,15 +166,20 @@ class GenerationQueue(Queue):
                     check(
                         n == len(completed) and digest(row.payload) == row.payload_hash
                     )
-                    self._check_payload(n, row.payload, seen_pixels)
+                    self._check_payload(
+                        n, row.payload, seen_pixels, recipe.caption_version
+                    )
                     completed.append(row.payload)
             check(await self._now(conn) < until)
         return completed
 
     @staticmethod
-    def _check_payload(n, payload, seen_pixels):
+    def _check_payload(n, payload, seen_pixels, caption_version):
         if n == 0:
-            check(item_bytes(n, payload.decode()) == payload)
+            check(
+                item_bytes(n, payload.decode(), caption_version=caption_version)
+                == payload
+            )
         else:
             pixels = image_fingerprint(payload)
             check(pixels not in seen_pixels)
@@ -213,8 +221,10 @@ class GenerationQueue(Queue):
                 seen_pixels = set()
                 for ordinal, row in enumerate(rows[:n]):
                     check(digest(row.payload) == row.payload_hash)
-                    self._check_payload(ordinal, row.payload, seen_pixels)
-                self._check_payload(n, data, seen_pixels)
+                    self._check_payload(
+                        ordinal, row.payload, seen_pixels, recipe.caption_version
+                    )
+                self._check_payload(n, data, seen_pixels, recipe.caption_version)
             changed = await conn.execute(
                 text(
                     """
@@ -360,7 +370,10 @@ class GenerationQueue(Queue):
             if result == "winner":
                 check(
                     type(data) in (bytes,)
-                    and item_bytes(0, data.decode()) == data
+                    and item_bytes(
+                        0, data.decode(), caption_version=context[2].caption_version
+                    )
+                    == data
                     and observation.handler_entered
                     and observation.http_status is not None
                     and 200 <= observation.http_status < 300
@@ -443,7 +456,7 @@ class GenerationQueue(Queue):
                     and row.payload == completed[n]
                     and digest(row.payload) == row.payload_hash
                 )
-                self._check_payload(n, row.payload, seen_pixels)
+                self._check_payload(n, row.payload, seen_pixels, recipe.caption_version)
             material = Material(tuple(completed[1:]), completed[0].decode())
             hashes = material.hashes()
             now = await self._now(conn)
@@ -455,13 +468,21 @@ class GenerationQueue(Queue):
 
 class PreparationWorker:
     def __init__(
-        self, queue: GenerationQueue, generator, evidence, authority, *, caption=None
+        self,
+        queue: GenerationQueue,
+        generator,
+        evidence,
+        authority,
+        *,
+        caption=None,
+        caption_version=1,
     ):
         self.queue = queue
         self.generator = generator
         self.evidence = evidence
         self.authority = authority
         self.caption = caption
+        self.caption_version = caption_version
 
     async def _record_failure(
         self, claim, ordinal, *, storage=False, timed_out=False, quota=False
@@ -534,7 +555,12 @@ class PreparationWorker:
                         )
                     else:
                         payload = await chain.infer(
-                            choice, recipe.prompt, auth, rank_end, trace
+                            choice,
+                            recipe.item_prompt(0),
+                            auth,
+                            rank_end,
+                            trace,
+                            caption_version=recipe.caption_version,
                         )
                 if datetime.now(claim.due.tzinfo) >= rank_end:
                     payload = None
@@ -547,6 +573,8 @@ class PreparationWorker:
                     "cloudflare",
                 ):
                     fate = "pool_exhausted"
+            except CaptionContractError as exc:
+                trace.caption_reason = exc.reason
             except TimeoutError:
                 trace.transport_reason = "operation_timeout"
             except Exception:
@@ -581,7 +609,9 @@ class PreparationWorker:
                 claim = await self.queue.claim_prep(e, lease=timedelta(seconds=150))
                 if claim is None:
                     return "idle"
-                recipe = Recipe.from_due(e.account, claim.due)
+                recipe = Recipe.from_due(
+                    e.account, claim.due, caption_version=self.caption_version
+                )
                 await self.generator.preflight(recipe)
                 if not await self.queue.prep_fence(claim, await self.evidence()):
                     return "prep_unresolved"
