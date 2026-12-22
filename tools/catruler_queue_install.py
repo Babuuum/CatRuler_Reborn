@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from app.core.services.generation.observation import Reason, Signal, Stage
 from app.publication_queue.deployment_resolver import (
     RESOLVER,
     _check_db,
@@ -20,6 +21,7 @@ from app.publication_queue.deployment_resolver import (
     read_protected_fd,
 )
 from app.publication_queue.domain import Slot, recurring
+from app.publication_queue.lifecycle_observation import for_spec, lifecycle
 from app.publication_queue.repository import Queue
 from app.publication_queue.runtime import RuntimeSpec, require
 from tools.catruler_queue_run import parse_spec
@@ -194,7 +196,7 @@ async def _history(conn, target):
     return [r for r in rows if r.retired_occurrence is None], retired
 
 
-async def materialize(engine, admin, plan):
+async def _materialize(engine, admin, plan):
     plan.validate()
     spec = plan.control
     require(admin["database"] == spec.database)
@@ -247,6 +249,27 @@ async def materialize(engine, admin, plan):
     return "materialized"
 
 
+async def materialize(engine, admin, plan, *, _observation=None):
+    if _observation is None:
+        return await _materialize(engine, admin, plan)
+    obs = for_spec(_observation, plan.control) if type(plan) is Plan else None
+    try:
+        status = await _materialize(engine, admin, plan)
+    except Exception:
+        lifecycle(obs, Stage.INSTALL, Signal.UNKNOWN, Reason.UNRESOLVED)
+        raise
+    lifecycle(
+        obs,
+        Stage.INSTALL,
+        (
+            Signal.DURABLE_COMMIT_ACK
+            if status == "materialized"
+            else Signal.KNOWN_DURABLE_RECEIPT
+        ),
+    )
+    return status
+
+
 def _exact_archive(retired, spec):
     return any(
         (r.due, r.plan_hash, r.prepare_at, r.deadline, r.valid_retired)
@@ -263,7 +286,7 @@ async def _archive_reconcile(engine, admin, spec):
         return _exact_archive(retired, spec)
 
 
-async def retire_control(engine, admin, plan):
+async def _retire_control(engine, admin, plan, obs=None):
     """Archive only an exact expired, provably untouched one-slot plan."""
     plan.validate()
     spec = plan.control
@@ -353,12 +376,30 @@ async def retire_control(engine, admin, plan):
             )
             require(arm.rowcount == slot.rowcount == 1)
             committing = True
+        lifecycle(obs, Stage.RETIRE, Signal.DURABLE_COMMIT_ACK)
         return "retired"
     except (DBAPIError, TimeoutError, OSError):
         # If acknowledgement is lost, only read once; never retry the write.
-        if committing and await _archive_reconcile(engine, admin, spec):
-            return "retired"
+        if committing:
+            lifecycle(obs, Stage.RETIRE, Signal.UNKNOWN, Reason.ACK_UNKNOWN)
+            if await _archive_reconcile(engine, admin, spec):
+                lifecycle(obs, Stage.RETIRE, Signal.KNOWN_DURABLE_RECEIPT)
+                return "retired"
         raise
+
+
+async def retire_control(engine, admin, plan, *, _observation=None):
+    if _observation is None:
+        return await _retire_control(engine, admin, plan)
+    obs = for_spec(_observation, plan.control) if type(plan) is Plan else None
+    try:
+        status = await _retire_control(engine, admin, plan, obs=obs)
+    except Exception:
+        lifecycle(obs, Stage.RETIRE, Signal.UNKNOWN, Reason.UNRESOLVED)
+        raise
+    if status == "already_retired":
+        lifecycle(obs, Stage.RETIRE, Signal.KNOWN_DURABLE_RECEIPT)
+    return status
 
 
 async def execute(args):

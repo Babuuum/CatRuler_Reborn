@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 
+from app.core.services.generation.observation import Reason, Signal, Stage
 from app.publication_queue.deployment_resolver import (
     _datetime,
     _object,
@@ -25,6 +26,7 @@ from app.publication_queue.deployment_resolver import (
     _photo_directory,
     read_protected_fd,
 )
+from app.publication_queue.lifecycle_observation import for_spec, lifecycle
 from app.publication_queue.photo_broker import (
     binding as photo_binding,
 )
@@ -488,7 +490,8 @@ def _claim_billing(spec):
     return True
 
 
-def run_tick(spec, *, preflight=False):
+def run_tick(spec, *, preflight=False, _observation=None):
+    obs = for_spec(_observation, spec)
     with ExitStack() as stack:
         role_record = read_json(CONFIG / "roles.json", stack)
         now = datetime.now(UTC)
@@ -502,7 +505,19 @@ def run_tick(spec, *, preflight=False):
                 payload, fds = _provision(
                     spec, queue_only, now, preflight=True, role_record=role_record
                 )
-                status = _run_child(spec, queue_only, payload, fds, "prepare-preflight")
+                lifecycle(obs, Stage.LOCAL_SEAL, Signal.PROOF_CHECKED)
+                status = (
+                    _run_child(spec, queue_only, payload, fds, "prepare-preflight")
+                    if obs is None
+                    else _run_child(
+                        spec,
+                        queue_only,
+                        payload,
+                        fds,
+                        "prepare-preflight",
+                        _observation=obs,
+                    )
+                )
             if status != "preflight_ok":
                 return status
             now = datetime.now(UTC)
@@ -518,12 +533,14 @@ def run_tick(spec, *, preflight=False):
             role_record=role_record,
             billing_admitted=billing,
         )
-        return _run_child(
-            spec, stack, payload, fds, "preflight" if preflight else "run-once"
-        )
+        lifecycle(obs, Stage.LOCAL_SEAL, Signal.PROOF_CHECKED)
+        mode = "preflight" if preflight else "run-once"
+        if obs is None:
+            return _run_child(spec, stack, payload, fds, mode)
+        return _run_child(spec, stack, payload, fds, mode, _observation=obs)
 
 
-def _run_child(spec, stack, payload, fds, mode):
+def _run_child(spec, stack, payload, fds, mode, *, _observation=None):
     spec_fd = _descriptor(vars(spec), stack)
     role = pwd.getpwnam(USER)
     require(role.pw_uid != 0 and role.pw_gid != 0)
@@ -580,7 +597,11 @@ def _run_child(spec, stack, payload, fds, mode):
         text=True,
     ) as proc:
         if photo_parent is None:
-            return child_status(proc, preflight=(mode != "run-once"))
+            if _observation is None:
+                return child_status(proc, preflight=(mode != "run-once"))
+            return child_status(
+                proc, preflight=(mode != "run-once"), _observation=_observation
+            )
         photo_child.close()
         server = threading.Thread(
             target=serve_photo,
@@ -595,7 +616,9 @@ def _run_child(spec, stack, payload, fds, mode):
         )
         server.start()
         try:
-            return child_status(proc)
+            if _observation is None:
+                return child_status(proc)
+            return child_status(proc, _observation=_observation)
         finally:
             try:
                 photo_parent.shutdown(socket.SHUT_RDWR)
@@ -604,18 +627,19 @@ def _run_child(spec, stack, payload, fds, mode):
             server.join(timeout=2)
 
 
-def child_status(proc, *, preflight=False, stop=_STOP, budget=135):
+def child_status(proc, *, preflight=False, stop=_STOP, budget=135, _observation=None):
     for _ in range(budget):
         if stop.is_set():
             break
         try:
             output, _ = proc.communicate(timeout=1)
             status = output.strip()
-            return (
-                status
-                if status in _SAFE or (preflight and status == "preflight_ok")
-                else "not_admitted"
-            )
+            if status in _SAFE or (preflight and status == "preflight_ok"):
+                # Parsed protocol only; stdout is not an authoritative domain receipt.
+                lifecycle(_observation, Stage.CHILD, Signal.PARSED)
+                return status
+            lifecycle(_observation, Stage.CHILD, Signal.UNKNOWN, Reason.INVALID)
+            return "not_admitted"
         except subprocess.TimeoutExpired:
             continue
     proc.terminate()
@@ -624,6 +648,7 @@ def child_status(proc, *, preflight=False, stop=_STOP, budget=135):
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=3)
+    lifecycle(_observation, Stage.CHILD, Signal.UNKNOWN, Reason.DEADLINE)
     return "interrupted"
 
 
@@ -634,7 +659,7 @@ def active(plan, now):
     return None
 
 
-def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
+def serve(clock=lambda: datetime.now(UTC), *, preflight=False, _observation=None):
     # Held for process lifetime, not reacquired for a child or from an assertion.
     with ExitStack() as stack:
         lock = os.open(
@@ -655,15 +680,29 @@ def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
         last = None
         if preflight:
             spec = (plan.run or (plan.control,))[0]
-            status = run_tick(spec, preflight=True)
+            status = (
+                run_tick(spec, preflight=True)
+                if _observation is None
+                else run_tick(spec, preflight=True, _observation=_observation)
+            )
             print(status, flush=True)
             return int(status != "preflight_ok")
         while not _STOP.is_set():
             spec = active(plan, clock())
             if spec is not None and spec.occurrence not in done:
                 try:
-                    status = run_tick(spec)
+                    status = (
+                        run_tick(spec)
+                        if _observation is None
+                        else run_tick(spec, _observation=_observation)
+                    )
                 except Exception:
+                    lifecycle(
+                        for_spec(_observation, spec),
+                        Stage.CHILD,
+                        Signal.UNKNOWN,
+                        Reason.UNRESOLVED,
+                    )
                     status = "not_admitted"
                 if status in _TERMINAL:
                     done.add(spec.occurrence)

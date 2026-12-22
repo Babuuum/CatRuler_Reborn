@@ -50,3 +50,35 @@ A channel explicitly intended for this sidecar has an immutable opaque
 ephemeral. The lane matches target, epoch, release and OCI before draining
 and the writer checks the same source identity before opening SQL; a
 different lane cannot consume or re-label that buffer.
+
+## Optional runtime projection and lifecycle layer
+
+`runtime-projection.sql` expects both authority schemas and the base telemetry
+schema. It extends only the telemetry stage/reason checks and adds read-only,
+role-filtered projections plus owner-only binding tables. No read is used as
+authorization to dispatch. Grant only the new view SELECTs to an exact checked
+observer; do not grant SELECT on binding, authority or receipt tables. Configure
+an exact opaque scope/epoch and occurrence in the protected composition, never
+route it from an HTTP parameter. Current appointment authority requires exact
+present epoch; a row without an epoch has no exact typed fact, and historical
+`event` has no epoch and is intentionally not exposed as such. Generation rows
+have no intrinsic epoch and are excluded; their compatibility view is
+empty by design, not proof of no generation. Receipt presence is not
+a publication proof; independent confirmation is only the corresponding exact
+ledger state. Projections exclude payload/body, token, IDs from external
+providers, caption/prompt/image digests, and plan hashes.
+
+The optional synchronous lifecycle context is scoped by opaque occurrence,
+expected target and already-validated fingerprint. It sends no SQL, network,
+background work or waits; persistence remains the separate explicit lane. The
+existing child stdout contains only its original protocol. Parsed stdout is
+not an authoritative receipt. Lease failures, ambiguous worker outcomes and
+missing sink evidence cannot assert no wire or publication success. Default
+scheduler, CLI and resolver composition does not pass this capability.
+Runtime usage still needs independently approved protected scope provisioning
+and an out-of-band collector; no deployment activation is in this increment.
+
+Run the paired `runtime-projection-revert.sql` first when removing this layer.
+It refuses to remove a dependent object or narrow checks over exclusively
+new-stage history; retain evidence and let normal authorized pruning occur
+before retrying a downgrade. Never delete domain data to make a revert pass.

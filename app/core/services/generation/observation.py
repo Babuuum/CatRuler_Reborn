@@ -56,6 +56,17 @@ class Stage(StrEnum):
     WINNER = "winner"
     OAUTH = "oauth"
     COMPLETION = "completion"
+    INSTALL = "install"
+    RETIRE = "retire"
+    DEPLOYMENT = "deployment"
+    LOCAL_SEAL = "local_seal"
+    WINDOW = "window"
+    CLAIM = "claim"
+    RECIPE = "recipe"
+    GENERATION = "generation"
+    SWEEP = "sweep"
+    SEQUENCE = "sequence"
+    CHILD = "child"
 
 
 class Signal(StrEnum):
@@ -82,6 +93,18 @@ class Reason(StrEnum):
     DUPLICATE = "duplicate"
     FAILED = "failed"
     CONFLICT = "conflict"
+    BEFORE_WINDOW = "before_window"
+    EXPIRED = "expired"
+    INACTIVE = "inactive"
+    NOT_CLAIMED = "not_claimed"
+    STALE = "stale"
+    FREE_CAP = "free_cap"
+    MISSED = "missed"
+    PREP_UNKNOWN = "prep_unknown"
+    UPLOAD_UNKNOWN = "upload_unknown"
+    INTENT_UNKNOWN = "intent_unknown"
+    ACK_UNKNOWN = "ack_unknown"
+    PREDECESSOR = "predecessor"
 
 
 class Method(StrEnum):

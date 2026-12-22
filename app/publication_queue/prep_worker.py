@@ -6,11 +6,13 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import text
 
+from app.core.services.generation.observation import Reason, Signal, Stage
 from app.core.services.generation.quota_denial import DefinitiveQuotaDeniedError
 from app.services.catruler_workers_free import DAILY_PAIR
 
 from .domain import Material, digest, utc
 from .generation_adapter import Recipe, image_fingerprint, item_bytes
+from .lifecycle_observation import lifecycle
 from .repository import _MATCH, _PREDECESSOR, Queue
 
 
@@ -255,17 +257,26 @@ class PreparationWorker:
         self.evidence = evidence
         self.authority = authority
 
-    async def prep_once(self):
+    async def prep_once(self, *, _observation=None):
         try:
             async with asyncio.timeout(120):
                 e = await self.evidence()
                 claim = await self.queue.claim_prep(e, lease=timedelta(seconds=150))
                 if claim is None:
+                    lifecycle(
+                        _observation, Stage.CLAIM, Signal.DENIED, Reason.NOT_CLAIMED
+                    )
                     return "idle"
+                lifecycle(_observation, Stage.CLAIM, Signal.DURABLE_COMMIT_ACK)
                 recipe = Recipe.from_due(e.account, claim.due)
+                lifecycle(_observation, Stage.RECIPE, Signal.PARSED)
                 await self.generator.preflight(recipe)
                 if not await self.queue.prep_fence(claim, await self.evidence()):
+                    lifecycle(
+                        _observation, Stage.ADMISSION, Signal.DENIED, Reason.STALE
+                    )
                     return "prep_unresolved"
+                lifecycle(_observation, Stage.ADMISSION, Signal.PROOF_CHECKED)
 
                 async def context():
                     return claim, await self.evidence(), recipe, await self.authority()
@@ -274,9 +285,14 @@ class PreparationWorker:
                 for n in range(len(completed), 5):
 
                     async def admit():
-                        return await self.queue.reserve_generation(
+                        reserved = await self.queue.reserve_generation(
                             *(await context()), n
                         )
+                        if reserved is True:
+                            lifecycle(
+                                _observation, Stage.RESERVE, Signal.DURABLE_COMMIT_ACK
+                            )
+                        return reserved
 
                     try:
                         data = await self.generator.generate(recipe, n, admit)
@@ -288,13 +304,23 @@ class PreparationWorker:
                         ):
                             return "prep_unresolved"
                         await self.queue.store_generation(*(await context()), n, None)
+                        lifecycle(
+                            _observation,
+                            Stage.GENERATION,
+                            Signal.DURABLE_COMMIT_ACK,
+                            Reason.FREE_CAP,
+                        )
                         return "free_cap_exhausted"
                     await self.queue.store_generation(*(await context()), n, data)
+                    lifecycle(_observation, Stage.GENERATION, Signal.DURABLE_COMMIT_ACK)
                     completed.append(data)
-                return (
-                    "ready"
-                    if await self.queue.finish_generation(*(await context()), completed)
-                    else "prep_unresolved"
+                ready = await self.queue.finish_generation(
+                    *(await context()), completed
                 )
+                if ready:
+                    lifecycle(_observation, Stage.WINNER, Signal.DURABLE_COMMIT_ACK)
+                    return "ready"
+                return "prep_unresolved"
         except Exception:
+            lifecycle(_observation, Stage.GENERATION, Signal.UNKNOWN, Reason.UNRESOLVED)
             return "prep_unresolved"

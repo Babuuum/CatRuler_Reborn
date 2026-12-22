@@ -12,11 +12,13 @@ from uuid import UUID
 import httpx
 from sqlalchemy import text
 
+from app.core.services.generation.observation import Reason, Signal, Stage
 from app.core.services.posters.poster import Platform, VKAdapter
 from app.services.catruler_workers_free import DailyWorkersFreePolicy
 
 from .domain import Evidence, Slot, digest, utc
 from .generation_adapter import DailyGeneration
+from .lifecycle_observation import for_spec, lifecycle
 from .prep_worker import DirectFreeAuthority, GenerationQueue, PreparationWorker
 from .repository import _PREDECESSOR
 from .runtime_vk import (
@@ -187,12 +189,14 @@ class Runtime:
         close=None,
         bind_photo=None,
         shared_photo=False,
+        _observation=None,
     ):
         self.spec, self.engine, self.prove, self.roles = spec, engine, prove, roles
         self.transport_factory, self.clock = transport_factory, clock
         self._close = close
         self._bind_photo = bind_photo
         self._shared_photo = shared_photo
+        self._observation = _observation
 
     async def aclose(self):
         if self._close is not None:
@@ -358,35 +362,65 @@ class Runtime:
             async with asyncio.timeout(125):
                 return await self._once()
         except BillingEvidenceBlockedError:
+            lifecycle(
+                for_spec(self._observation, self.spec),
+                Stage.ADMISSION,
+                Signal.DENIED,
+                Reason.AUTHORITY,
+            )
             return "billing_blocked"
         except Exception:
+            lifecycle(
+                for_spec(self._observation, self.spec),
+                Stage.OPERATION,
+                Signal.UNKNOWN,
+                Reason.UNRESOLVED,
+            )
             return "not_admitted"
 
     async def _once(self):
         spec = self.spec
         require(type(spec) is RuntimeSpec and spec.valid())
+        obs = for_spec(self._observation, spec)
         now = utc(self.clock())
         if now < spec.prepare_at:
+            lifecycle(obs, Stage.WINDOW, Signal.DENIED, Reason.BEFORE_WINDOW)
             return "standby"
-        await self._preflight(enforce_window=now < spec.deadline)
+        try:
+            await self._preflight(enforce_window=now < spec.deadline)
+        except RuntimeDeniedError:
+            lifecycle(obs, Stage.DEPLOYMENT, Signal.DENIED, Reason.AUTHORITY)
+            raise
+        lifecycle(obs, Stage.DEPLOYMENT, Signal.PROOF_CHECKED)
         queue = GenerationQueue(self.engine)
         queue.exact_prep_due = spec.due
         if now >= spec.deadline:
-            await queue.sweep(limit=1, slot=(spec.target, spec.due))
+            lifecycle(obs, Stage.WINDOW, Signal.DENIED, Reason.EXPIRED)
+            if obs is None:
+                await queue.sweep(limit=1, slot=(spec.target, spec.due))
+            else:
+                await queue.sweep(
+                    limit=1, slot=(spec.target, spec.due), _observation=obs
+                )
             return "closed"
+        lifecycle(obs, Stage.WINDOW, Signal.PROOF_CHECKED)
         status = await self._status()
         if now < spec.due and status is None:
-            await queue.schedule(
+            added = await queue.schedule(
                 (Slot(spec.target, spec.due, spec.prepare_at, spec.deadline),)
             )
+            if type(added) is int and added == 1:  # noqa: E721 - exact trusted result
+                lifecycle(obs, Stage.INSTALL, Signal.DURABLE_COMMIT_ACK)
             status = await self._status()
         if status is None:
+            lifecycle(obs, Stage.SEQUENCE, Signal.DENIED, Reason.NOT_CLAIMED)
             return "no_catchup"
         require(
             status.prepare_at == spec.prepare_at and status.deadline == spec.deadline
         )
         if now < spec.due:
             if status.state not in ("pending", "preparing"):
+                lifecycle(obs, Stage.ADMISSION, Signal.DENIED, Reason.INACTIVE)
                 return "standby"
             role = await self.roles.provider()
             require(type(role) is ProviderRole and role.source == spec.entry_source)
@@ -408,10 +442,14 @@ class Runtime:
                     before_generation_wire, self.transport_factory
                 ),
             )
-            return await PreparationWorker(
+            worker = PreparationWorker(
                 queue, generator, self._prep_evidence, role.authority
-            ).prep_once()
+            )
+            if obs is None:
+                return await worker.prep_once()
+            return await worker.prep_once(_observation=obs)
         if status.state not in ("ready", "accepted"):
+            lifecycle(obs, Stage.SEQUENCE, Signal.DENIED, Reason.INACTIVE)
             return "standby"
         candidate = None
         if self._shared_photo:

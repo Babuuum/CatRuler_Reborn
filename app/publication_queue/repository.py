@@ -21,6 +21,7 @@ from .domain import (
     utc,
     valid_post_id,
 )
+from .lifecycle_observation import record_sweep
 
 # All SQL choices are compile-time constants, not caller text.
 _MATCH = "a.target=:target AND a.due=:due AND a.owner=:owner AND a.epoch=:epoch"
@@ -495,7 +496,11 @@ class Queue:
             return valid
 
     async def sweep(
-        self, limit: int = 40, *, slot: tuple[str, datetime] | None = None
+        self,
+        limit: int = 40,
+        *,
+        slot: tuple[str, datetime] | None = None,
+        _observation=None,
     ) -> int:
         if not 1 <= limit <= 100:
             raise ValueError("invalid sweep bound")
@@ -518,15 +523,18 @@ class Queue:
                 WHEN picked.state='uploading' THEN 'upload_unknown'
                 WHEN picked.state='preparing' AND picked.prepare_started THEN 'prep_unknown' ELSE 'missed' END
               FROM picked WHERE a.target=picked.target AND a.due=picked.due
-              RETURNING a.target,a.due,a.state
+              RETURNING a.target,a.due,a.state,a.epoch
             """
                     ),
                     dict(now=now, limit=limit) | params,
                 )
             ).all()
-            for target, due, state in rows:
+            for target, due, state, _ in rows:
                 await self._event(conn, target, due, now, state)
-            return len(rows)
+            count = len(rows)
+        if _observation is not None:
+            record_sweep(_observation, slot, rows)
+        return count
 
     async def inspect(self, target: str, *, after: int = 0, limit: int = 40) -> tuple:
         if after < 0 or not 1 <= limit <= 100:
