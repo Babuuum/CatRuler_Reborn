@@ -77,7 +77,8 @@ if sys.argv[1] == "--runtime-durable":
         "f6_tests/test_runtime_queue.py": 29,
         "f6_tests/test_deployment_resolver.py": 34,
         "f6_tests/test_queue_supervisor.py": 29,
-        "f6_tests/test_cloudflare_billing_evidence.py": 33,
+        "f6_tests/test_cloudflare_billing_evidence.py": 38,
+        "f6_tests/test_retired_control.py": 32,
         "f6_tests/test_photo_broker.py": 5,
         "f6_tests/test_photo_broker_integration.py": 6,
     }

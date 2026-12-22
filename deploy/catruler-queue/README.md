@@ -215,3 +215,35 @@ If a token changes after wall acceptance, the returned ID stays protected and
 the status is `accepted_unverified`; nothing re-renders or reposts. Automatic
 receipt-only reconciliation with a new snapshot is deliberately unavailable in
 this candidate; handle it through an explicitly reviewed read-only proof.
+
+## Archive an untouched expired control before a fresh attempt
+
+This is a manual administrative recovery, not an automatic retry. Stop the
+queue service and confirm the worker is quiescent; keep all old publishers
+inactive. Preserve the old plan and the on-disk Billing receipt. After
+reviewing the current DB identity, backup, schema, and exact failed slot,
+apply the additive upgrade as the queue schema owner (not the runtime):
+
+```bash
+psql -X -v ON_ERROR_STOP=1 -f deploy/catruler-queue/retired-control.sql
+# Grant the exact already-approved queue runtime role SELECT only:
+# GRANT SELECT ON publication_f6.retired_control,
+#   publication_f6.retired_control_valid TO <exact queue role>;
+# Use the original protected single-control plan FD, not the new plan:
+sudo bash -c 'exec 3</path/to/exact-original-control.json 4</etc/catruler-queue/admin.json;
+  exec venv/bin/python -s -B -m tools.catruler_queue_install retire-control --plan-fd 3 --admin-fd 4'
+```
+
+The migration is transactional. Do not rerun it over an already upgraded
+schema; compare the exact tables, foreign keys, views and grants. Worker
+mutation of retirement state is denied. Retirement requires the original
+plan hash, current epoch and group, one active control, a passed deadline,
+no explicit successor, and only the scheduled event (a genuine missed event
+at/after deadline is permitted). Any owner, started work, planned item,
+manifest, receipt, uncertain outcome, orphan or conflicting history blocks
+retirement. The exact existing appointment, events and disabled runtime arm
+remain. A lost commit acknowledgement gets one read-only reconciliation,
+never a retried write; verify manually if reconciliation is unavailable.
+Only then materialize a separately authorized future control with a new
+occurrence and time. Only an independently confirmed new control can start
+the nine-slot roster. Archived pairs are never explicit confirmed predecessors.

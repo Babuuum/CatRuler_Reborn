@@ -229,3 +229,15 @@ def test_historical_dashboard_is_not_restamped_and_machine_is_not_coerced(case):
         1 if case in ("valid", "stale_proof", "other_plan") else 0
     )
     assert vars(row) == values
+
+
+@pytest.mark.parametrize(
+    "field,allowed",
+    [(False, True), (True, False), (0, False), (None, False), ("false", False)],
+)
+def test_subscriptions_next_page_must_be_boolean_false(field, allowed):
+    from app.services.cloudflare_billing_evidence import canonical_empty
+
+    body = deepcopy(CANONICAL)
+    body["result_info"]["next_page"] = field
+    assert canonical_empty(json.dumps(body).encode()) is allowed

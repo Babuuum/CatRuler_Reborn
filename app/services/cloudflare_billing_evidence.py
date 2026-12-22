@@ -57,8 +57,10 @@ def canonical_empty(raw):
     if (
         type(info) not in (dict,)
         or not {"page", "per_page"} <= info.keys()
-        or set(info) - {"page", "per_page", "count", "total_count", "total_pages"}
-        or any(type(v) not in (int,) for v in info.values())
+        or set(info)
+        - {"page", "per_page", "count", "total_count", "total_pages", "next_page"}
+        or any(type(v) not in (int,) for k, v in info.items() if k != "next_page")
+        or info.get("next_page", False) is not False
     ):
         return False
     return (

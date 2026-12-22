@@ -6,7 +6,6 @@ ConditionPathExists=/etc/catruler-queue/plan.json
 
 [Service]
 Type=simple
-User=root
 Group=root
 WorkingDirectory=/opt/catruler-queue/release
 ExecStart=/opt/catruler-queue/release/venv/bin/python -s -B -m tools.catruler_queue_supervisor

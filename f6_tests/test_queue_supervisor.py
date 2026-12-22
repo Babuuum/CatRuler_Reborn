@@ -181,6 +181,9 @@ def test_real_admin_atomic_control_then_nine(cluster, state):  # noqa: F811
             await f.sql(
                 f"GRANT EXECUTE ON FUNCTION publication_f6.claim_policy_limit(text,integer,bigint,boolean,text,text) TO {worker}"
             )
+            await f.sql(
+                f"GRANT SELECT ON publication_f6.retired_control,publication_f6.retired_control_valid TO {worker}"
+            )
             now = (await f.sql("SELECT clock_timestamp()")).scalar_one()
             control, pilot = plans(now, worker)
             admin = dict(database="vk_test", role="vk_owner", marker=marker)

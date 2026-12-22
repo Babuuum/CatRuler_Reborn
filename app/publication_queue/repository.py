@@ -27,6 +27,8 @@ _MATCH = "a.target=:target AND a.due=:due AND a.owner=:owner AND a.epoch=:epoch"
 _PREDECESSOR = """(NOT EXISTS (
     SELECT 1 FROM publication_f6.appointment earlier
     WHERE earlier.target=a.target AND earlier.due<a.due AND earlier.state<>'confirmed'
+      AND NOT EXISTS (SELECT 1 FROM publication_f6.retired_control_valid retired
+                      WHERE (retired.target,retired.due)=(earlier.target,earlier.due))
 ) AND (a.predecessor IS NULL OR EXISTS (
     SELECT 1 FROM publication_f6.appointment prior
     WHERE prior.target=a.target AND prior.due=a.predecessor AND prior.state='confirmed'
