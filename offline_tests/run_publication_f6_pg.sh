@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 py="${FR6_PYTHON:-python3.13}"
-if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable ]]; then
+if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable || "${1:-}" == --pilot-observation-durable ]]; then
   reporter_args=()
   cohort= lane= anchor= boot=
   pod=(podman --remote=false)
@@ -151,6 +151,8 @@ if sys.argv[1] == "--gen-durable":
         "f6_tests/test_caption_body_v3.py": 30,
         "f6_tests/test_shared_response_body.py": 48,
     }
+if sys.argv[1] == "--pilot-observation-durable":
+    minimum = {"f6_tests/test_pilot_observation_pg.py": 7}
 if sys.argv[1] == "--runtime-durable":
     minimum = {
         "f6_tests/test_runtime_queue.py": 37,
@@ -207,13 +209,16 @@ if sys.argv[1] == "--runtime-durable":
     from f6_tests.pg_fixture_admission import RECOVERY
     print(RECOVERY.summary())
 counts = Counter(node.partition("::")[0] for node in collected)
+pilot_observation = sys.argv[1] == "--pilot-observation-durable"
 if (status or problems or len(collected) != len(set(collected))
+        or (pilot_observation and len(collected) != 7)
         or set(counts) != set(minimum)
         or any(counts[path] < count for path, count in minimum.items())
         or set(reports) != set(collected)
         or any(phases != ["setup", "call", "teardown"] for phases in reports.values())):
-    raise SystemExit("Durable VK fixture did not run all required tests as ordinary passes")
-print("Durable VK ordinary pass census:", dict(sorted(counts.items())))
+    raise SystemExit("Pilot OBS fixture did not run all 7 cases as ordinary passes" if pilot_observation
+                     else "Durable VK fixture did not run all required tests as ordinary passes")
+print("Pilot OBS ordinary pass census:" if pilot_observation else "Durable VK ordinary pass census:", dict(sorted(counts.items())))
 PYTEST
   exit 0
 fi
