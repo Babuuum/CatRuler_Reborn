@@ -14,10 +14,12 @@ class VKWorker:
         self.transport = transport
         self.read = read
 
-    async def send_once(self, due):
+    async def send_once(self, due, *, bind_photo=None):
         lease = await self.queue.claim(due)
         if lease is None:
             return "idle"
+        if bind_photo is not None and bind_photo(lease) is not True:
+            return "upload_unknown"
         pending = None
         save_uncertainty = None
 

@@ -73,7 +73,14 @@ if sys.argv[1] == "--gen-durable":
         "f6_tests/test_generation_pg.py": 10,
     }
 if sys.argv[1] == "--runtime-durable":
-    minimum = {"f6_tests/test_runtime_queue.py": 29, "f6_tests/test_deployment_resolver.py": 34, "f6_tests/test_queue_supervisor.py": 26, "f6_tests/test_cloudflare_billing_evidence.py": 33}
+    minimum = {
+        "f6_tests/test_runtime_queue.py": 29,
+        "f6_tests/test_deployment_resolver.py": 34,
+        "f6_tests/test_queue_supervisor.py": 29,
+        "f6_tests/test_cloudflare_billing_evidence.py": 33,
+        "f6_tests/test_photo_broker.py": 5,
+        "f6_tests/test_photo_broker_integration.py": 6,
+    }
 collected, reports, problems = [], defaultdict(list), []
 
 

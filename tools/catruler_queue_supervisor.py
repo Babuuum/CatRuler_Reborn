@@ -5,6 +5,7 @@ import json
 import os
 import pwd
 import re
+import secrets
 import signal
 import socket
 import stat
@@ -21,7 +22,14 @@ from app.publication_queue.deployment_resolver import (
     _datetime,
     _object,
     _pairs,
+    _photo_directory,
     read_protected_fd,
+)
+from app.publication_queue.photo_broker import (
+    binding as photo_binding,
+)
+from app.publication_queue.photo_broker import (
+    serve as serve_photo,
 )
 from app.publication_queue.runtime import require
 from app.services.cloudflare_billing_evidence import MODE
@@ -182,36 +190,19 @@ def check_local(spec, policy, seal):
         and len(set(user_units)) == len(user_units)
     )
     user_systemctl = ["/usr/bin/systemctl", "--user", f"--machine={user}@.host"]
-    census = check_output(
-        [
-            *user_systemctl,
-            "list-unit-files",
-            "--no-legend",
-            "--no-pager",
-            "catruler*.service",
-            "catruler*.timer",
-        ]
-    )
-    require(
-        {line.split()[0] for line in census.splitlines() if line.strip()}
-        <= set(user_units)
-    )
-    loaded = check_output(
-        [
-            *user_systemctl,
-            "list-units",
-            "--all",
-            "--plain",
-            "--no-legend",
-            "--no-pager",
-            "catruler*.service",
-            "catruler*.timer",
-        ]
-    )
-    require(
-        {line.split()[0] for line in loaded.splitlines() if line.strip()}
-        <= set(user_units)
-    )
+    # systemd can return 1 for a healthy filtered list-unit-files with no
+    # matches. A full, successful census distinguishes that from manager error.
+    for listing in (["list-unit-files"], ["list-units", "--all", "--plain"]):
+        census = check_output([*user_systemctl, *listing, "--no-legend", "--no-pager"])
+        names = {line.split()[0] for line in census.splitlines() if line.strip()}
+        require(
+            {
+                name
+                for name in names
+                if re.fullmatch(r"catruler[^\s]*\.(?:service|timer)", name)
+            }
+            <= set(user_units)
+        )
     for systemctl, unit in [
         *((["/usr/bin/systemctl"], u) for u in units),
         *((user_systemctl, u) for u in user_units),
@@ -534,9 +525,34 @@ def run_tick(spec, *, preflight=False):
 
 def _run_child(spec, stack, payload, fds, mode):
     spec_fd = _descriptor(vars(spec), stack)
-    provision_fd = _descriptor(payload, stack)
     role = pwd.getpwnam(USER)
     require(role.pw_uid != 0 and role.pw_gid != 0)
+    photo_parent = photo_child = None
+    if mode == "run-once":
+        cfg = _object(payload["photo"], "path uid dev ino initial")
+        require(cfg["initial"] is True)
+        owner = pwd.getpwnam("babuuum")
+        require(
+            cfg["path"] == "/home/babuuum/.config/catruler-private"
+            and cfg["uid"] == owner.pw_uid
+            and owner.pw_uid not in (0, role.pw_uid)
+        )
+        directory = _photo_directory(cfg)
+        # No directory or token is opened until the exact child asks after readiness.
+        ticket = secrets.token_hex(16)
+        photo_parent, photo_child = socket.socketpair(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET
+        )
+        stack.callback(photo_parent.close)
+        stack.callback(photo_child.close)
+        photo_parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        photo_parent.settimeout(0.5)
+        payload = dict(
+            payload,
+            photo=dict(broker_fd=photo_child.fileno(), ticket=ticket, initial=True),
+        )
+        fds = (*fds, photo_child.fileno())
+    provision_fd = _descriptor(payload, stack)
     argv = [
         str(PYTHON),
         "-s",
@@ -563,7 +579,29 @@ def _run_child(spec, stack, payload, fds, mode):
         start_new_session=True,
         text=True,
     ) as proc:
-        return child_status(proc, preflight=(mode != "run-once"))
+        if photo_parent is None:
+            return child_status(proc, preflight=(mode != "run-once"))
+        photo_child.close()
+        server = threading.Thread(
+            target=serve_photo,
+            args=(
+                photo_parent,
+                (proc.pid, role.pw_uid, role.pw_gid),
+                photo_binding(spec, ticket),
+                spec.deadline.timestamp(),
+                directory,
+            ),
+            daemon=True,
+        )
+        server.start()
+        try:
+            return child_status(proc)
+        finally:
+            try:
+                photo_parent.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            server.join(timeout=2)
 
 
 def child_status(proc, *, preflight=False, stop=_STOP, budget=135):

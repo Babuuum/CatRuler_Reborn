@@ -19,7 +19,13 @@ from .domain import Evidence, Slot, digest, utc
 from .generation_adapter import DailyGeneration
 from .prep_worker import DirectFreeAuthority, GenerationQueue, PreparationWorker
 from .repository import _PREDECESSOR
-from .runtime_vk import BoundVKTransport, VerifiedReadRole, WallRead, role_secret
+from .runtime_vk import (
+    BoundVKTransport,
+    PhotoRole,
+    VerifiedReadRole,
+    WallRead,
+    role_secret,
+)
 from .vk_queue import VKQueue
 from .vk_worker import VKWorker
 
@@ -145,7 +151,7 @@ class RoleBindings:
     provider: Callable[[], Awaitable[ProviderRole]] = field(repr=False)
     photo: Callable[[], Awaitable[object]] = field(repr=False)
     community: Callable[[], Awaitable[object]] = field(repr=False)
-    reader: Callable[[], Awaitable[object]] = field(repr=False)
+    reader: Callable[..., Awaitable[object]] = field(repr=False)
 
 
 class _GatedTransport(httpx.AsyncBaseTransport):
@@ -179,10 +185,14 @@ class Runtime:
         transport_factory=direct_transport,
         clock=lambda: datetime.now(UTC),
         close=None,
+        bind_photo=None,
+        shared_photo=False,
     ):
         self.spec, self.engine, self.prove, self.roles = spec, engine, prove, roles
         self.transport_factory, self.clock = transport_factory, clock
         self._close = close
+        self._bind_photo = bind_photo
+        self._shared_photo = shared_photo
 
     async def aclose(self):
         if self._close is not None:
@@ -403,12 +413,26 @@ class Runtime:
             ).prep_once()
         if status.state not in ("ready", "accepted"):
             return "standby"
-        read_role = await self.roles.reader()
+        candidate = None
+        if self._shared_photo:
+            # Until an independently authorized receipt-only ticket is proven, do
+            # not turn a recovery-only child into a photo grant consumer.
+            if status.state == "accepted":
+                return "accepted_unverified"
+            candidate = await self.roles.photo()
+            require(type(candidate) is PhotoRole and candidate.still_current())
+            read_role = await self.roles.reader(candidate)
+        else:
+            read_role = await self.roles.reader()
         reader = role_secret(read_role, spec.reader_source)
 
         def reader_current():
-            return type(read_role) is not VerifiedReadRole or read_role.current(
-                spec.group, int(time())
+            return (
+                not self._shared_photo
+                or (candidate is not None and candidate.still_current())
+            ) and (
+                type(read_role) is not VerifiedReadRole
+                or read_role.current(spec.group, int(time()))
             )
 
         require(reader_current())
@@ -416,14 +440,17 @@ class Runtime:
         def gate():
             return _GatedTransport(self._preflight, self.transport_factory)
 
-        read = WallRead(spec.group, reader, gate, clock=lambda: int(time()))
+        read = WallRead(
+            spec.group, reader, gate, clock=lambda: int(time()), current=reader_current
+        )
         vk_queue = VKQueue(self.engine, self._evidence)
         if status.state == "accepted":
             return await VKWorker(vk_queue, None, None, read).verify_known(
                 spec.due, spec.target
             )
         wall = role_secret(await self.roles.community(), spec.wall_source)
-        candidate = await self.roles.photo()
+        if candidate is None:
+            candidate = await self.roles.photo()
         photo = role_secret(candidate, spec.photo_source, photo=True)
         require(
             (
@@ -434,7 +461,19 @@ class Runtime:
             )
             == (spec.photo_account, spec.group, str(spec.channel), spec.photo_source)
         )
-        require(photo not in (wall, reader))
+        require(photo != wall)
+        if self._shared_photo:
+            require(
+                self._bind_photo is not None
+                and photo == reader
+                and reader != wall
+                and type(read_role) is VerifiedReadRole
+                and read_role.anchor == 193
+                and spec.group == 209710041
+                and reader_current()
+            )
+        else:
+            require(photo != reader)
         if wall == reader:
             require(type(read_role) is VerifiedReadRole and reader_current())
 
@@ -455,6 +494,9 @@ class Runtime:
         )
         wire = VKAdapter(Platform("vk", str(spec.group), wall, photo, True), 30)
         try:
-            return await VKWorker(vk_queue, wire, transport, read).send_once(spec.due)
+            worker = VKWorker(vk_queue, wire, transport, read)
+            if self._bind_photo is None:
+                return await worker.send_once(spec.due)
+            return await worker.send_once(spec.due, bind_photo=self._bind_photo)
         finally:
             await transport.aclose()

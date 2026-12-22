@@ -18,6 +18,7 @@ from app.core.services.posters.vk_auth import (
     verify_photo_rights,
 )
 
+from .photo_broker import BrokerPhotoSource
 from .photo_grant_candidate import Active, Directory, Scope, _read
 from .vk_contract import Observation, PhotoRef, positive
 
@@ -145,7 +146,9 @@ class CandidatePhoto:
     """Designated file remains read-only. Only a scoped verified snapshot is pinned."""
 
     def __init__(self, directory, scope, source, verify, clock=time):
-        check(type(directory) is Directory and type(scope) is Scope)
+        check(
+            type(directory) in (Directory, BrokerPhotoSource) and type(scope) is Scope
+        )
         self.directory, self.scope, self.source = directory, scope, source
         self._verify, self._clock = verify, clock
         self._lock = asyncio.Lock()
@@ -154,6 +157,8 @@ class CandidatePhoto:
 
     def _still_current(self, snapshot, expires):
         try:
+            if type(self.directory) is BrokerPhotoSource:
+                return self._clock() < expires and self.directory.current()
             current = _read(self.directory, live_vk_token=True)
             return (
                 self._clock() < expires
@@ -192,12 +197,19 @@ class CandidatePhoto:
                 ):
                     return None
                 self._active = None
-                snapshot = _read(self.directory, live_vk_token=True)
+                brokered = type(self.directory) is BrokerPhotoSource
+                snapshot = (
+                    self.directory.snapshot()
+                    if brokered
+                    else _read(self.directory, live_vk_token=True)
+                )
                 check(
                     snapshot is not None
                     and self._still_current(snapshot, operation_deadline)
                 )
-                token = snapshot.secret._for_scoped_verification()
+                token = (
+                    snapshot if brokered else snapshot.secret._for_scoped_verification()
+                )
                 async with asyncio.timeout(min(30, operation_deadline - now)):
                     proof = await self._verify(self.scope, token)
                 check(
@@ -367,15 +379,18 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
 class WallRead:
     """Separate exact-ID role, no wall search, no mutation."""
 
-    def __init__(self, group, secret, transport_factory, clock):
+    def __init__(self, group, secret, transport_factory, clock, current=None):
         self._group, self._secret = group, secret
         self._transport_factory, self._clock = transport_factory, clock
+        self._current = current
 
     async def _record(self, owner, post):
         check(type(owner) in (int,) and owner == -self._group and positive(post))
+        check(self._current is None or self._current() is True)
         transport = self._transport_factory()
 
         async def bounded(req):
+            check(self._current is None or self._current() is True)
             return await _bounded_response(await transport.handle_async_request(req))
 
         try:
@@ -394,6 +409,7 @@ class WallRead:
                         "v": _VERSION,
                     },
                 )
+            check(self._current is None or self._current() is True)
             check(response.status_code == 200)
             result = response.json()
             check(type(result) in (dict,) and set(result) == {"response"})

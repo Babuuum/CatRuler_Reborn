@@ -202,12 +202,10 @@ def _read(directory: Directory, *, live_vk_token: bool = False) -> _Snapshot | N
                 return None
             version = (_stamp(root), before)
             if live_vk_token:
-                from app.core.services.posters.vk_auth import TOKEN_PATTERN
-
+                # Keep the canonical VK token alphabet and size; do not import
+                # application/crypto modules while running under source FSUID.
                 match = re.fullmatch(rb"([A-Za-z0-9._-]{20,1024})(?:\r?\n)?", raw)
-                if match is None or not TOKEN_PATTERN.fullmatch(
-                    match[1].decode("ascii")
-                ):
+                if match is None:
                     return None
                 return _Snapshot(version, _Secret(match[1]))
             return _parse(raw, version)

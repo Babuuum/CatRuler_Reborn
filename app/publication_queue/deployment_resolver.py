@@ -20,6 +20,8 @@ from app.repositories.provider_account_billing_repo import (
 from app.services.catruler_workers_free import DailyWorkersFreePolicy
 from app.services.cloudflare_billing_evidence import MODE, SubscriptionEvidence
 
+from .photo_broker import BrokerPhotoSource
+from .photo_broker import binding as photo_binding
 from .photo_grant_candidate import Active, Directory, Scope
 from .prep_worker import DirectFreeAuthority
 from .runtime import (
@@ -32,6 +34,7 @@ from .runtime import (
 )
 from .runtime_vk import (
     CandidatePhoto,
+    PhotoRole,
     ScopedCommunity,
     VerifiedReadRole,
     VKPhotoVerifier,
@@ -298,7 +301,20 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
     queue_db = _db(provision["queue_db"])
     app_db = _db(provision["app_db"], password_required=not preflight)
     require((queue_db["database"], queue_db["role"]) == (spec.database, spec.db_role))
-    photo = _object(provision["photo"], "path uid dev ino initial")
+    photo = provision["photo"]
+    broker = None
+    brokered = type(photo) in (dict,) and "broker_fd" in photo
+    if brokered:
+        _object(photo, "broker_fd ticket initial")
+        require(
+            not preflight
+            and type(photo["broker_fd"]) in (int,)
+            and photo["broker_fd"] > 2
+            and type(photo["ticket"]) in (str,)
+            and re.fullmatch(r"[a-f0-9]{32}", photo["ticket"])
+        )
+    else:
+        _object(photo, "path uid dev ino initial")
     require(photo["initial"] is True)
     provider_fields = (
         "account token_fd direct_workers_ai hard_free_cap plan_change_controlled "
@@ -324,7 +340,20 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             )
         )
     provider = _object(raw_provider, provider_fields)
-    reader = _object(provision["reader"], "group anchor source token_fd")
+    raw_reader = provision["reader"]
+    shared_photo = type(raw_reader) in (dict,) and "shared_photo" in raw_reader
+    reader = _object(
+        raw_reader,
+        "group anchor source token_fd" + (" shared_photo" if shared_photo else ""),
+    )
+    if shared_photo:
+        require(
+            reader["shared_photo"] is True
+            and reader["group"] == 209710041
+            and reader["anchor"] == 193
+            and reader["token_fd"] is None
+            and (preflight or brokered)
+        )
     require(
         type(reader["group"]) in (int,)
         and reader["group"] == spec.group
@@ -503,15 +532,22 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
     tracker = None
 
     async def photo_role():
-        nonlocal tracker
+        nonlocal tracker, broker
         require(not preflight)
         await fresh()
         if tracker is None:
             scope = Scope(
                 spec.photo_account, spec.group, str(spec.channel), spec.photo_source
             )
+            if brokered:
+                broker = BrokerPhotoSource(
+                    photo["broker_fd"], photo_binding(spec, photo["ticket"])
+                )
             tracker = CandidatePhoto(
-                _photo_directory(photo), scope, spec.photo_source, VKPhotoVerifier()
+                broker if brokered else _photo_directory(photo),
+                scope,
+                spec.photo_source,
+                VKPhotoVerifier(),
             )
         return await tracker.resolve(
             Active.ABSENT,
@@ -519,16 +555,24 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             initial=True,
         )
 
-    async def read_role():
+    async def read_role(candidate=None):
         require(not preflight)
         await fresh()
-        wall = (await community()).secret if reader["token_fd"] is None else None
-        token = wall if wall is not None else _secret(reader["token_fd"])
+        current = None
+        if shared_photo:
+            require(type(candidate) in (PhotoRole,) and candidate.still_current())
+            token = candidate.secret
+            current = candidate.still_current
+        else:
+            require(candidate is None)
+            wall = (await community()).secret if reader["token_fd"] is None else None
+            token = wall if wall is not None else _secret(reader["token_fd"])
         proof = WallRead(
             spec.group,
             token,
             runtime.transport_factory,
             clock=lambda: int(datetime.now(UTC).timestamp()),
+            current=current,
         )
         await proof.probe(reader["anchor"])
         await fresh()
@@ -542,7 +586,20 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             ),
         )
 
+    def bind_photo(lease):
+        return (
+            broker is not None
+            and lease.epoch == spec.epoch
+            and lease.target == spec.target
+            and lease.due == spec.due
+            and lease.attempt.group == spec.group
+            and datetime.now(UTC) < lease.until <= spec.deadline
+            and broker.bind(lease.attempt.key.hex.encode("ascii"))
+        )
+
     async def close():
+        if broker is not None:
+            broker.close()
         await engine.dispose()
         if app_engine is not None:
             await app_engine.dispose()
@@ -553,5 +610,7 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
         prove,
         RoleBindings(provider_role, photo_role, community, read_role),
         close=close,
+        bind_photo=bind_photo if brokered else None,
+        shared_photo=shared_photo,
     )
     return runtime

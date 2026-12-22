@@ -100,7 +100,18 @@ def test_windows_no_catchup_no_extra_appointment():
     assert supervisor.active(pilot, pilot.run[-1].due + timedelta(days=4)) is None
 
 
-@pytest.mark.parametrize("state", ["active", "restart", "missing", "healthy"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        "active",
+        "restart",
+        "missing",
+        "healthy",
+        "legacy_file",
+        "legacy_loaded",
+        "manager_down",
+    ],
+)
 def test_host_attestation_no_default_true(monkeypatch, state):
     control, _ = plans(datetime.now(UTC))
     monkeypatch.setattr(supervisor, "bundle_identity", lambda *args: None)
@@ -110,7 +121,18 @@ def test_host_attestation_no_default_true(monkeypatch, state):
             return "yes"
         if argv[0].endswith("systemctl"):
             if "list-units" in argv or "list-unit-files" in argv:
-                return ""
+                # Model systemd's healthy exit 1 if a caller sends filters.
+                if any("*" in arg for arg in argv):
+                    raise supervisor.subprocess.CalledProcessError(1, argv, output="")
+                if state == "manager_down":
+                    raise supervisor.subprocess.CalledProcessError(1, argv, output="")
+                if state == "legacy_file" and "list-unit-files" in argv:
+                    return "catruler-unknown.timer disabled -"
+                if state == "legacy_loaded" and "list-units" in argv:
+                    return (
+                        "catruler-template@extra.service loaded active running Legacy"
+                    )
+                return "unrelated.service disabled -"
             if state == "missing":
                 return ""
             active = "active" if state == "active" else "inactive"
@@ -129,7 +151,11 @@ def test_host_attestation_no_default_true(monkeypatch, state):
     if state == "healthy":
         supervisor.check_local(control.control, policy, {})
     else:
-        with pytest.raises(RuntimeDeniedError):
+        with pytest.raises(
+            supervisor.subprocess.CalledProcessError
+            if state == "manager_down"
+            else RuntimeDeniedError
+        ):
             supervisor.check_local(control.control, policy, {})
 
 

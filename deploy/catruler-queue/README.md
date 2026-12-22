@@ -192,3 +192,26 @@ committed roster read-only, especially after an acknowledgement loss. If
 systemd is interrupted during a wire intent the database still governs; do not
 clear pending/unknown or bypass the predecessors. Stop the service after the
 bounded test; restart resumes only within an existing authorized occurrence.
+
+### Scoped manual photo grant
+
+The supervisor does not change permissions or copy the configured manual photo
+grant to persistent storage. The production grant is the existing
+`/home/babuuum/.config/catruler-private/token.txt` owned by `babuuum`
+(directory 0700, file 0600, anchored device/inode). Root does not need
+CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH: only the broker thread assumes the
+source owner's filesystem identity during an anchored read, and restores it
+immediately. A private per-child socket ticket binds plan, epoch, group and
+deadline. The worker receives one sealed read-only anonymous descriptor,
+acknowledges the real queue lease before upload, and rechecks the named version
+at photo wire boundaries. Invalid/missing grants before claim leave the slot
+ready. No preflight or unrelated worker requests a grant.
+
+The optional reader record `"shared_photo": true` is restricted to group
+209710041, verified anchor 193, and no reader token descriptor. A separate
+read-only verifier must positively prove exact-ID wall reading on the same
+snapshot before any upload. The community wall-write grant stays distinct.
+If a token changes after wall acceptance, the returned ID stays protected and
+the status is `accepted_unverified`; nothing re-renders or reposts. Automatic
+receipt-only reconciliation with a new snapshot is deliberately unavailable in
+this candidate; handle it through an explicitly reviewed read-only proof.
