@@ -5,8 +5,10 @@ from uuid import uuid4
 
 from sqlalchemy import BigInteger, LargeBinary, String, bindparam, text
 from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from .child_protocol import PrepTicket
 from .domain import (
     _WALL_EVENTS,
     Claim,
@@ -33,6 +35,10 @@ _PREDECESSOR = """(NOT EXISTS (
     SELECT 1 FROM publication_f6.appointment prior
     WHERE prior.target=a.target AND prior.due=a.predecessor AND prior.state='confirmed'
 )))"""
+
+
+class _ClaimBoundaryMovedError(Exception):
+    """An atomic claim attempt must roll back without any quota debit."""
 
 
 class Queue:
@@ -246,6 +252,175 @@ class Queue:
                 return None
             await self._event(conn, e.target, row["due"], now, event)
             return Claim(e.target, row["due"], owner, e.epoch, e.group_id, material)
+
+    @staticmethod
+    def _exact_prep_params(spec, e, now):
+        return dict(
+            target=e.target,
+            due=spec.due,
+            prepare=spec.prepare_at,
+            deadline=spec.deadline,
+            digest=spec.plan_hash(),
+            epoch=e.epoch,
+            group=e.group_id,
+            account=e.account,
+            db=spec.database,
+            role=spec.db_role,
+            now=now,
+        )
+
+    async def claim_pending_prep(self, spec, e: Evidence):
+        """One strict live claim; the return crosses the transaction ACK boundary."""
+        try:
+            async with self.engine.begin() as conn:
+                await conn.execute(text("SET LOCAL lock_timeout='500ms'"))
+                now = await self._now(conn)
+                p = self._exact_prep_params(spec, e, now)
+                limit = await self._gate(conn, e, now)
+                if type(limit) not in (int,) or limit <= 0:
+                    return "not_admitted", None
+                row = (
+                    await conn.execute(
+                        text(
+                            f"""
+                    SELECT a.state,
+                      (a.owner IS NULL AND a.epoch IS NULL AND a.wall_group_id IS NULL
+                       AND a.lease_until IS NULL AND a.prep_attempts=0 AND NOT a.prepare_started
+                       AND NOT a.dispatch_started AND a.caption IS NULL AND a.frames IS NULL
+                       AND a.frame_hashes IS NULL AND a.bridge_refs IS NULL
+                       AND a.fixture_checkpoint IS NULL AND a.fixture_recipe IS NULL
+                       AND a.post_id IS NULL AND a.accepted_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM publication_f6.event event
+                           WHERE (event.target,event.due)=(a.target,a.due)
+                           AND event.kind<>'scheduled')
+                       AND NOT EXISTS (SELECT 1 FROM publication_f6.generation_item i
+                           WHERE (i.target,i.due)=(a.target,a.due))
+                       AND NOT EXISTS (SELECT 1 FROM publication_f6.caption_attempt c
+                           WHERE (c.target,c.due)=(a.target,a.due))
+                       AND NOT EXISTS (SELECT 1 FROM publication_f6.vk_intent v
+                           WHERE (v.target,v.due)=(a.target,a.due))
+                       AND NOT EXISTS (SELECT 1 FROM publication_f6.vk_run v
+                           WHERE (v.target,v.due)=(a.target,a.due))) AS untouched
+                    FROM publication_f6.appointment a
+                    JOIN publication_f6.runtime_arm arm USING (target,due)
+                    WHERE (a.target,a.due,a.prepare_at,a.deadline)=(:target,:due,:prepare,:deadline)
+                      AND arm.plan_hash=:digest AND arm.enabled AND {_PREDECESSOR}
+                      AND current_database()=:db AND current_user=:role AND session_user=:role
+                    FOR UPDATE OF a NOWAIT
+                """
+                        ),
+                        p,
+                    )
+                ).one_or_none()
+                if row is None:
+                    return "not_admitted", None
+                if row.state == "ready":
+                    return "standby", None
+                if row.state != "pending" or row.untouched is not True:
+                    return "prep_unresolved", None
+                now = utc(await self._now(conn))
+                if not spec.prepare_at <= now < min(spec.due, utc(e.expires)):
+                    return "standby", None
+                day = now.date()
+                quota = await conn.execute(
+                    text(
+                        """
+                    INSERT INTO publication_f6.prep_budget(account,utc_day,used)
+                    VALUES (:account,:day,1)
+                    ON CONFLICT (account,utc_day) DO UPDATE SET used=prep_budget.used+1
+                    WHERE prep_budget.used < :limit RETURNING used
+                """
+                    ),
+                    dict(account=e.account, day=day, limit=limit),
+                )
+                after = utc(await self._now(conn))
+                if after.date() != day or not spec.prepare_at <= after < min(
+                    spec.due, utc(e.expires)
+                ):
+                    raise _ClaimBoundaryMovedError
+                if quota.scalar_one_or_none() is None:
+                    result = "prep_budget_exhausted", PrepTicket(spec.plan_hash(), day)
+                else:
+                    owner = uuid4()
+                    lease = min(
+                        after + timedelta(seconds=150), spec.due, utc(e.expires)
+                    )
+                    write = await conn.execute(
+                        text(
+                            """
+                        UPDATE publication_f6.appointment SET state='preparing',
+                          owner=:owner, epoch=:epoch, wall_group_id=:group,
+                          lease_until=:lease, prep_attempts=prep_attempts+1
+                        WHERE target=:target AND due=:due AND state='pending'
+                          AND prepare_at=:prepare AND deadline=:deadline
+                        RETURNING due
+                    """
+                        ),
+                        p | dict(owner=owner, lease=lease),
+                    )
+                    if write.scalar_one_or_none() is None:
+                        # The debit must never survive absent owner/event.
+                        raise _ClaimBoundaryMovedError
+                    await self._event(conn, e.target, spec.due, after, "preparing")
+                    result = "prep_claimed", PrepTicket(
+                        spec.plan_hash(), day, owner, lease
+                    )
+            return result
+        except _ClaimBoundaryMovedError:
+            return "prep_busy", None
+        except DBAPIError as exc:
+            if getattr(exc.orig, "sqlstate", None) == "55P03":
+                return "prep_busy", None
+            return "prep_unresolved", None
+
+    async def current_pending_prep_claim(
+        self, spec, e: Evidence, ticket: PrepTicket, *, started=False
+    ):
+        if (
+            type(ticket) is not PrepTicket
+            or ticket.plan != spec.plan_hash()
+            or ticket.owner is None
+        ):
+            return False
+        async with self.engine.begin() as conn:
+            await conn.execute(text("SET TRANSACTION READ ONLY"))
+            now = utc(await self._now(conn))
+            if not spec.prepare_at <= now < min(spec.due, ticket.lease, utc(e.expires)):
+                return False
+            p = self._exact_prep_params(spec, e, now)
+            match = await conn.execute(
+                text(
+                    f"""
+                SELECT EXISTS (
+                  SELECT 1 FROM publication_f6.appointment a
+                  JOIN publication_f6.runtime_arm arm USING (target,due)
+                  JOIN publication_f6.target t ON t.name=a.target
+                  WHERE (a.target,a.due,a.prepare_at,a.deadline,a.epoch,a.wall_group_id,a.owner,a.lease_until)
+                    =(:target,:due,:prepare,:deadline,:epoch,:group,:owner,:lease)
+                    AND arm.plan_hash=:digest AND arm.enabled AND a.state='preparing'
+                    AND a.prep_attempts=1 AND NOT a.dispatch_started
+                    AND (CAST(:started AS boolean) IS NULL OR a.prepare_started=:started)
+                    AND t.epoch=:epoch AND t.wall_group_id=:group
+                    AND t.armed AND t.legacy_stopped AND t.restore_verified AND NOT t.bridge_fixture
+                    AND t.free_account=:account AND t.free_model=:model
+                    AND current_database()=:db AND current_user=:role AND session_user=:role
+                    AND EXISTS (SELECT 1 FROM publication_f6.event event
+                      WHERE (event.target,event.due)=(a.target,a.due) AND event.kind='preparing'
+                      AND (event.at AT TIME ZONE 'UTC')::date=:day)
+                    AND {_PREDECESSOR}
+                )
+            """
+                ),
+                p
+                | dict(
+                    owner=ticket.owner,
+                    lease=ticket.lease,
+                    day=ticket.day,
+                    model=e.model,
+                    started=started,
+                ),
+            )
+            return match.scalar_one() is True
 
     async def prep_fence(self, claim: Claim, e: Evidence) -> bool:
         async with self.engine.begin() as conn:

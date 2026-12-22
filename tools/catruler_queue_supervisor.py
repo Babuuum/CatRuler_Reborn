@@ -24,7 +24,10 @@ from app.publication_queue.caption_fallback import caption_role
 from app.publication_queue.child_protocol import (
     _MAX_TOKEN_BYTES,
     EXPIRY_OK,
+    PrepTicket,
     decode_status,
+    read_prep_ticket,
+    send_prep_ticket,
 )
 from app.publication_queue.deployment_resolver import (
     _datetime,
@@ -525,6 +528,22 @@ def _claim_billing(spec):
     return True
 
 
+def _billing_marker_absent(spec):
+    name = f"billing-{spec.plan_hash()}.json"
+    with ExitStack() as stack:
+        directory = os.open(
+            protected_path(BILLING_STATE), os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        )
+        stack.callback(os.close, directory)
+        _state_identity(directory)
+        try:
+            os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            _state_identity(directory)
+            return True
+        return False
+
+
 def run_tick(spec, *, preflight=False):
     with ExitStack() as stack:
         role_record = read_json(CONFIG / "roles.json", stack)
@@ -535,17 +554,42 @@ def run_tick(spec, *, preflight=False):
             and spec.prepare_at <= now < spec.due
         )
         before_due = not preflight and spec.prepare_at <= now < spec.due
+        ticket = None
         if before_due:
+            # Even an ambiguous pre-existing Billing receipt blocks reconsideration.
+            try:
+                marker_absent = _billing_marker_absent(spec)
+            except Exception:
+                return "prep_unresolved"
             with ExitStack() as queue_only:
                 payload, fds = _provision(
                     spec, queue_only, now, preflight=True, role_record=role_record
                 )
-                status = _run_child(spec, queue_only, payload, fds, "prepare-preflight")
-            if status != "preflight_ok":
-                return status
+                if not marker_absent:
+                    # An existing marker never authorizes another claim, but a
+                    # READY occurrence must still take its independent due path.
+                    status = _run_child(
+                        spec, queue_only, payload, fds, "prepare-preflight"
+                    )
+                    return "standby" if status == "standby" else "billing_blocked"
+                status = _run_child(spec, queue_only, payload, fds, "prepare-claim")
+                if type(status) is not PrepTicket:
+                    return status
+                ticket = status
+                if (
+                    ticket.owner is None
+                ):  # Claim child proved exhaustion on this PG UTC day.
+                    return ticket
+                if (
+                    _run_child(
+                        spec, queue_only, payload, fds, "prepare-verify", ticket=ticket
+                    )
+                    != "prep_claim_current"
+                ):
+                    return "prep_unresolved"
             now = datetime.now(UTC)
-            if not spec.prepare_at <= now < spec.due:
-                return "standby"
+            if not spec.prepare_at <= now < min(spec.due, ticket.lease):
+                return "prep_unresolved"
             if billing and not _claim_billing(spec):
                 return "billing_blocked"
         payload, fds = _provision(
@@ -556,6 +600,8 @@ def run_tick(spec, *, preflight=False):
             role_record=role_record,
             billing_admitted=billing,
         )
+        if ticket is not None:
+            return _run_child(spec, stack, payload, fds, "prepare-run", ticket=ticket)
         status = _run_child(
             spec, stack, payload, fds, "preflight" if preflight else "run-once"
         )
@@ -598,12 +644,12 @@ def run_expired(spec):
         )
 
 
-def _run_child(spec, stack, payload, fds, mode):
+def _run_child(spec, stack, payload, fds, mode, *, ticket=None):
     spec_fd = _descriptor(vars(spec), stack)
     role = pwd.getpwnam(USER)
     require(role.pw_uid != 0 and role.pw_gid != 0)
     photo_parent = photo_child = None
-    if mode == "run-once":
+    if mode in ("run-once", "prepare-run"):
         cfg = _object(payload["photo"], "path uid dev ino initial")
         require(cfg["initial"] is True)
         owner = pwd.getpwnam("babuuum")
@@ -640,6 +686,18 @@ def _run_child(spec, stack, payload, fds, mode):
         "--provision-fd",
         str(provision_fd),
     ]
+    receipt_parent = receipt_child = None
+    if mode in ("prepare-claim", "prepare-verify", "prepare-run"):
+        receipt_parent, receipt_child = socket.socketpair(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET
+        )
+        stack.callback(receipt_parent.close)
+        stack.callback(receipt_child.close)
+        if mode != "prepare-claim":
+            require(type(ticket) is PrepTicket and ticket.owner is not None)
+            send_prep_ticket(receipt_parent, ticket)
+        argv.extend(("--claim-fd", str(receipt_child.fileno())))
+        fds = (*fds, receipt_child.fileno())
     with subprocess.Popen(
         argv,
         cwd=BUNDLE,
@@ -654,8 +712,31 @@ def _run_child(spec, stack, payload, fds, mode):
         start_new_session=True,
         text=False,
     ) as proc:
+        if receipt_child is not None:
+            receipt_child.close()
         if photo_parent is None:
-            return child_status(proc, mode=mode)
+            status = child_status(proc, mode=mode)
+            if mode != "prepare-claim" or status not in (
+                "prep_claimed",
+                "prep_budget_exhausted",
+            ):
+                return status
+            try:
+                received = read_prep_ticket(receipt_parent)
+                require(
+                    received.plan == spec.plan_hash()
+                    and spec.prepare_at.date() <= received.day <= spec.due.date()
+                    and (
+                        (received.owner is None) == (status == "prep_budget_exhausted")
+                    )
+                    and (
+                        received.lease is None
+                        or spec.prepare_at < received.lease <= spec.due
+                    )
+                )
+            except Exception:
+                return "prep_unresolved"
+            return received
         photo_child.close()
         server = threading.Thread(
             target=serve_photo,
@@ -750,6 +831,7 @@ def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
         done = set()
         last = None
         settled, cursor = set(), None
+        exhausted_days = set()
         if preflight:
             spec = (plan.run or (plan.control,))[0]
             status = run_tick(spec, preflight=True)
@@ -763,6 +845,17 @@ def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
                     status = run_tick(spec)
                 except Exception:
                     status = "not_admitted"
+                if type(status) is PrepTicket and status.owner is None:
+                    budget_key = (spec.occurrence, status.day)
+                    if budget_key not in exhausted_days:
+                        print(
+                            f"{spec.due.isoformat()} prep_budget_exhausted", flush=True
+                        )
+                        exhausted_days.add(budget_key)
+                    status = None
+                if status is None:
+                    _STOP.wait(SLEEP)
+                    continue
                 if status in _TERMINAL:
                     done.add(spec.occurrence)
                 observation = (spec.occurrence, status)

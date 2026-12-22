@@ -3,10 +3,16 @@
 import argparse
 import asyncio
 import json
+import os
+import socket
 from datetime import datetime
 from uuid import UUID
 
-from app.publication_queue.child_protocol import exit_code
+from app.publication_queue.child_protocol import (
+    exit_code,
+    read_prep_ticket,
+    send_prep_ticket,
+)
 from app.publication_queue.deployment_resolver import (
     RESOLVER,
     read_protected_fd,
@@ -55,12 +61,34 @@ async def execute(args):
     runtime = None
     try:
         spec = read_spec(args.spec_fd)
+        claim_fd = args.claim_fd
+        claim_mode = args.mode in ("prepare-claim", "prepare-verify", "prepare-run")
+        if (
+            claim_mode
+            and not (
+                type(claim_fd) in (int,)
+                and claim_fd > 2
+                and claim_fd not in (args.spec_fd, args.provision_fd)
+            )
+        ) or (not claim_mode and claim_fd is not None):
+            return "not_admitted"
         if (
             type(spec) is not RuntimeSpec
             or not spec.valid()
             or spec.entry_source != RESOLVER
         ):
             return "not_admitted"
+        if (
+            args.mode in ("run-once", "tick")
+            and datetime.now(spec.due.tzinfo) < spec.due
+        ):
+            return "standby"
+        ticket = None
+        if args.mode in ("prepare-verify", "prepare-run"):
+            with socket.socket(fileno=os.dup(claim_fd)) as claim_socket:
+                ticket = read_prep_ticket(claim_socket)
+            if ticket.plan != spec.plan_hash() or ticket.owner is None:
+                return "prep_unresolved"
         if args.mode == "expiry-reconcile":
             async with asyncio.timeout(8):
                 raw = json.loads(
@@ -72,7 +100,13 @@ async def execute(args):
                 spec,
                 args.provision_fd,
                 preflight=args.mode
-                in ("preflight", "prepare-preflight", "publication-proof"),
+                in (
+                    "preflight",
+                    "prepare-preflight",
+                    "prepare-claim",
+                    "prepare-verify",
+                    "publication-proof",
+                ),
             )
         if type(runtime) is not Runtime or runtime.spec != spec:
             return "not_admitted"
@@ -80,12 +114,27 @@ async def execute(args):
             return await runtime.preflight()
         if args.mode == "prepare-preflight":
             return await runtime.preparation_preflight()
+        if args.mode == "prepare-claim":
+            with socket.socket(fileno=os.dup(claim_fd)) as claim_socket:
+                if claim_socket.family != socket.AF_UNIX or (
+                    claim_socket.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+                    != socket.SOCK_SEQPACKET
+                ):
+                    return "not_admitted"
+                status, ticket = await runtime.prepare_claim()
+                if ticket is not None:
+                    send_prep_ticket(claim_socket, ticket)
+                return status
+        if args.mode == "prepare-verify":
+            return await runtime.verify_prepare_claim(ticket)
+        if args.mode == "prepare-run":
+            return await runtime.prepare_from_claim(ticket)
         if args.mode == "publication-proof":
             return await runtime.publication_proof()
         status = "standby"
         async with asyncio.timeout(135):
             for turn in range(args.ticks):
-                status = await runtime.once()
+                status = await runtime.publish_once()
                 if status not in ("standby", "ready", "idle"):
                     break
                 if turn + 1 < args.ticks:
@@ -109,6 +158,9 @@ def parse(argv=None):
         choices=(
             "preflight",
             "prepare-preflight",
+            "prepare-claim",
+            "prepare-verify",
+            "prepare-run",
             "publication-proof",
             "expiry-reconcile",
             "run-once",
@@ -119,6 +171,7 @@ def parse(argv=None):
     parser.add_argument("--spec-fd", type=int)
     parser.add_argument("--provision-fd", type=int)
     parser.add_argument("--resolver")
+    parser.add_argument("--claim-fd", type=int)
     parser.add_argument("--ticks", type=int, default=1)
     return parser.parse_args(argv)
 

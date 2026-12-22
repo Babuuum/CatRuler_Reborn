@@ -79,6 +79,7 @@ if sys.argv[1] == "--gen-durable":
 if sys.argv[1] == "--runtime-durable":
     minimum = {
         "f6_tests/test_runtime_queue.py": 37,
+        "f6_tests/test_prepare_claim.py": 26,
         "f6_tests/test_shared_response_pg.py": 15,
         "f6_tests/test_deployment_resolver.py": 34,
         "f6_tests/test_queue_supervisor.py": 34,
