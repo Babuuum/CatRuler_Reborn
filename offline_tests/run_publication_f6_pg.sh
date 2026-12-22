@@ -10,9 +10,14 @@ if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --run
   image=$("${pod[@]}" image inspect docker.io/library/postgres:16-alpine --format '{{.Id}}')
   [[ "$image" =~ ^(sha256:)?[0-9a-f]{64}$ ]]
   work=$(mktemp -d)
+  proof_pid=
   cleanup_vk() {
     rc=$?
     trap - EXIT
+    if [[ -n "$proof_pid" ]]; then
+      exec 9>&- 8<&-
+      wait "$proof_pid" || true
+    fi
     cid=
     if [[ -s "$work/cid" ]]; then
       read -r cid < "$work/cid" || true
@@ -54,7 +59,29 @@ if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --run
   [[ "$binding" =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]]
   port=${BASH_REMATCH[1]}
   (( port >= 1024 && port <= 65535 ))
-  env -i HOME="$work" PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
+  proof_env=()
+  if [[ "$1" == --runtime-durable ]]; then
+    source offline_tests/f6_pg_owner_proof.sh
+    if anchor=$(f6_owner_snapshot "$cid" "$image") &&
+       boot=$(f6_owned_pg_stamp "$cid" "$marker") &&
+       [[ "$(f6_owner_snapshot "$cid" "$image")" == "$anchor" ]]; then
+      coproc F6_PROOF {
+        trap - EXIT
+        f6_serve_owner_proof "$cid" "$image" "$anchor" "$boot" "$marker"
+      }
+      proof_pid=$F6_PROOF_PID
+      proof_read=${F6_PROOF[0]}
+      proof_write=${F6_PROOF[1]}
+      if f6_open_proof_fds "$proof_read" "$proof_write"; then
+        proof_env=(F6_PG_PROOF_IN=8 F6_PG_PROOF_OUT=9
+          "F6_PG_PROOF_IN_LINK=$F6_OWNED_RX_LINK" "F6_PG_PROOF_OUT_LINK=$F6_OWNED_TX_LINK")
+      else
+        exec 8<&- 9>&-
+      fi
+      exec {proof_read}<&- {proof_write}>&-
+    fi
+  fi
+  env -i "${proof_env[@]}" HOME="$work" PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD" VK_FIXTURE_PORT="$port" \
     VK_FIXTURE_PASSWORD="$pass" VK_FIXTURE_MARKER="$marker" "$py" -B - "$1" <<'PYTEST'
 from collections import Counter, defaultdict
@@ -90,6 +117,7 @@ if sys.argv[1] == "--runtime-durable":
         "f6_tests/test_generation_quarantine.py": 30,
         "f6_tests/test_photo_broker.py": 5,
         "f6_tests/test_photo_broker_integration.py": 6,
+        "f6_tests/test_pg_fixture_admission.py": 40,
     }
 collected, reports, problems = [], defaultdict(list), []
 
@@ -113,6 +141,9 @@ status = pytest.main([
     "--noconftest", "-p", "no:cacheprovider", "-p", "pytest_asyncio.plugin",
     "-o", "xfail_strict=true", *minimum,
 ], plugins=[sys.modules[__name__]])
+if sys.argv[1] == "--runtime-durable":
+    from f6_tests.pg_fixture_admission import RECOVERY
+    print(RECOVERY.summary())
 counts = Counter(node.partition("::")[0] for node in collected)
 if (status or problems or len(collected) != len(set(collected))
         or set(counts) != set(minimum)
