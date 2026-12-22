@@ -4,7 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 py="${FR6_PYTHON:-python3.13}"
 if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable ]]; then
-  [[ $# == 1 ]]
+  reporter_args=()
+  if [[ "$1" == --runtime-durable && "${2:-}" == --safe-ci-report && $# == 2 ]]; then
+    [[ "${REVIEW_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
+    reporter_args=("$REVIEW_SHA")
+  else
+    [[ $# == 1 ]]
+  fi
   pod=(podman --remote=false)
   test "$("${pod[@]}" info --format '{{.Host.Security.Rootless}}')" = true
   image=$("${pod[@]}" image inspect docker.io/library/postgres:16-alpine --format '{{.Id}}')
@@ -83,10 +89,15 @@ if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --run
   fi
   env -i "${proof_env[@]}" HOME="$work" PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD" VK_FIXTURE_PORT="$port" \
-    VK_FIXTURE_PASSWORD="$pass" VK_FIXTURE_MARKER="$marker" "$py" -B - "$1" <<'PYTEST'
-from collections import Counter, defaultdict
+    VK_FIXTURE_PASSWORD="$pass" VK_FIXTURE_MARKER="$marker" "$py" -B - "$1" "${reporter_args[@]}" <<'PYTEST'
 import sys
-import pytest
+if len(sys.argv) == 3:
+    import os
+    with open(os.devnull, "wb") as sink:
+        receipt = os.fdopen(os.dup(1), "w", encoding="ascii", buffering=1)
+        os.dup2(sink.fileno(), 1)
+        os.dup2(sink.fileno(), 2)
+from collections import Counter, defaultdict
 
 minimum = {
     "f6_tests/test_vk_durable.py": 25,
@@ -119,6 +130,23 @@ if sys.argv[1] == "--runtime-durable":
         "f6_tests/test_photo_broker_integration.py": 6,
         "f6_tests/test_pg_fixture_admission.py": 40,
     }
+args = [
+    "-q", "--tb=no", "-c", "/dev/null", "--rootdir=.",
+    "--noconftest", "-p", "no:cacheprovider", "-p", "pytest_asyncio.plugin",
+    "-o", "xfail_strict=true", *minimum,
+]
+if len(sys.argv) == 3:
+    try:
+        from pathlib import Path
+        from offline_tests.f6_ci_runtime_reporter import run
+        result = run(receipt, Path.cwd().resolve(), args, sys.argv[2])
+    except BaseException:
+        print("F6_RUNTIME_V1 final outcome=bootstrap_error", file=receipt, flush=True)
+        result = 3
+    raise SystemExit(result)
+
+import pytest
+
 collected, reports, problems = [], defaultdict(list), []
 
 
@@ -136,11 +164,7 @@ def pytest_runtest_logreport(report):
         problems.append(report.nodeid)
 
 
-status = pytest.main([
-    "-q", "--tb=no", "-c", "/dev/null", "--rootdir=.",
-    "--noconftest", "-p", "no:cacheprovider", "-p", "pytest_asyncio.plugin",
-    "-o", "xfail_strict=true", *minimum,
-], plugins=[sys.modules[__name__]])
+status = pytest.main(args, plugins=[sys.modules[__name__]])
 if sys.argv[1] == "--runtime-durable":
     from f6_tests.pg_fixture_admission import RECOVERY
     print(RECOVERY.summary())
