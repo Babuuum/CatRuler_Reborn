@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 py="${FR6_PYTHON:-python3.13}"
 if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable ]]; then
-  [[ $# == 1 ]]
+  [[ $# == 1 || ( $# == 2 && "$1" == --runtime-durable && "$2" == --ci-diagnostics ) ]]
   pod=(podman --remote=false)
   test "$("${pod[@]}" info --format '{{.Host.Security.Rootless}}')" = true
   image=$("${pod[@]}" image inspect docker.io/library/postgres:16-alpine --format '{{.Id}}')
@@ -56,7 +56,7 @@ if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --run
   (( port >= 1024 && port <= 65535 ))
   env -i HOME="$work" PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD" VK_FIXTURE_PORT="$port" \
-    VK_FIXTURE_PASSWORD="$pass" VK_FIXTURE_MARKER="$marker" "$py" -B - "$1" <<'PYTEST'
+    VK_FIXTURE_PASSWORD="$pass" VK_FIXTURE_MARKER="$marker" "$py" -B - "$@" <<'PYTEST'
 from collections import Counter, defaultdict
 import sys
 import pytest
@@ -107,19 +107,30 @@ def pytest_runtest_logreport(report):
         problems.append(report.nodeid)
 
 
-status = pytest.main([
+args = [
     "-q", "--tb=no", "-c", "/dev/null", "--rootdir=.",
     "--noconftest", "-p", "no:cacheprovider", "-p", "pytest_asyncio.plugin",
     "-o", "xfail_strict=true", *minimum,
-], plugins=[sys.modules[__name__]])
+]
+plugins = [sys.modules[__name__]]
+diagnostic_output = None
+if sys.argv[2:] == ["--ci-diagnostics"]:
+    from offline_tests.f6_runtime_ci_reporter import run, seal_output
+    diagnostic_output = seal_output()
+    status = run(args, plugins, diagnostic_output)
+else:
+    status = pytest.main(args, plugins=plugins)
 counts = Counter(node.partition("::")[0] for node in collected)
 if (status or problems or len(collected) != len(set(collected))
         or set(counts) != set(minimum)
         or any(counts[path] < count for path, count in minimum.items())
         or set(reports) != set(collected)
         or any(phases != ["setup", "call", "teardown"] for phases in reports.values())):
+    if diagnostic_output is not None:
+        print("F6_DIAG_V1 census=failed", file=diagnostic_output)
     raise SystemExit("Durable VK fixture did not run all required tests as ordinary passes")
-print("Durable VK ordinary pass census:", dict(sorted(counts.items())))
+print("Durable VK ordinary pass census:", dict(sorted(counts.items())),
+      file=diagnostic_output)
 PYTEST
   exit 0
 fi
