@@ -27,6 +27,10 @@ from tools.catruler_queue_run import parse_spec
 MOSCOW = ZoneInfo("Europe/Moscow")
 
 
+UNSTARTED = "pre_dispatch_unstarted"
+GENERATION_UNRESOLVED = "prepublication_generation_unresolved"
+
+
 @dataclass(frozen=True)
 class Plan:
     control: RuntimeSpec
@@ -165,7 +169,7 @@ async def _history(conn, target):
             text(
                 """
         SELECT a.due,a.plan_hash,a.enabled,p.prepare_at,p.deadline,p.predecessor,p.state,
-               r.occurrence AS retired_occurrence, v.occurrence AS valid_retired
+               r.occurrence AS retired_occurrence, v.occurrence AS valid_retired,r.reason AS retired_reason
         FROM publication_f6.runtime_arm a
         JOIN publication_f6.appointment p USING (target,due)
         LEFT JOIN publication_f6.retired_control r USING (target,due)
@@ -247,24 +251,39 @@ async def materialize(engine, admin, plan):
     return "materialized"
 
 
-def _exact_archive(retired, spec):
+def _exact_archive(retired, spec, reason):
     return any(
-        (r.due, r.plan_hash, r.prepare_at, r.deadline, r.valid_retired)
-        == (spec.due, spec.plan_hash(), spec.prepare_at, spec.deadline, spec.occurrence)
+        (
+            r.due,
+            r.plan_hash,
+            r.prepare_at,
+            r.deadline,
+            r.valid_retired,
+            r.retired_reason,
+        )
+        == (
+            spec.due,
+            spec.plan_hash(),
+            spec.prepare_at,
+            spec.deadline,
+            spec.occurrence,
+            reason,
+        )
         for r in retired
     )
 
 
-async def _archive_reconcile(engine, admin, spec):
+async def _archive_reconcile(engine, admin, spec, reason):
     async with engine.connect() as conn, conn.begin():
         await conn.execute(text("SET TRANSACTION READ ONLY"))
         await _admission(conn, spec, admin, locked=False)
         _, retired = await _history(conn, spec.target)
-        return _exact_archive(retired, spec)
+        return _exact_archive(retired, spec, reason)
 
 
-async def retire_control(engine, admin, plan):
-    """Archive only an exact expired, provably untouched one-slot plan."""
+async def retire_control(engine, admin, plan, *, reason=UNSTARTED):
+    """Archive an exact expired one-slot plan with positively bounded evidence."""
+    require(reason in (UNSTARTED, GENERATION_UNRESOLVED))
     plan.validate()
     spec = plan.control
     require(not plan.run and admin["database"] == spec.database)
@@ -273,13 +292,14 @@ async def retire_control(engine, admin, plan):
         due=spec.due,
         digest=spec.plan_hash(),
         occurrence=spec.occurrence,
+        reason=reason,
     )
     committing = False
     try:
         async with engine.begin() as conn:
             await _admission(conn, spec, admin, locked=True)
             active, retired = await _history(conn, spec.target)
-            if _exact_archive(retired, spec):
+            if _exact_archive(retired, spec, reason):
                 return "already_retired"
             require(all(r.due < spec.due for r in retired))
             require(
@@ -311,24 +331,47 @@ async def retire_control(engine, admin, plan):
                 )
             ).scalar_one_or_none()
             require(locked == 1)
-            safe = (
-                await conn.execute(
-                    text(
-                        """
-                SELECT state FROM publication_f6.retire_control_candidate
-                WHERE target=:target AND due=:due
-            """
-                    ),
-                    p,
-                )
-            ).scalar_one_or_none()
-            require(safe in ("pending", "missed"))
+            if reason == GENERATION_UNRESOLVED:
+                safe = (
+                    await conn.execute(
+                        text(
+                            """
+                    SELECT state FROM publication_f6.generation_quarantine_candidate
+                    WHERE target=:target AND due=:due AND epoch=:epoch AND wall_group_id=:group
+                      AND generation_account=:account
+                      AND clock_timestamp()>=greatest(deadline,lease_until)
+                """
+                        ),
+                        p
+                        | {
+                            "epoch": spec.epoch,
+                            "group": spec.group,
+                            "account": spec.generation_account,
+                        },
+                    )
+                ).scalar_one_or_none()
+                require(safe in ("preparing", "prep_unknown"))
+                terminal = "prep_unknown"
+            else:
+                safe = (
+                    await conn.execute(
+                        text(
+                            """
+                    SELECT state FROM publication_f6.retire_control_candidate
+                    WHERE target=:target AND due=:due
+                """
+                        ),
+                        p,
+                    )
+                ).scalar_one_or_none()
+                require(safe in ("pending", "missed"))
+                terminal = "missed"
             await conn.execute(
                 text(
                     """
                 INSERT INTO publication_f6.retired_control
                     (target,due,plan_hash,occurrence,retired_at,reason)
-                VALUES (:target,:due,:digest,:occurrence,clock_timestamp(),'pre_dispatch_unstarted')
+                VALUES (:target,:due,:digest,:occurrence,clock_timestamp(),:reason)
             """
                 ),
                 p,
@@ -345,18 +388,18 @@ async def retire_control(engine, admin, plan):
             slot = await conn.execute(
                 text(
                     """
-                UPDATE publication_f6.appointment SET state='missed'
+                UPDATE publication_f6.appointment SET state=:terminal
                 WHERE target=:target AND due=:due AND state=:expected
             """
                 ),
-                p | {"expected": safe},
+                p | {"expected": safe, "terminal": terminal},
             )
             require(arm.rowcount == slot.rowcount == 1)
             committing = True
         return "retired"
     except (DBAPIError, TimeoutError, OSError):
         # If acknowledgement is lost, only read once; never retry the write.
-        if committing and await _archive_reconcile(engine, admin, spec):
+        if committing and await _archive_reconcile(engine, admin, spec, reason):
             return "retired"
         raise
 
@@ -372,8 +415,13 @@ async def execute(args):
         )
         engine = _engine(admin)
         async with asyncio.timeout(30):
-            if args.phase == "retire-control":
-                return await retire_control(engine, admin, plan)
+            if args.phase in ("retire-control", "quarantine-generation"):
+                reason = (
+                    UNSTARTED
+                    if args.phase == "retire-control"
+                    else GENERATION_UNRESOLVED
+                )
+                return await retire_control(engine, admin, plan, reason=reason)
             return await materialize(engine, admin, plan)
     except Exception:
         return "install_not_admitted"
@@ -387,7 +435,9 @@ async def execute(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("control", "pilot", "retire-control"))
+    parser.add_argument(
+        "phase", choices=("control", "pilot", "retire-control", "quarantine-generation")
+    )
     parser.add_argument("--plan-fd", type=int, required=True)
     parser.add_argument("--admin-fd", type=int, required=True)
     status = asyncio.run(execute(parser.parse_args()))

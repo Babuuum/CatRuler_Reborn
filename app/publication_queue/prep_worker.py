@@ -6,7 +6,10 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import text
 
-from app.core.services.generation.quota_denial import DefinitiveQuotaDeniedError
+from app.core.services.generation.quota_denial import (
+    DefinitiveQuotaDeniedError,
+    ProviderError,
+)
 from app.services.catruler_workers_free import DAILY_PAIR
 
 from .domain import Material, digest, utc
@@ -224,6 +227,28 @@ class GenerationQueue(Queue):
             )
             check(changed.rowcount == 1 and await self._now(conn) < until)
 
+    async def record_generation_failure(self, claim, ordinal, observation):
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                INSERT INTO publication_f6.generation_diagnostic
+                    (target,due,ordinal,claim_owner,observed_at,stage,reason,handler_entered,http_status)
+                SELECT a.target,a.due,g.ordinal,a.owner,clock_timestamp(),
+                       :stage,:reason,:handler_entered,:http_status
+                FROM publication_f6.appointment a
+                JOIN publication_f6.generation_item g USING (target,due)
+                JOIN publication_f6.target t ON t.name=a.target
+                WHERE a.target=:target AND a.due=:due AND a.owner=:owner
+                  AND a.epoch=:epoch AND t.epoch=:epoch AND g.ordinal=:ordinal
+                  AND a.state='preparing' AND a.prepare_started
+                  AND a.lease_until>clock_timestamp()
+                ON CONFLICT DO NOTHING
+            """
+                ),
+                self._identity(claim) | {"ordinal": ordinal} | observation,
+            )
+
     async def finish_generation(self, claim, evidence, recipe, authority, completed):
         async with self.engine.begin() as conn:
             p, _, until = await self._bound_generation(
@@ -255,7 +280,26 @@ class PreparationWorker:
         self.evidence = evidence
         self.authority = authority
 
+    async def _record_failure(
+        self, claim, ordinal, *, storage=False, timed_out=False, quota=False
+    ):
+        trace = getattr(self.generator, "observation", None)
+        if trace is None:
+            return
+        try:
+            async with asyncio.timeout(2):
+                await self.queue.record_generation_failure(
+                    claim,
+                    ordinal,
+                    trace.failure(storage=storage, timed_out=timed_out, quota=quota),
+                )
+        except Exception:
+            # Diagnostic loss never releases a reservation or permits a retry.
+            pass
+
     async def prep_once(self):
+        active = None
+        storage = False
         try:
             async with asyncio.timeout(120):
                 e = await self.evidence()
@@ -278,6 +322,7 @@ class PreparationWorker:
                             *(await context()), n
                         )
 
+                    active, storage = (claim, n), False
                     try:
                         data = await self.generator.generate(recipe, n, admit)
                     except DefinitiveQuotaDeniedError as exc:
@@ -287,14 +332,31 @@ class PreparationWorker:
                             "cloudflare",
                         ):
                             return "prep_unresolved"
+                        await self._record_failure(claim, n, quota=True)
+                        storage = True
                         await self.queue.store_generation(*(await context()), n, None)
                         return "free_cap_exhausted"
+                    storage = True
                     await self.queue.store_generation(*(await context()), n, data)
                     completed.append(data)
+                    active = None
                 return (
                     "ready"
                     if await self.queue.finish_generation(*(await context()), completed)
                     else "prep_unresolved"
                 )
-        except Exception:
+        except Exception as exc:
+            if active is not None:
+                await self._record_failure(
+                    *active,
+                    storage=storage,
+                    timed_out=(
+                        isinstance(exc, TimeoutError)
+                        or (
+                            type(exc) is ProviderError
+                            and exc.provider == "cloudflare"
+                            and exc.reason == "generation_deadline_reached"
+                        )
+                    ),
+                )
             return "prep_unresolved"

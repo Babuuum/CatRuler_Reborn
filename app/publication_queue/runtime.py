@@ -404,9 +404,8 @@ class Runtime:
             generator = DailyGeneration(
                 role.settings,
                 role.policy,
-                transport_factory=lambda: _GatedTransport(
-                    before_generation_wire, self.transport_factory
-                ),
+                transport_factory=self.transport_factory,
+                before_wire=before_generation_wire,
             )
             return await PreparationWorker(
                 queue, generator, self._prep_evidence, role.authority

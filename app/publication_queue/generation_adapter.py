@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from zoneinfo import ZoneInfo
 
+import httpx
 from PIL import Image, ImageFile
 
 from app.core.services.generation.post_generator import APIConfig, PostGenerator
@@ -123,17 +124,117 @@ def image_fingerprint(value):
     raise ValueError("Invalid generation image")
 
 
+@dataclass
+class GenerationObservation:
+    # Handler entry is directly observed, not inferred from a reservation.
+    # It does not imply the upstream received or accepted the request.
+    handler_entered: bool = False
+    http_status: int | None = None
+    transport_reason: str | None = None
+
+    def transport_failed(self, error):
+        for kind, reason in (
+            (httpx.ConnectTimeout, "connect_timeout"),
+            (httpx.ReadTimeout, "read_timeout"),
+            (httpx.WriteTimeout, "write_timeout"),
+            (httpx.PoolTimeout, "pool_timeout"),
+        ):
+            if isinstance(error, kind):
+                self.transport_reason = reason
+                return
+        self.transport_reason = "transport_error"
+
+    def failure(self, *, storage=False, timed_out=False, quota=False):
+        if storage:
+            stage, reason = "storage", "storage_or_ack_unconfirmed"
+        elif not self.handler_entered:
+            stage, reason = "pre_wire", "pre_wire_unconfirmed"
+        elif self.transport_reason:
+            stage, reason = "transport", self.transport_reason
+        elif timed_out:
+            stage, reason = "transport", "operation_timeout"
+        elif self.http_status is None:
+            stage, reason = "transport", "transport_error"
+        elif quota:
+            stage, reason = "response", "free_cap_exhausted"
+        elif not 200 <= self.http_status < 300:
+            stage, reason = "response", "upstream_http"
+        else:
+            stage, reason = "response", "response_invalid_or_unconfirmed"
+        return dict(
+            stage=stage,
+            reason=reason,
+            handler_entered=self.handler_entered,
+            http_status=self.http_status,
+        )
+
+
+class _ObservedBody(httpx.AsyncByteStream):
+    def __init__(self, stream, observation):
+        self._stream, self._observation = stream, observation
+
+    async def __aiter__(self):
+        try:
+            async for chunk in self._stream:
+                yield chunk
+        except Exception as exc:
+            self._observation.transport_failed(exc)
+            raise
+
+    async def aclose(self):
+        await self._stream.aclose()
+
+
+class _ObservedGenerationTransport(httpx.AsyncBaseTransport):
+    def __init__(self, factory, before_wire, observation):
+        self._factory, self._before_wire = factory, before_wire
+        self._observation, self._inner = observation, None
+
+    async def handle_async_request(self, request):
+        if self._before_wire is not None:
+            await self._before_wire()
+        if self._inner is None:
+            self._inner = self._factory()
+        self._observation.handler_entered = True
+        try:
+            response = await self._inner.handle_async_request(request)
+            if (
+                type(response.status_code) in (int,)
+                and 100 <= response.status_code <= 599
+            ):
+                self._observation.http_status = response.status_code
+            if not response.is_stream_consumed:
+                response.stream = _ObservedBody(response.stream, self._observation)
+            return response
+        except Exception as exc:
+            self._observation.transport_failed(exc)
+            raise
+
+    async def aclose(self):
+        if self._inner is not None:
+            await self._inner.aclose()
+
+
 class DailyGeneration:
     """Sequential caller creates a dedicated instance from trusted server settings."""
 
     def __init__(
-        self, settings, policy: DailyWorkersFreePolicy, *, transport_factory=None
+        self,
+        settings,
+        policy: DailyWorkersFreePolicy,
+        *,
+        transport_factory=None,
+        before_wire=None,
     ):
         if type(policy) not in (DailyWorkersFreePolicy,):
             raise ValueError("Exact direct Workers Free policy required")
         self.policy = policy
         self._settings = settings
-        self._transport_factory = transport_factory
+        self._transport_factory = transport_factory or (
+            lambda: httpx.AsyncHTTPTransport(retries=0)
+        )
+        self._before_wire = before_wire
+        self.observation = None
         self._busy = False
 
     async def preflight(self, recipe):
@@ -182,6 +283,8 @@ class DailyGeneration:
         if self._busy:
             raise ProviderError("Concurrent generation instance use denied")
         self._busy = True
+        observation = GenerationObservation()
+        self.observation = observation
         called = False
         try:
             await self.preflight(recipe)
@@ -193,7 +296,9 @@ class DailyGeneration:
                 self._settings,
                 text_model=DAILY_PAIR["text"],
                 image_model=DAILY_PAIR["image"],
-                foundation_transport_factory=self._transport_factory,
+                foundation_transport_factory=lambda: _ObservedGenerationTransport(
+                    self._transport_factory, self._before_wire, observation
+                ),
             )
             generator._bind_daily_workers_free(self.policy)
 

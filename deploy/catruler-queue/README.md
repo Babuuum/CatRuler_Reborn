@@ -247,3 +247,32 @@ never a retried write; verify manually if reconciliation is unavailable.
 Only then materialize a separately authorized future control with a new
 occurrence and time. Only an independently confirmed new control can start
 the nine-slot roster. Archived pairs are never explicit confirmed predecessors.
+
+## Quarantine an expired generation reservation (no VK effect)
+
+This separate admin operation never turns unresolved generation into success.
+Keep the queue and legacy publisher stopped and verify their actual state,
+the DB marker, current epoch, the original exact single-control plan, and a
+recoverable backup before applying `generation-quarantine.sql` as queue schema
+owner. This is additive after `retired-control.sql`; existing appointments,
+generation items, consumption counters and Billing receipts are unchanged.
+
+Grant the exact runtime role INSERT on
+`publication_f6.generation_diagnostic` only; no UPDATE/DELETE. The worker's
+existing SELECT on the retirement tables/view remains. The diagnostic table
+has no prompt, body, URL, credentials or arbitrary exception fields.
+An operator can query the observed stage, reason, HTTP status and ordinal,
+and map the ordinal to the existing ledger's route. Handler entry does not
+prove remote acceptance; absent diagnostics never prove no wire. No earlier
+unknown result is retrospectively classified as a timeout.
+
+After the DB deadline **and** preparation lease have expired, use the same
+protected original plan FD and admin FD as `retire-control`, with mode
+`quarantine-generation`. It admits only a started, incomplete generation
+with exactly one unresolved reservation, no sealed publication material,
+no VK run/intent/item/receipt or dispatch evidence, and no explicitly
+linked successor. It leaves the old reservation in place, marks the
+appointment `prep_unknown`, and disables its original arm. On uncertainty,
+perform only read-only reconciliation; never clear a reservation or Billing
+receipt. It does not schedule another occurrence, retry the same route, or
+make the old appointment an explicit confirmed predecessor.
