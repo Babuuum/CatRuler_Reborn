@@ -52,9 +52,10 @@ _SLOT = "target=:target AND due=:due"
 
 
 class VKQueue(Queue):
-    def __init__(self, engine, evidence):
+    def __init__(self, engine, evidence, *, admin_send=None):
         super().__init__(engine)
         self.evidence = evidence
+        self._admin_send = admin_send
 
     async def _lock(self, conn, e: Evidence, due, state):
         require(type(e) is Evidence and positive(e.epoch) and positive(e.group_id))
@@ -94,6 +95,8 @@ class VKQueue(Queue):
                 require(tuple(row.frame_hashes) == material.hashes())
                 until = min(now + timedelta(seconds=120), row.deadline)
                 lease = Lease(e.target, row.due, uuid4(), e.epoch, until, attempt)
+                if self._admin_send is not None:
+                    require(await self._admin_send(conn, lease.owner))
                 p = dict(target=e.target, due=row.due, owner=lease.owner, until=until)
                 await execute(
                     conn,

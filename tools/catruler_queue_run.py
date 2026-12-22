@@ -8,6 +8,11 @@ import socket
 from datetime import datetime
 from uuid import UUID
 
+from app.publication_queue.admin_prep import AdminEnvelope
+from app.publication_queue.admin_prep_ticket import (
+    read_admin_prep_ticket,
+    send_admin_prep_ticket,
+)
 from app.publication_queue.child_protocol import (
     exit_code,
     read_prep_ticket,
@@ -62,6 +67,26 @@ async def execute(args):
     try:
         spec = read_spec(args.spec_fd)
         claim_fd = args.claim_fd
+        admin_fd = getattr(args, "admin_fd", None)
+        admin = None
+        if admin_fd is not None:
+            if (
+                type(admin_fd) not in (int,)
+                or admin_fd <= 2
+                or admin_fd in (args.spec_fd, args.provision_fd, claim_fd)
+                or args.mode
+                not in (
+                    "prepare-preflight",
+                    "prepare-claim",
+                    "prepare-verify",
+                    "prepare-run",
+                    "run-once",
+                )
+            ):
+                return "not_admitted"
+            admin = AdminEnvelope.parse(read_protected_fd(admin_fd, 1024))
+            if not admin.matches(spec):
+                return "not_admitted"
         claim_mode = args.mode in ("prepare-claim", "prepare-verify", "prepare-run")
         if (
             claim_mode
@@ -86,7 +111,9 @@ async def execute(args):
         ticket = None
         if args.mode in ("prepare-verify", "prepare-run"):
             with socket.socket(fileno=os.dup(claim_fd)) as claim_socket:
-                ticket = read_prep_ticket(claim_socket)
+                ticket = (
+                    read_prep_ticket if admin is None else read_admin_prep_ticket
+                )(claim_socket)
             if ticket.plan != spec.plan_hash() or ticket.owner is None:
                 return "prep_unresolved"
         if args.mode == "expiry-reconcile":
@@ -110,6 +137,8 @@ async def execute(args):
             )
         if type(runtime) is not Runtime or runtime.spec != spec:
             return "not_admitted"
+        if admin is not None:
+            runtime.bind_admin_prep(admin)
         if args.mode == "preflight":
             return await runtime.preflight()
         if args.mode == "prepare-preflight":
@@ -123,7 +152,9 @@ async def execute(args):
                     return "not_admitted"
                 status, ticket = await runtime.prepare_claim()
                 if ticket is not None:
-                    send_prep_ticket(claim_socket, ticket)
+                    (send_prep_ticket if admin is None else send_admin_prep_ticket)(
+                        claim_socket, ticket
+                    )
                 return status
         if args.mode == "prepare-verify":
             return await runtime.verify_prepare_claim(ticket)
@@ -172,6 +203,7 @@ def parse(argv=None):
     parser.add_argument("--provision-fd", type=int)
     parser.add_argument("--resolver")
     parser.add_argument("--claim-fd", type=int)
+    parser.add_argument("--admin-fd", type=int)
     parser.add_argument("--ticks", type=int, default=1)
     return parser.parse_args(argv)
 

@@ -62,7 +62,13 @@ _TABLE = {
     "prepare-claim": (
         frozenset({"prep_claimed", "standby"}),
         frozenset(
-            {"prep_budget_exhausted", "prep_busy", "prep_unresolved", "not_admitted"}
+            {
+                "prep_budget_exhausted",
+                "admin_prep_blocked",
+                "prep_busy",
+                "prep_unresolved",
+                "not_admitted",
+            }
         ),
     ),
     "prepare-verify": (

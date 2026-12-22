@@ -15,6 +15,8 @@ from sqlalchemy import text
 from app.core.services.posters.poster import Platform, VKAdapter
 from app.services.catruler_workers_free import DailyWorkersFreePolicy
 
+from . import admin_prep
+from .admin_prep_ticket import AdminPrepTicket
 from .caption_fallback import CaptionFallback
 from .domain import Claim, Evidence, Slot, digest, utc
 from .generation_adapter import DailyGeneration
@@ -195,6 +197,7 @@ class Runtime:
         self._close = close
         self._bind_photo = bind_photo
         self._shared_photo = shared_photo
+        self._admin_prep = None
         self._active_prep_ticket = None
         self._used_prep_ticket = False
 
@@ -202,7 +205,17 @@ class Runtime:
         if self._close is not None:
             await self._close()
 
-    async def _preflight(self, *, enforce_window=True):
+    def bind_admin_prep(self, envelope):
+        require(
+            type(envelope) is admin_prep.AdminEnvelope
+            and self._admin_prep is None
+            and envelope.matches(self.spec)
+        )
+        self._admin_prep = envelope
+
+    async def _preflight(
+        self, *, enforce_window=True, admin_stage=None, ticket=None, admin_started=None
+    ):
         spec = self.spec
         require(type(spec) is RuntimeSpec and spec.valid())
         now = utc(self.clock())
@@ -226,7 +239,8 @@ class Runtime:
                     text(
                         """
                 SELECT current_database(),current_user,session_user,
-                    to_regnamespace('publication_f6') IS NOT NULL, clock_timestamp()
+                    to_regnamespace('publication_f6') IS NOT NULL, clock_timestamp(),
+                    to_regnamespace('catruler_admin_prep') IS NOT NULL
             """
                     )
                 )
@@ -234,6 +248,17 @@ class Runtime:
             require(tuple(db[:4]) == (spec.database, spec.db_role, spec.db_role, True))
             db_now = utc(db[4])
             require(abs(db_now - now) <= timedelta(seconds=5))
+            if (
+                enforce_window
+                and len(db) > 5
+                and db[5] is True
+                and self._admin_prep is None
+            ):
+                marked = await conn.execute(
+                    text("SELECT catruler_admin_prep.is_marked_v1(:target,:due)"),
+                    dict(target=spec.target, due=spec.due),
+                )
+                require(marked.scalar_one() is False)
             row = (
                 await conn.execute(
                     text(
@@ -263,6 +288,20 @@ class Runtime:
                     True,
                 )
             )
+            if admin_stage is not None:
+                require(type(self._admin_prep) is admin_prep.AdminEnvelope)
+                if admin_stage == "prepare":
+                    require(
+                        await admin_prep.verify_on(
+                            conn, spec, self._admin_prep, ticket, started=admin_started
+                        )
+                    )
+                elif admin_stage == "send":
+                    require(
+                        await admin_prep.verify_send_on(conn, spec, self._admin_prep)
+                    )
+                else:
+                    require(False)
             end = min(proof.valid_until, spec.deadline)
             if enforce_window:
                 require(spec.prepare_at <= utc(self.clock()) < end)
@@ -290,13 +329,22 @@ class Runtime:
             spec.group,
         )
 
-    async def _prep_proof(self):
+    async def _prep_proof(self, ticket=None, *, started=None):
         require(utc(self.clock()) < self.spec.due)
-        end = min(await self._preflight(), self.spec.due)
+        if ticket is None:
+            checked = await self._preflight()
+        else:
+            checked = await self._preflight(
+                admin_stage="prepare", ticket=ticket, admin_started=started
+            )
+        end = min(checked, self.spec.due)
         require(utc(self.clock()) < end)
         return end
 
-    async def _check_prep_candidate(self):
+    async def _check_prep_candidate(self, *, initial=False):
+        if type(self._active_prep_ticket) is AdminPrepTicket:
+            end = await self._prep_proof(self._active_prep_ticket, started=not initial)
+            return min(end, self._active_prep_ticket.lease)
         end = await self._prep_proof()
         if self._active_prep_ticket is not None:
             e = self._prep_evidence_at(end)
@@ -364,6 +412,13 @@ class Runtime:
         try:
             async with asyncio.timeout(5):
                 e = await self._prep_evidence()
+                if self._admin_prep is not None:
+                    ticket = await admin_prep.claim(
+                        self.engine, self.spec, self._admin_prep, e.expires
+                    )
+                    if ticket is None:
+                        return "admin_prep_blocked", None
+                    return "prep_claimed", ticket
                 return await GenerationQueue(self.engine).claim_pending_prep(
                     self.spec, e
                 )
@@ -373,6 +428,13 @@ class Runtime:
     async def verify_prepare_claim(self, ticket):
         try:
             async with asyncio.timeout(5):
+                if self._admin_prep is not None:
+                    if type(ticket) is AdminPrepTicket:
+                        await self._prep_proof(ticket, started=False)
+                        return "prep_claim_current"
+                    return "prep_unresolved"
+                if type(ticket) is AdminPrepTicket:
+                    return "prep_unresolved"
                 e = await self._prep_evidence()
                 if await GenerationQueue(self.engine).current_pending_prep_claim(
                     self.spec, e, ticket
@@ -496,7 +558,10 @@ class Runtime:
                 return "standby"
             acquired = None
             if preparation_only:
-                await self._check_prep_candidate()
+                if type(self._active_prep_ticket) is AdminPrepTicket:
+                    await self._check_prep_candidate(initial=True)
+                else:
+                    await self._check_prep_candidate()
                 ticket = self._active_prep_ticket
                 require(ticket is not None)
                 acquired = Claim(
@@ -545,6 +610,8 @@ class Runtime:
             ).prep_once(acquired=acquired)
         if status.state not in ("ready", "accepted"):
             return "standby"
+        if status.state == "ready" and self._admin_prep is not None:
+            await self._preflight(admin_stage="send")
         candidate = None
         if self._shared_photo:
             # Until an independently authorized receipt-only ticket is proven, do
@@ -575,7 +642,15 @@ class Runtime:
         read = WallRead(
             spec.group, reader, gate, clock=lambda: int(time()), current=reader_current
         )
-        vk_queue = VKQueue(self.engine, self._evidence)
+
+        async def admin_send(conn, owner):
+            return await admin_prep.admit_send_on(conn, spec, self._admin_prep, owner)
+
+        vk_queue = (
+            VKQueue(self.engine, self._evidence)
+            if self._admin_prep is None
+            else VKQueue(self.engine, self._evidence, admin_send=admin_send)
+        )
         if status.state == "accepted":
             return await VKWorker(vk_queue, None, None, read).verify_known(
                 spec.due, spec.target
@@ -610,7 +685,10 @@ class Runtime:
             require(type(read_role) is VerifiedReadRole and reader_current())
 
         async def send_admitted():
-            await self._preflight()
+            if self._admin_prep is None:
+                await self._preflight()
+            else:
+                await self._preflight(admin_stage="send")
             require(candidate.still_current() is True and reader_current())
 
         def send_transport():

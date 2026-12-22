@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 py="${FR6_PYTHON:-python3.13}"
-if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable ]]; then
+if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable || "${1:-}" == --admin-prep-durable ]]; then
   reporter_args=()
   cohort= lane= anchor= boot=
   pod=(podman --remote=false)
@@ -151,6 +151,8 @@ if sys.argv[1] == "--gen-durable":
         "f6_tests/test_caption_body_v3.py": 30,
         "f6_tests/test_shared_response_body.py": 48,
     }
+if sys.argv[1] == "--admin-prep-durable":
+    minimum = {"f6_tests/test_admin_prep_pg.py": 16}
 if sys.argv[1] == "--runtime-durable":
     minimum = {
         "f6_tests/test_runtime_queue.py": 37,
@@ -207,6 +209,8 @@ if sys.argv[1] == "--runtime-durable":
     from f6_tests.pg_fixture_admission import RECOVERY
     print(RECOVERY.summary())
 counts = Counter(node.partition("::")[0] for node in collected)
+if sys.argv[1] == "--admin-prep-durable" and len(collected) != 16:
+    raise SystemExit("Admin prep fixture did not collect exactly 16 required cases")
 if (status or problems or len(collected) != len(set(collected))
         or set(counts) != set(minimum)
         or any(counts[path] < count for path, count in minimum.items())

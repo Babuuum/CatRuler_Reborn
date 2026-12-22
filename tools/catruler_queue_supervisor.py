@@ -20,6 +20,12 @@ from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from time import monotonic
 
+from app.publication_queue.admin_prep import AdminEnvelope, role_configuration_digest
+from app.publication_queue.admin_prep_ticket import (
+    AdminPrepTicket,
+    read_admin_prep_ticket,
+    send_admin_prep_ticket,
+)
 from app.publication_queue.caption_fallback import caption_role
 from app.publication_queue.child_protocol import (
     _MAX_TOKEN_BYTES,
@@ -72,6 +78,7 @@ _TERMINAL = frozenset(
         "save_intent_unresolved",
         "temp_observed/save_unconfirmed",
         "prep_unresolved",
+        "admin_prep_blocked",
         "free_cap_exhausted",
         "accepted_unverified",
         "billing_blocked",
@@ -544,10 +551,42 @@ def _billing_marker_absent(spec):
         return False
 
 
+def _admin_scope(spec, role_record, stack):
+    path = CONFIG / "admin-prep.json"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    envelope = AdminEnvelope.parse(read_protected_fd(open_fd(path, stack), 1024))
+    if envelope.plan != spec.plan_hash():
+        return None
+    plan = load_plan(open_fd(CONFIG / "plan.json", stack))
+    require(
+        not plan.run
+        and plan.control == spec
+        and envelope.matches(spec)
+        and envelope.configuration == role_configuration_digest(role_record)
+    )
+    return envelope
+
+
 def run_tick(spec, *, preflight=False):
     with ExitStack() as stack:
         role_record = read_json(CONFIG / "roles.json", stack)
         now = datetime.now(UTC)
+        admin = None if preflight else _admin_scope(spec, role_record, stack)
+
+        def spawn(*args, **kwargs):
+            if admin is not None and args[-1] in (
+                "prepare-preflight",
+                "prepare-claim",
+                "prepare-verify",
+                "prepare-run",
+                "run-once",
+            ):
+                kwargs["admin"] = admin
+            return _run_child(*args, **kwargs)
+
         billing = not preflight and (
             isinstance(role_record, dict)
             and "billing_evidence" in role_record
@@ -568,20 +607,25 @@ def run_tick(spec, *, preflight=False):
                 if not marker_absent:
                     # An existing marker never authorizes another claim, but a
                     # READY occurrence must still take its independent due path.
-                    status = _run_child(
-                        spec, queue_only, payload, fds, "prepare-preflight"
-                    )
+                    status = spawn(spec, queue_only, payload, fds, "prepare-preflight")
                     return "standby" if status == "standby" else "billing_blocked"
-                status = _run_child(spec, queue_only, payload, fds, "prepare-claim")
-                if type(status) is not PrepTicket:
-                    return status
+                status = spawn(spec, queue_only, payload, fds, "prepare-claim")
+                expected_ticket = PrepTicket if admin is None else AdminPrepTicket
+                if type(status) is not expected_ticket:
+                    return status if type(status) in (str,) else "prep_unresolved"
+                if admin is not None and (
+                    not status.matches_spec(spec)
+                    or (status.approval, status.settings, status.expires)
+                    != (admin.approval, admin.configuration, admin.expires)
+                ):
+                    return "prep_unresolved"
                 ticket = status
                 if (
                     ticket.owner is None
                 ):  # Claim child proved exhaustion on this PG UTC day.
                     return ticket
                 if (
-                    _run_child(
+                    spawn(
                         spec, queue_only, payload, fds, "prepare-verify", ticket=ticket
                     )
                     != "prep_claim_current"
@@ -589,6 +633,12 @@ def run_tick(spec, *, preflight=False):
                     return "prep_unresolved"
             now = datetime.now(UTC)
             if not spec.prepare_at <= now < min(spec.due, ticket.lease):
+                return "prep_unresolved"
+            if (
+                admin is not None
+                and _admin_scope(spec, read_json(CONFIG / "roles.json", stack), stack)
+                != admin
+            ):
                 return "prep_unresolved"
             if billing and not _claim_billing(spec):
                 return "billing_blocked"
@@ -601,8 +651,8 @@ def run_tick(spec, *, preflight=False):
             billing_admitted=billing,
         )
         if ticket is not None:
-            return _run_child(spec, stack, payload, fds, "prepare-run", ticket=ticket)
-        status = _run_child(
+            return spawn(spec, stack, payload, fds, "prepare-run", ticket=ticket)
+        status = spawn(
             spec, stack, payload, fds, "preflight" if preflight else "run-once"
         )
         if status != "confirmed" or preflight:
@@ -615,7 +665,7 @@ def run_tick(spec, *, preflight=False):
                 preflight=True,
                 role_record=role_record,
             )
-            proof = _run_child(spec, queue_only, payload, fds, "publication-proof")
+            proof = spawn(spec, queue_only, payload, fds, "publication-proof")
         return "confirmed" if proof == "confirmed" else "child_unresolved"
 
 
@@ -644,7 +694,7 @@ def run_expired(spec):
         )
 
 
-def _run_child(spec, stack, payload, fds, mode, *, ticket=None):
+def _run_child(spec, stack, payload, fds, mode, *, ticket=None, admin=None):
     spec_fd = _descriptor(vars(spec), stack)
     role = pwd.getpwnam(USER)
     require(role.pw_uid != 0 and role.pw_gid != 0)
@@ -686,6 +736,11 @@ def _run_child(spec, stack, payload, fds, mode, *, ticket=None):
         "--provision-fd",
         str(provision_fd),
     ]
+    if admin is not None:
+        require(type(admin) is AdminEnvelope and admin.matches(spec))
+        admin_fd = _descriptor(admin.payload(), stack)
+        argv.extend(("--admin-fd", str(admin_fd)))
+        fds = (*fds, admin_fd)
     receipt_parent = receipt_child = None
     if mode in ("prepare-claim", "prepare-verify", "prepare-run"):
         receipt_parent, receipt_child = socket.socketpair(
@@ -694,8 +749,11 @@ def _run_child(spec, stack, payload, fds, mode, *, ticket=None):
         stack.callback(receipt_parent.close)
         stack.callback(receipt_child.close)
         if mode != "prepare-claim":
-            require(type(ticket) is PrepTicket and ticket.owner is not None)
-            send_prep_ticket(receipt_parent, ticket)
+            expected = PrepTicket if admin is None else AdminPrepTicket
+            require(type(ticket) is expected and ticket.owner is not None)
+            (send_prep_ticket if admin is None else send_admin_prep_ticket)(
+                receipt_parent, ticket
+            )
         argv.extend(("--claim-fd", str(receipt_child.fileno())))
         fds = (*fds, receipt_child.fileno())
     with subprocess.Popen(
@@ -722,6 +780,10 @@ def _run_child(spec, stack, payload, fds, mode, *, ticket=None):
             ):
                 return status
             try:
+                if admin is not None:
+                    received = read_admin_prep_ticket(receipt_parent)
+                    require(status == "prep_claimed" and received.matches_spec(spec))
+                    return received
                 received = read_prep_ticket(receipt_parent)
                 require(
                     received.plan == spec.plan_hash()
