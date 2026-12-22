@@ -1,10 +1,21 @@
 import asyncio
+import socket
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from app.core.services.posters.poster import Platform, VKAdapter
+
+
+@pytest.fixture(autouse=True)
+def offline_only(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("unmocked dispatch")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", forbidden)
 
 
 @pytest.mark.parametrize(
@@ -216,3 +227,106 @@ def test_gallery_disables_env_proxy_and_does_not_follow_redirects(
         assert not result.success and result.unknown_outcome
         assert adapter._upload_photo.await_count == 4
     assert calls == ["https://api.vk.com/method/wall.post"]
+
+
+@pytest.mark.parametrize("vk_id", [False, True])
+def test_legacy_wire_and_tolerant_results(monkeypatch, vk_id):
+    from urllib.parse import parse_qsl
+
+    from app.core.services.posters.poster import PublishResult
+
+    base = "https://api.vk.ru/method/" if vk_id else "https://api.vk.com/method/"
+    params = [("access_token", "photos"), ("v", "5.199"), ("group_id", "7")]
+    upload = {"photo": "p", "server": 1, "hash": "h"}
+    recorded = []
+    replies = iter(
+        [
+            {"response": {"upload_url": "https://upload.vk.com/a"}},
+            upload,
+            {"response": [{"owner_id": 8, "id": 3, "access_key": "a-B_2"}, {}]},
+            {"response": {"post_id": 9}, "error": {"error_code": 100}},
+            {"response": {"post_id": 9}},
+        ]
+    )
+
+    def serve(request):
+        assert request.method == "POST"
+        if request.url.host == "upload.vk.com":
+            assert b'filename="image.png"' in request.content
+            assert b"image/png" in request.content
+            form = None
+        else:
+            form = parse_qsl(request.content.decode())
+        recorded.append((str(request.url), form))
+        return httpx.Response(200, json=next(replies))
+
+    async def run():
+        adapter = VKAdapter(Platform("vk", "7", "community", "photos", vk_id))
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(serve), trust_env=False
+        ) as client:
+            ref = await adapter._upload_photo(client, b"\x89PNG\r\n\x1a\nabc")
+            assert ref == "photo8_3_a-B_2"
+            result = await adapter._wall_post(client, "a b", ref, guid="a" * 32)
+            assert result == PublishResult("vk", "7", False, error="VK error 100")
+            assert await adapter._wall_post(client, "a b", None) == PublishResult(
+                "vk", "7", True, "9", "https://vk.com/wall-7_9"
+            )
+
+    asyncio.run(run())
+    wall = "https://api.vk.com/method/wall.post"
+    common = [
+        ("access_token", "community"),
+        ("v", "5.199"),
+        ("owner_id", "-7"),
+        ("from_group", "1"),
+        ("message", "a b"),
+    ]
+    assert recorded == [
+        (base + "photos.getWallUploadServer", params),
+        ("https://upload.vk.com/a", None),
+        (
+            base + "photos.saveWallPhoto",
+            params + [("photo", "p"), ("server", "1"), ("hash", "h")],
+        ),
+        (wall, common + [("attachments", "photo8_3_a-B_2"), ("guid", "a" * 32)]),
+        (wall, common),
+    ]
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_legacy_save_claim_and_rejection(allowed):
+    from app.core.services.posters.poster import VKPhotoSaveRejectedError
+
+    events = []
+
+    def claim():
+        events.append("claim")
+        return allowed
+
+    def serve(request):
+        events.append(request.url.path)
+        if request.url.path.endswith("getWallUploadServer"):
+            body = {"response": {"upload_url": "https://upload.vk.com/image"}}
+        elif request.url.path == "/image":
+            body = {"photo": "p", "server": 1, "hash": "h"}
+        else:
+            body = {"error": {"error_code": 100}}
+        return httpx.Response(200, json=body)
+
+    async def run():
+        adapter = VKAdapter(Platform("vk", "7", "community", "photos"))
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(serve), trust_env=False
+        ) as client:
+            return await adapter._upload_photo(client, b"jpg", before_save=claim)
+
+    expected = ["/method/photos.getWallUploadServer", "/image", "claim"]
+    if allowed:
+        with pytest.raises(VKPhotoSaveRejectedError) as rejection:
+            asyncio.run(run())
+        assert rejection.value.code == 100
+        expected.append("/method/photos.saveWallPhoto")
+    else:
+        assert asyncio.run(run()) is None
+    assert events == expected

@@ -151,6 +151,84 @@ class VKPhotoSaveRejectedError(Exception):
         self.code = code
 
 
+@dataclass(frozen=True, slots=True)
+class VKPhoto:
+    owner: int
+    photo_id: int
+    _access_key: str | None = field(repr=False, compare=False)
+
+    def __getstate__(self):
+        raise TypeError("VK photo rendering is process-local")
+
+    def render(self) -> str:
+        suffix = f"_{self._access_key}" if self._access_key else ""
+        return f"photo{self.owner}_{self.photo_id}{suffix}"
+
+
+@dataclass(frozen=True)
+class RetryUpload:
+    status: int | None
+
+
+def _unique_fields(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError
+    return data
+
+
+def _invalid_constant(value):
+    raise ValueError
+
+
+def _body(response, strict):
+    if strict:
+        return response.json(
+            object_pairs_hook=_unique_fields, parse_constant=_invalid_constant
+        )
+    return response.json()
+
+
+@dataclass(frozen=True)
+class VKRejection:
+    """Parsed provider error. Queue policy must still qualify the code."""
+
+    code: int
+
+
+def _payload(response, *, strict, wall=False):
+    data = _body(response, strict)
+    if strict and (not isinstance(data, dict) or len(data) != 1):
+        raise ValueError
+    if isinstance(data, dict) and "error" in data:
+        error = data["error"]
+        code = error.get("error_code") if isinstance(error, dict) else None
+        if (
+            isinstance(code, int)
+            and not isinstance(code, bool)
+            and (wall or "response" not in data)
+        ):
+            if strict and (
+                code <= 0
+                or error.keys() - {"error_code", "error_msg"}
+                or not isinstance(error.get("error_msg", ""), str)
+            ):
+                raise ValueError
+            return VKRejection(code)
+        if wall or strict:
+            raise ValueError
+    return data["response"]
+
+
+_TEMP_TRANSIENT = {404, 500, 502, 503, 504}
+
+
+async def _vk_call(client, stage, url, *, on_start, **kwargs):
+    if on_start is not None:
+        on_start(stage)
+    return await vk_http_post(client, stage, url, **kwargs)
+
+
 class VKAdapter(BaseAdapter):
     BASE = "https://api.vk.com/method/{method}"
     VERSION = "5.199"
@@ -364,13 +442,7 @@ class VKAdapter(BaseAdapter):
                 return None
             return deleted == 1
 
-    async def _upload_photo(
-        self,
-        client: httpx.AsyncClient,
-        image_bytes: bytes,
-        *,
-        before_save=None,
-    ) -> str | None:
+    def _photo_target(self):
         base = (
             "https://api.vk.ru/method/{method}"
             if self.platform.vk_id_photo_api
@@ -381,102 +453,202 @@ class VKAdapter(BaseAdapter):
             "v": self.VERSION,
             "group_id": self.platform.channel_id,
         }
+        return base, params
+
+    async def _upload_photo(
+        self,
+        client: httpx.AsyncClient,
+        image_bytes: bytes,
+        *,
+        before_save=None,
+    ) -> str | None:
+        base, params = self._photo_target()
         try:
             uploaded = await self._receive_upload(client, base, params, image_bytes)
             if uploaded is None:
                 return None
-            if uploaded["photo"] == "[]":
-                return None
-            data = {
-                **params,
-                **{key: uploaded[key] for key in ("photo", "server", "hash")},
-            }
-            if before_save is not None and not before_save():
-                return None
-            save_response = await vk_http_post(
-                client, "save", base.format(method="photos.saveWallPhoto"), data=data
+            photo = await self._save_once(
+                client, base, params, uploaded, before_save=before_save
             )
-            save_response.raise_for_status()
-            response = save_response.json()
-            error = response.get("error")
-            if (
-                isinstance(error, dict)
-                and isinstance(error.get("error_code"), int)
-                and not isinstance(error.get("error_code"), bool)
-                and "response" not in response
-            ):
+            if isinstance(photo, VKRejection):
                 if before_save is not None:
-                    raise VKPhotoSaveRejectedError(error["error_code"])
+                    raise VKPhotoSaveRejectedError(photo.code)
                 return None
-            photo = response["response"][0]
-            owner, photo_id = photo["owner_id"], photo["id"]
-            if (
-                not isinstance(owner, int)
-                or isinstance(owner, bool)
-                or owner == 0
-                or not isinstance(photo_id, int)
-                or isinstance(photo_id, bool)
-                or photo_id <= 0
-            ):
-                return None
-            access_key = photo.get("access_key")
-            if access_key:
-                if not isinstance(access_key, str) or not re.fullmatch(
-                    r"[A-Za-z0-9_-]{1,256}", access_key
-                ):
-                    return None
-                return f"photo{owner}_{photo_id}_{access_key}"
-            return f"photo{owner}_{photo_id}"
+            return photo.render() if photo else None
         except (ValueError, KeyError, TypeError, IndexError, AttributeError):
             return None
 
     async def _receive_upload(self, client, base, params, image_bytes):
         """Retry only the temporary upload, never saveWallPhoto or wall.post."""
         delays = (1, 3)
-        png = image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
-        name, mime = ("image.png", "image/png") if png else ("image.jpg", "image/jpeg")
         for attempt in range(len(delays) + 1):
-            grant = await vk_http_post(
-                client,
-                "upload_address",
-                base.format(method="photos.getWallUploadServer"),
-                data=params,
-                attempt=attempt + 1,
+            result = await self._temp_once(
+                client, base, params, image_bytes, attempt + 1
             )
-            grant.raise_for_status()
-            upload_url = grant.json()["response"]["upload_url"]
-            if not isinstance(upload_url, str) or not trusted_upload_url(upload_url):
-                return None
-            try:
-                response = await vk_http_post(
-                    client,
-                    "upload",
-                    upload_url,
-                    files={"photo": (name, image_bytes, mime)},
-                    attempt=attempt + 1,
-                )
-                response.raise_for_status()
-                return response.json()
-            except httpx.HTTPStatusError as exc:
-                status = exc.response.status_code
-                # A temporary upload URL can disappear after it is issued.
-                if status not in {404, 500, 502, 503, 504}:
-                    raise
-            except (
-                httpx.ConnectError,
-                httpx.TimeoutException,
-                httpx.RemoteProtocolError,
-            ):
-                status = None
-            except ValueError:
-                status = response.status_code
-                vk_event("upload", "malformed", http_status=status, attempt=attempt + 1)
+            if not isinstance(result, RetryUpload):
+                return result
+            status = result.status
             if attempt == len(delays):
                 vk_event("upload", "exhausted", http_status=status, attempt=attempt + 1)
                 return None
             vk_event("upload", "retry", http_status=status, attempt=attempt + 1)
             await asyncio.sleep(delays[attempt])
         return None
+
+    async def _temp_once(
+        self,
+        client,
+        base,
+        params,
+        image_bytes,
+        attempt,
+        *,
+        strict=False,
+        on_start=None,
+        used_urls=None,
+    ):
+        """One fresh grant and at most one upload. No sleeping or looping."""
+        png = image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        name, mime = ("image.png", "image/png") if png else ("image.jpg", "image/jpeg")
+        grant = await _vk_call(
+            client,
+            "upload_address",
+            base.format(method="photos.getWallUploadServer"),
+            data=params,
+            attempt=attempt,
+            on_start=on_start,
+        )
+        grant.raise_for_status()
+        grant_data = (
+            _payload(grant, strict=True) if strict else grant.json()["response"]
+        )
+        if isinstance(grant_data, VKRejection):
+            return grant_data
+        if strict and {
+            "error",
+            "response",
+            "error_code",
+            "post_id",
+            "photo",
+            "hash",
+        }.intersection(grant_data):
+            raise ValueError
+        upload_url = grant_data["upload_url"]
+        if not isinstance(upload_url, str) or not trusted_upload_url(upload_url):
+            return None
+        if used_urls is not None:
+            endpoint = httpx.URL(upload_url).copy_with(fragment=None)
+            if endpoint in used_urls:
+                return None
+            used_urls.add(endpoint)
+        try:
+            response = await _vk_call(
+                client,
+                "upload",
+                upload_url,
+                files={"photo": (name, image_bytes, mime)},
+                attempt=attempt,
+                on_start=on_start,
+            )
+            if strict and response.status_code in _TEMP_TRANSIENT:
+                # A body may contradict the status. Never replay ambiguous evidence.
+                if response.content:
+                    return None
+                return RetryUpload(response.status_code)
+            response.raise_for_status()
+            uploaded = _body(response, strict)
+            if strict and isinstance(uploaded, dict) and "error" in uploaded:
+                return _payload(response, strict=True)
+            if strict and not (
+                isinstance(uploaded, dict)
+                and uploaded.keys() == {"photo", "server", "hash"}
+                and isinstance(uploaded.get("photo"), str)
+                and uploaded["photo"].strip() not in ("", "[]")
+                and isinstance(uploaded.get("hash"), str)
+                and uploaded["hash"].strip()
+                and type(uploaded.get("server")) in (int,)
+                and uploaded["server"] > 0
+            ):
+                return None
+            return uploaded
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            # A temporary upload URL can disappear after it is issued.
+            if strict or status not in _TEMP_TRANSIENT:
+                raise
+        except (
+            httpx.ConnectError,
+            httpx.TimeoutException,
+            httpx.RemoteProtocolError,
+        ):
+            if strict:
+                raise
+            status = None
+        except ValueError:
+            if strict:
+                raise
+            status = response.status_code
+            vk_event("upload", "malformed", http_status=status, attempt=attempt)
+        return RetryUpload(status)
+
+    async def _save_once(
+        self,
+        client,
+        base,
+        params,
+        uploaded,
+        *,
+        before_save=None,
+        strict=False,
+        on_start=None,
+    ) -> VKPhoto | VKRejection | None:
+        if uploaded["photo"] == "[]":
+            return None
+        data = {
+            **params,
+            **{key: uploaded[key] for key in ("photo", "server", "hash")},
+        }
+        if before_save is not None and not before_save():
+            return None
+        response = await _vk_call(
+            client,
+            "save",
+            base.format(method="photos.saveWallPhoto"),
+            data=data,
+            on_start=on_start,
+        )
+        response.raise_for_status()
+        items = _payload(response, strict=strict)
+        if isinstance(items, VKRejection):
+            return items
+        if strict and (not isinstance(items, list) or len(items) != 1):
+            raise ValueError
+        photo = items[0]
+        owner, photo_id = photo["owner_id"], photo["id"]
+        if (
+            not isinstance(owner, int)
+            or isinstance(owner, bool)
+            or owner == 0
+            or not isinstance(photo_id, int)
+            or isinstance(photo_id, bool)
+            or photo_id <= 0
+        ):
+            return None
+        access_key = photo.get("access_key")
+        if access_key or (strict and "access_key" in photo):
+            if not isinstance(access_key, str) or not re.fullmatch(
+                r"[A-Za-z0-9_-]{1,256}", access_key
+            ):
+                return None
+        if strict and {
+            "error",
+            "response",
+            "error_code",
+            "post_id",
+            "photo_id",
+        }.intersection(photo):
+            raise ValueError
+        return VKPhoto(owner, photo_id, access_key or None)
 
     @staticmethod
     def _vk_error(data: dict) -> str:
@@ -488,14 +660,9 @@ class VKAdapter(BaseAdapter):
             else "VK rejected publication"
         )
 
-    async def _wall_post(
-        self,
-        client: httpx.AsyncClient,
-        text: str,
-        attachment: str | None,
-        *,
-        guid: str | None = None,
-    ) -> PublishResult:
+    async def _wall_once(
+        self, client, text, attachment, *, guid=None, strict=False, on_start=None
+    ) -> int | VKRejection | None:
         params = self._params(
             owner_id=f"-{self.platform.channel_id}",
             from_group=1,
@@ -506,31 +673,48 @@ class VKAdapter(BaseAdapter):
         if guid:
             params["guid"] = guid
 
-        response = await vk_http_post(
-            client, "wall", self.BASE.format(method="wall.post"), data=params
+        response = await _vk_call(
+            client,
+            "wall",
+            self.BASE.format(method="wall.post"),
+            data=params,
+            on_start=on_start,
         )
         response.raise_for_status()
         try:
-            data = response.json()
-            if isinstance(data, dict) and "error" in data:
-                error = data["error"]
-                if (
-                    isinstance(error, dict)
-                    and isinstance(error.get("error_code"), int)
-                    and not isinstance(error["error_code"], bool)
-                ):
-                    return PublishResult(
-                        platform="vk",
-                        channel_id=self.platform.channel_id,
-                        success=False,
-                        error=self._vk_error(data),
-                    )
+            payload = _payload(response, strict=strict, wall=True)
+            if isinstance(payload, VKRejection):
+                return payload
+            if strict and payload.keys() - {"post_id", "owner_id"}:
                 raise ValueError
-            value = data["response"]["post_id"]
+            if (
+                strict
+                and "owner_id" in payload
+                and (
+                    type(payload["owner_id"]) not in (int,)
+                    or payload["owner_id"] != -int(self.platform.channel_id)
+                )
+            ):
+                raise ValueError
+            value = payload["post_id"]
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError
-            post_id = str(value)
+            return value
         except (ValueError, KeyError, TypeError):
+            return None
+
+    async def _wall_post(
+        self,
+        client: httpx.AsyncClient,
+        text: str,
+        attachment: str | None,
+        *,
+        guid: str | None = None,
+    ) -> PublishResult:
+        value = await self._wall_once(client, text, attachment, guid=guid)
+        if isinstance(value, VKRejection):
+            return self._failed(self._vk_error({"error": {"error_code": value.code}}))
+        if value is None:
             return PublishResult(
                 platform="vk",
                 channel_id=self.platform.channel_id,
@@ -538,6 +722,7 @@ class VKAdapter(BaseAdapter):
                 unknown_outcome=True,
                 error="VK publication outcome is unknown: invalid response",
             )
+        post_id = str(value)
         return PublishResult(
             platform="vk",
             channel_id=self.platform.channel_id,
