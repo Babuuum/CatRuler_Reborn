@@ -59,3 +59,58 @@ the schema existing.
 
 Verification: `bash offline_tests/run_publication_f6_pg.sh --modelscope-durable`
 uses a cached fresh rootless PG16; tests never contact provider infrastructure.
+
+### Private ranked image profile (off by default)
+
+The trusted queue may explicitly supply a sealed `Dispatch` and an enabled
+`RankedModelScope` to `PostGenerator.generate_ranked_images`. Public model
+strings and the normal image/text generator do not select it. Deploy
+`deploy/modelscope-durable/ranked.sql` as an additive migration after the
+existing schema; it grants no access. There is no production profile wiring,
+lease issuance, role grant, queue timing change, or publication authorization.
+The trusted scheduler seals an operation plus the 12 exact assignments
+(frame 0–3, rank 0–2) before invocation, with the original prompt bytes,
+account, hold window, owner, epoch and deadline bound; no new assignments are
+created by workers. Existing single-model jobs are not retroactively enrolled.
+
+The immutable order is `Qwen/Qwen-Image`, `Qwen/Qwen-Image-2.1-Turbo`, then
+`Tongyi-MAI/Z-Image-Turbo`. Admission requires current private rights and a
+verified zero-charge hard stop at each phase, plus the same account→model
+durable budget debit for each attempted rank. Only a recorded no-wire denial,
+an independently authoritative exact known-task failure, or a definitively invalid
+or duplicate complete artifact allows the next rank. A terminal failure attestation
+is implemented only for exact synthetic `MockTransport` fixtures; real ModelScope
+`FAILED` has no verified terminal proof contract and remains unresolved. Every
+status must identify the exact task and model without ambiguous or contradictory
+fields. Ranked status and downloads require HTTP 200, one supported explicit
+Content-Length matching the full body and no range or ambiguous framing. A
+partial response, truncation or unsupported framing is unresolved, never an
+invalid-artifact entitlement to another submission. Unknown/late responses are
+never a fallback signal.
+Known accepted task status is read-only recovery, never a repeated POST.
+Exactly four ordered, distinct decoded pixel identities are needed before
+the generator returns a ready bundle. Invalid PNG/JPEG/WebP, multiframe and
+over-limit bytes are rejected; only synthetic explicitly supplied fixture
+placeholder digests are filtered, not subjective content. CDN is fixed to
+the approved HTTPS origin, with no proxy, redirects or bearer there.
+
+Earlier private baseline: 31/32 images downloaded; one Qwen Image 2.1 Turbo
+job returned FAILED. Ideogram is excluded by owner preference, not an
+objective quality verdict. No success on the public wall is asserted. Qwen's
+observed 26–424 s is incompatible with a 120 s total preparation budget;
+actual production activation needs an independently approved horizon,
+current egress evidence, rights and free-only hard stop. Rollback disables
+the profile and leaves rank, job, hold and winner evidence intact.
+
+Ranked production submission is also blocked before any POST: there is no
+verified authoritative ModelScope async submit-ACK contract yet. Neither the
+[first-party API overview](https://www.modelscope.ai/docs/model-service/API-Inference/intro)
+nor model cards were available as readable documentation proving complete ACK
+framing, exact payload binding and terminal guarantees; examples alone are not
+a contract. The exact offline ACK attestation is allowed only with an explicit
+test flag and the exact in-memory HTTPX MockTransport. It expects HTTP 200,
+complete framing and a canonical JSON response bound to the exact model and
+request digest. An ambiguous ACK leaves the charged attempt in dispatching
+state with no accepted task and authorizes neither a GET nor another POST.
+Actual ranked traffic requires a separate reviewed real-contract admission seam;
+turning the private profile on does not enable real submission.

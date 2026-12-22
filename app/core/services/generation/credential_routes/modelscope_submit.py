@@ -15,6 +15,7 @@ from .modelscope_resume import (
     _TASK_ID,
     SUBMIT_API_CONTRACT,
     RecordedTask,
+    _bounded_body,
     _unique_pairs,
     resume_known_task,
 )
@@ -84,8 +85,10 @@ class DurableSubmitStore:
 
     async def _account(self, conn, values):
         return (
-            await conn.execute(
-                text("""
+            (
+                await conn.execute(
+                    text(
+                        """
             SELECT account FROM modelscope_durable.account_budget b
             WHERE account=:account AND window_id=:window_id
               AND starts_at<=clock_timestamp() AND ends_at>clock_timestamp() AND :deadline<=ends_at
@@ -95,15 +98,20 @@ class DurableSubmitStore:
                    AND other.starts_at<b.ends_at AND other.ends_at>b.starts_at
               )
             FOR UPDATE
-        """),
-                values,
-            )
-        ).scalar_one_or_none() is not None
+        """
+                    ),
+                    values,
+                )
+            ).scalar_one_or_none()
+            is not None
+        )
 
     async def _assignment(self, conn, values):
         return (
-            await conn.execute(
-                text("""
+            (
+                await conn.execute(
+                    text(
+                        """
             SELECT a.operation
             FROM modelscope_durable.assignment a
             JOIN modelscope_durable.budget b USING (account, model, window_id)
@@ -121,46 +129,91 @@ class DurableSubmitStore:
                    AND other.ends_at>b.starts_at
               )
             FOR UPDATE OF a,b
-        """),
-                values,
-            )
-        ).scalar_one_or_none() is not None
+        """
+                    ),
+                    values,
+                )
+            ).scalar_one_or_none()
+            is not None
+        )
 
-    async def reserve(self, d, account, model, digest):
+    async def _profile(self, conn, v, ranked):
+        available = (
+            await conn.execute(
+                text(
+                    "SELECT to_regclass('modelscope_durable.ranked_operation') IS NOT NULL"
+                )
+            )
+        ).scalar_one()
+        if not available:
+            return not ranked
+        active = (
+            await conn.execute(
+                text(
+                    """
+            SELECT EXISTS(
+                SELECT 1 FROM modelscope_durable.ranked_operation o
+                WHERE o.operation=:operation
+            ), EXISTS(
+                SELECT 1 FROM modelscope_durable.ranked_operation o
+                JOIN modelscope_durable.ranked_step s USING (operation)
+                WHERE o.operation=:operation AND s.item=:item AND s.state='started'
+                  AND o.owner=:owner AND o.epoch=:epoch AND o.account=:account
+                  AND o.window_id=:window_id AND o.deadline=:deadline
+                  AND o.deadline>clock_timestamp()
+            )
+        """
+                ),
+                v,
+            )
+        ).one()
+        return active == (True, True) if ranked else active[0] is False
+
+    async def reserve(self, d, account, model, digest, *, ranked=False):
         v = self._values(d, account, model, digest)
         ticket = uuid4()
         async with self.engine.begin() as conn:
             # Every sender locks the shared account before the model or slot.
-            if not await self._account(conn, v) or not await self._assignment(conn, v):
+            if (
+                not await self._account(conn, v)
+                or not await self._assignment(conn, v)
+                or not await self._profile(conn, v, ranked)
+            ):
                 return None
             result = await conn.execute(
-                text("""
+                text(
+                    """
                 INSERT INTO modelscope_durable.job(operation,item,ticket,state,account)
                 VALUES (:operation,:item,:ticket,'reserved',:account)
                 ON CONFLICT (operation,item) DO NOTHING RETURNING ticket
-            """),
+            """
+                ),
                 dict(v, ticket=ticket),
             )
             if result.scalar_one_or_none() is None:
                 return None
             account_charge = await conn.execute(
-                text("""
+                text(
+                    """
                 UPDATE modelscope_durable.account_budget SET held=held+1
                 WHERE account=:account AND window_id=:window_id
                   AND held<capacity AND ends_at>clock_timestamp()
                 RETURNING held
-            """),
+            """
+                ),
                 v,
             )
             if account_charge.scalar_one_or_none() is None:
                 raise _BudgetDeniedError
             updated = await conn.execute(
-                text("""
+                text(
+                    """
                 UPDATE modelscope_durable.budget SET held=held+1
                 WHERE account=:account AND model=:model AND window_id=:window_id
                   AND held<capacity AND ends_at>clock_timestamp()
                 RETURNING held
-            """),
+            """
+                ),
                 v,
             )
             if updated.scalar_one_or_none() is None:
@@ -168,19 +221,25 @@ class DurableSubmitStore:
         # Winning receipt exists in memory only after an acknowledged commit.
         return ticket
 
-    async def handoff(self, d, account, model, digest, ticket):
+    async def handoff(self, d, account, model, digest, ticket, *, ranked=False):
         v = self._values(d, account, model, digest)
         async with self.engine.begin() as conn:
             # Every sender locks the shared account before the model or slot.
-            if not await self._account(conn, v) or not await self._assignment(conn, v):
+            if (
+                not await self._account(conn, v)
+                or not await self._assignment(conn, v)
+                or not await self._profile(conn, v, ranked)
+            ):
                 return False
             result = await conn.execute(
-                text("""
+                text(
+                    """
                 UPDATE modelscope_durable.job SET state='dispatching'
                 WHERE operation=:operation AND item=:item AND ticket=:ticket
                   AND state='reserved' AND account=:account
                 RETURNING ticket
-            """),
+            """
+                ),
                 dict(v, ticket=ticket),
             )
             accepted = result.scalar_one_or_none() is not None
@@ -189,12 +248,14 @@ class DurableSubmitStore:
     async def receipt(self, d, account, ticket, task_id):
         async with self.engine.begin() as conn:
             result = await conn.execute(
-                text("""
+                text(
+                    """
                 UPDATE modelscope_durable.job SET state='accepted', task_id=:task_id
                 WHERE operation=:operation AND item=:item AND ticket=:ticket
                   AND account=:account AND state='dispatching'
                 RETURNING ticket
-            """),
+            """
+                ),
                 dict(
                     operation=d.operation,
                     item=d.item,
@@ -211,20 +272,24 @@ class DurableSubmitStore:
         async with self.engine.begin() as conn:
             return (
                 await conn.execute(
-                    text("""
+                    text(
+                        """
                 SELECT j.task_id FROM modelscope_durable.job j
                 JOIN modelscope_durable.assignment a USING (operation, item)
                 WHERE a.operation=:operation AND a.item=:item AND a.account=:account
                   AND a.model=:model AND a.payload_sha=:payload_sha
                   AND a.owner=:owner AND a.epoch=:epoch AND a.deadline=:deadline
                   AND a.window_id=:window_id AND j.account=a.account AND j.state='accepted'
-            """),
+            """
+                    ),
                     v,
                 )
             ).scalar_one_or_none()
 
 
-async def _submit_wire(body, bearer, transport):
+async def _submit_wire(body, bearer, transport, *, fixture_ack=None):
+    if fixture_ack is not None and type(transport) is not httpx.MockTransport:
+        return None
     try:
         async with asyncio.timeout(35):
             async with (
@@ -252,12 +317,23 @@ async def _submit_wire(body, bearer, transport):
                     != "identity"
                 ):
                     return None
-                raw = bytearray()
-                async for chunk in response.aiter_raw(chunk_size=16384):
-                    if len(raw) + len(chunk) > MAX_RESPONSE:
+                raw = await _bounded_body(
+                    response, MAX_RESPONSE, exact_full_response=fixture_ack is not None
+                )
+                ack = json.loads(raw, object_pairs_hook=_unique_pairs)
+                if fixture_ack is not None:
+                    model, digest = fixture_ack
+                    if (
+                        type(ack) not in (dict,)
+                        or ack.keys() != {"task_id", "model", "request_sha", "ack_code"}
+                        or ack.get("model") != model
+                        or ack.get("request_sha") != digest
+                        or ack.get("ack_code") != "fixture_accepted_exact_request"
+                        or response.headers.get_list("content-type")
+                        != ["application/json"]
+                    ):
                         return None
-                    raw.extend(chunk)
-                task = json.loads(raw, object_pairs_hook=_unique_pairs)["task_id"]
+                task = ack["task_id"]
                 return (
                     task if type(task) in (str,) and _TASK_ID.fullmatch(task) else None
                 )
@@ -276,33 +352,67 @@ async def submit_once(
     audience="private",
     transport_factory=None,
     clock=lambda: datetime.now(UTC),
+    _ranked=False,
+    _fixture_ack_contract=False,
 ):
     """No automatic POST retry on any unknown/denied phase, including DB ACK loss."""
+    # No approved authoritative real ACK contract; do not make a ranked POST.
+    if _ranked is True and (
+        _fixture_ack_contract is not True or transport_factory is None
+    ):
+        raise CredentialRouteError("generation_not_authorized")
     route = _route("modelscope", model, account, policy, audience, "submit")
     if type(store) is not DurableSubmitStore:
         raise CredentialRouteError("durable_submit_unavailable")
     if type(dispatch) is not Dispatch or not dispatch.valid():
         raise CredentialRouteError("generation_not_authorized")
     body, digest = bound_payload(model, prompt)
-    bearer = _credential(account.key, "invalid_api_token")
+    bearer = None if _ranked is True else _credential(account.key, "invalid_api_token")
     try:
+        # Validate the selected transport before charging even a fixture budget.
+        ranked_transport = transport_factory() if _ranked is True else None
+        if _ranked is True and type(ranked_transport) is not httpx.MockTransport:
+            return "reconcile_only"
+        if _ranked is True:
+            bearer = _credential(account.key, "invalid_api_token")
         if clock() >= dispatch.deadline:
             return "not_admitted"
-        ticket = await store.reserve(dispatch, account.identity, model, digest)
+        if _ranked is True:
+            ticket = await store.reserve(
+                dispatch, account.identity, model, digest, ranked=True
+            )
+        else:
+            ticket = await store.reserve(dispatch, account.identity, model, digest)
         if ticket is None:
             return "not_admitted"
         policy.require(account, route, "handoff", audience)
-        if not await store.handoff(dispatch, account.identity, model, digest, ticket):
+        handoff = (
+            await store.handoff(
+                dispatch, account.identity, model, digest, ticket, ranked=True
+            )
+            if _ranked is True
+            else await store.handoff(dispatch, account.identity, model, digest, ticket)
+        )
+        if not handoff:
             return "reconcile_only"
         policy.require(account, route, "wire", audience)
         if clock() >= dispatch.deadline:
             return "reconcile_only"
         transport = (
-            transport_factory()
-            if transport_factory
-            else httpx.AsyncHTTPTransport(retries=0, trust_env=False, verify=True)
+            ranked_transport
+            if _ranked is True
+            else (
+                transport_factory()
+                if transport_factory
+                else httpx.AsyncHTTPTransport(retries=0, trust_env=False, verify=True)
+            )
         )
-        task = await _submit_wire(body, bearer, transport)
+        task = await _submit_wire(
+            body,
+            bearer,
+            transport,
+            fixture_ack=(model, digest) if _ranked is True else None,
+        )
         if task is None or not await store.receipt(
             dispatch, account.identity, ticket, task
         ):

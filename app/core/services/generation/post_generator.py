@@ -15,6 +15,14 @@ from app.core.generation_models import (
     DEFAULT_TEXT_MODEL_KEY,
 )
 from app.core.services.generation.credential_routes import text as credential_text
+from app.core.services.generation.credential_routes.modelscope_ranked import (
+    PROFILE as RANKED_IMAGE_PROFILE,
+)
+from app.core.services.generation.credential_routes.modelscope_ranked import (
+    RankedModelScope,
+    RankedResult,
+)
+from app.core.services.generation.credential_routes.modelscope_submit import Dispatch
 from app.core.services.generation.free_only import FreeOnlyGuard, FreeStatus
 from app.core.services.generation.provider_foundation.adapters import (
     Credentials,
@@ -492,6 +500,18 @@ class PostGenerator:
             )
 
         return image_bytes, image_config.provider
+
+    async def generate_ranked_images(
+        self,
+        prompt: str,
+        *,
+        dispatch: Dispatch,
+        provider: RankedModelScope,
+    ) -> RankedResult:
+        """Internal queue-only alternative; never mutates the selected default image route."""
+        if type(provider) is not RankedModelScope:
+            raise credential_text.CredentialRouteError("generation_not_authorized")
+        return await provider.generate(prompt, dispatch, profile=RANKED_IMAGE_PROFILE)
 
     def registered_models(self):
         for image, registry in (

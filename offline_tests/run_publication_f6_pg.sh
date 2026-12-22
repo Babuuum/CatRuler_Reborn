@@ -83,7 +83,10 @@ if sys.argv[1] == "--runtime-durable":
         "f6_tests/test_photo_broker_integration.py": 6,
     }
 if sys.argv[1] == "--modelscope-durable":
-    minimum = {"f6_tests/test_modelscope_durable.py": 12}
+    minimum = {
+        "f6_tests/test_modelscope_durable.py": 12,
+        "f6_tests/test_modelscope_ranked_durable.py": 44,
+    }
 collected, reports, problems = [], defaultdict(list), []
 
 

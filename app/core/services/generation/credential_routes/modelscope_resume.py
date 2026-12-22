@@ -1,6 +1,7 @@
 """ModelScope read-only resume for a previously recorded authoritative task."""
 
 import asyncio
+import hashlib
 import json
 import re
 import warnings
@@ -31,7 +32,34 @@ class RecordedTask:
     task_id: str
 
 
-async def _get(url, transport, headers, limit):
+async def _bounded_body(response, limit, *, exact_full_response=False):
+    length = None
+    if exact_full_response:
+        lengths = response.headers.get_list("content-length")
+        if (
+            response.status_code != 200
+            or "content-range" in response.headers
+            or "transfer-encoding" in response.headers
+            or len(lengths) != 1
+            or not re.fullmatch(r"[1-9][0-9]{0,8}", lengths[0])
+        ):
+            raise CredentialRouteError("unverified_full_transfer")
+        length = int(lengths[0])
+        if length > limit:
+            raise CredentialRouteError("response_too_large")
+    body = bytearray()
+    async for chunk in response.aiter_raw(chunk_size=16384):
+        if len(body) + len(chunk) > limit:
+            raise CredentialRouteError("response_too_large")
+        body.extend(chunk)
+        if length is not None and len(body) > length:
+            raise CredentialRouteError("unverified_full_transfer")
+    if length is not None and len(body) != length:
+        raise CredentialRouteError("unverified_full_transfer")
+    return bytes(body)
+
+
+async def _get(url, transport, headers, limit, *, exact_full_response=False):
     try:
         async with (
             httpx.AsyncClient(
@@ -53,14 +81,13 @@ async def _get(url, transport, headers, limit):
                 != "identity"
             ):
                 raise CredentialRouteError("unexpected_content_encoding")
-            body = bytearray()
-            async for chunk in response.aiter_raw(chunk_size=16384):
-                if len(body) + len(chunk) > limit:
-                    raise CredentialRouteError("response_too_large")
-                body.extend(chunk)
-            return bytes(body), response.headers.get("content-type", "").split(";", 1)[
-                0
-            ].lower()
+            body = await _bounded_body(
+                response, limit, exact_full_response=exact_full_response
+            )
+            return (
+                body,
+                response.headers.get("content-type", "").split(";", 1)[0].lower(),
+            )
     except CredentialRouteError:
         raise
     except Exception:
@@ -102,12 +129,12 @@ def _download_url(value, allowed_hosts):
     raise CredentialRouteError("unapproved_image_url")
 
 
-def _image_matches(data, media):
+def _decoded_image(data, media, *, digest=False):
     expected = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}.get(
         media
     )
     if expected is None or ImageFile.LOAD_TRUNCATED_IMAGES:
-        return False
+        return None
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -121,14 +148,25 @@ def _image_matches(data, media):
                         or w * h > 4_000_000
                         or getattr(image, "n_frames", 1) != 1
                     ):
-                        return False
+                        return None
                     if verify:
                         image.verify()
                     else:
                         image.load()
+                        if digest:
+                            with image.convert("RGBA") as pixels:
+                                return hashlib.sha256(
+                                    w.to_bytes(4, "big")
+                                    + h.to_bytes(4, "big")
+                                    + pixels.tobytes()
+                                ).hexdigest()
         return True
     except Exception:
-        return False
+        return None
+
+
+def _image_matches(data, media):
+    return _decoded_image(data, media) is True
 
 
 async def resume_known_task(
