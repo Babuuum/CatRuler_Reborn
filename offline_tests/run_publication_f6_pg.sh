@@ -2,13 +2,30 @@
 # Run only disposable synthetic FR6 tests. Never accepts an external DB URL.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+diag_reporter=
+diag_label=
+diag_scope=
+diag_seed=
+if [[ "${1:-}" == --runtime-durable && "${2:-}" == --diagnostic ]]; then
+  [[ $# == 4 && ( "$3" == parent || "$3" == B ) ]]
+  [[ "$4" == target || ( "$3" == B && "$4" == full ) ]]
+  diag_reporter="$PWD/offline_tests/f6_runtime_ci_reporter.py"
+  diag_label="$3"
+  diag_scope="$4"
+  diag_seed=0
+  cd -- "${FR6_DIAG_SOURCE:?}"
+fi
 py="${FR6_PYTHON:-python3.13}"
 if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable ]]; then
-  [[ $# == 1 ]]
+  [[ $# == 1 || -n "$diag_scope" ]]
   pod=(podman --remote=false)
   test "$("${pod[@]}" info --format '{{.Host.Security.Rootless}}')" = true
   image=$("${pod[@]}" image inspect docker.io/library/postgres:16-alpine --format '{{.Id}}')
   [[ "$image" =~ ^(sha256:)?[0-9a-f]{64}$ ]]
+  if [[ -n "$diag_scope" ]]; then
+    [[ "${image#sha256:}" == "${FR6_DIAG_IMAGE:?}" ]]
+    [[ "$("${pod[@]}" image inspect "$image" --format '{{.Digest}}')" == "${FR6_DIAG_DIGEST:?}" ]]
+  fi
   work=$(mktemp -d)
   cleanup_vk() {
     rc=$?
@@ -39,6 +56,10 @@ if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --run
     "$image" >/dev/null
   cid=$(<"$work/cid")
   [[ "$cid" =~ ^[0-9a-f]{64}$ ]]
+  if [[ -n "$diag_scope" ]]; then
+    [[ "$("${pod[@]}" container inspect "$cid" --format '{{.Image}}')" =~ ^(sha256:)?$FR6_DIAG_IMAGE$ ]]
+    printf 'F6_DIAG_V2 pg image=%s cid=%s\n' "$FR6_DIAG_IMAGE" "$cid"
+  fi
   ready=false
   for ((n=0; n<30; n++)); do
     if timeout --kill-after=1 2 "${pod[@]}" exec "$cid" pg_isready -q -h 127.0.0.1 -U vk_owner -d vk_test; then
@@ -54,11 +75,30 @@ if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --run
   [[ "$binding" =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]]
   port=${BASH_REMATCH[1]}
   (( port >= 1024 && port <= 65535 ))
-  env -i HOME="$work" PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
+  diag_env=()
+  diag_argv=()
+  if [[ -n "$diag_scope" ]]; then
+    diag_env=(PYTHONHASHSEED="$diag_seed")
+    diag_argv=("$diag_reporter" "$diag_label" "$diag_scope")
+  fi
+  env -i "${diag_env[@]}" HOME="$work" PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD" VK_FIXTURE_PORT="$port" \
-    VK_FIXTURE_PASSWORD="$pass" VK_FIXTURE_MARKER="$marker" "$py" -B - "$1" <<'PYTEST'
+    VK_FIXTURE_PASSWORD="$pass" VK_FIXTURE_MARKER="$marker" "$py" -B - "$1" "${diag_argv[@]}" <<'PYTEST'
 from collections import Counter, defaultdict
+import importlib.util
+from pathlib import Path
 import sys
+
+mode, *diagnostic_args = sys.argv[1:]
+diag_scope = ""
+diagnostic = output = None
+if diagnostic_args:
+    diag_reporter, diag_label, diag_scope = diagnostic_args
+    loader = importlib.util.spec_from_file_location("f6_runtime_ci_reporter", diag_reporter)
+    diagnostic = importlib.util.module_from_spec(loader)
+    loader.loader.exec_module(diagnostic)
+    output = diagnostic.seal_output()
+    diagnostic.source_identity(Path.cwd(), diag_label)
 import pytest
 
 minimum = {
@@ -67,7 +107,7 @@ minimum = {
     "tests/test_vk_upload_retry.py": 1,
     "offline_tests/test_vk_gallery_once.py": 1,
 }
-if sys.argv[1] == "--gen-durable":
+if mode == "--gen-durable":
     minimum = {
         "f6_tests/test_generation_adapter.py": 18,
         "f6_tests/test_generation_pg.py": 10,
@@ -76,7 +116,7 @@ if sys.argv[1] == "--gen-durable":
         "f6_tests/test_caption_body_v3.py": 30,
         "f6_tests/test_shared_response_body.py": 48,
     }
-if sys.argv[1] == "--runtime-durable":
+if mode == "--runtime-durable":
     minimum = {
         "f6_tests/test_runtime_queue.py": 37,
         "f6_tests/test_prepare_claim.py": 26,
@@ -108,17 +148,37 @@ def pytest_runtest_logreport(report):
         problems.append(report.nodeid)
 
 
-status = pytest.main([
+if diag_scope == "target":
+    minimum = {diagnostic.FIXTURE: 1}
+args = [
     "-q", "--tb=no", "-c", "/dev/null", "--rootdir=.",
     "--noconftest", "-p", "no:cacheprovider", "-p", "pytest_asyncio.plugin",
-    "-o", "xfail_strict=true", *minimum,
-], plugins=[sys.modules[__name__]])
+    "-o", "xfail_strict=true",
+    *([diagnostic.FOCAL] if diag_scope == "target" else minimum),
+]
+plugins = [sys.modules[__name__]]
+if diagnostic:
+    status, identified = diagnostic.run(args, plugins, output, Path.cwd())
+else:
+    status = pytest.main(args, plugins=plugins)
 counts = Counter(node.partition("::")[0] for node in collected)
-if (status or problems or len(collected) != len(set(collected))
+failed = (status or problems or len(collected) != len(set(collected))
         or set(counts) != set(minimum)
         or any(counts[path] < count for path, count in minimum.items())
         or set(reports) != set(collected)
-        or any(phases != ["setup", "call", "teardown"] for phases in reports.values())):
+        or any(phases != ["setup", "call", "teardown"] for phases in reports.values()))
+if diagnostic:
+    required = 1 if diag_scope == "target" else 284
+    scope_ok = (collected == [diagnostic.FOCAL] if diag_scope == "target"
+                else len(collected) == required)
+    passed = not failed and identified and scope_ok
+    rc = int(status) or int(not passed)
+    count = len(collected) if len(collected) in (0, 1, 284) else 0
+    census = "pass" if passed else "fail"
+    identity = "ok" if identified else "unknown"
+    diagnostic.emit(output, f"final pytest_rc={int(status)} shell_rc={rc} census={census} count={count} identity={identity}")
+    raise SystemExit(rc)
+if failed:
     raise SystemExit("Durable VK fixture did not run all required tests as ordinary passes")
 print("Durable VK ordinary pass census:", dict(sorted(counts.items())))
 PYTEST
