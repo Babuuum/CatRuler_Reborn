@@ -112,7 +112,7 @@ def _functions():
             ("synthetic_proof", "synthetic"),
         ),
         ([("t_check", 361)], ("synthetic_recovery_assertion", "synthetic")),
-        ([("scenario", 188)], ("schema_setup", "unknown")),
+        ([("scenario", 188)], ("schema_setup_unresolved", "unknown")),
         ([("scenario", 210), ("verify", 154)], ("schema_cleanup_identity", "unknown")),
         ([("q_check", 382)], ("worker_status", "unknown")),
         ([("q_check", 390)], ("diagnostic_query_or_cardinality", "unknown")),
@@ -345,3 +345,222 @@ def test_owned_synthetic_leaf_and_cause_type_are_observed_with_native_pytest(tmp
     assert b"prior1_type=asyncpg_gone_08003" in result.stdout
     assert b"prior1_scope=unknown" in result.stdout
     assert b"PRIVATE" not in result.stdout + result.stderr
+
+
+def _schema_owners():
+    from types import SimpleNamespace
+
+    from f6_tests import (
+        test_generation_pg,
+        test_generation_quarantine,
+        test_pg_fixture_admission,
+    )
+
+    # Import verified helper graph just as collection does; never invoke its PG
+    # fixtures. The offline test runner denies sockets in its namespace.
+    assert test_generation_pg.scenario is test_generation_quarantine.scenario
+    items = [
+        SimpleNamespace(
+            nodeid=f"{reporter.Q}::{reporter.QN}[synthetic]",
+            module=test_generation_quarantine,
+        ),
+        SimpleNamespace(
+            nodeid=f"{reporter.T}::{reporter.TN}[synthetic]",
+            module=test_pg_fixture_admission,
+        ),
+    ]
+    root = Path(__file__).resolve().parents[1]
+    return reporter.graph(root, items)
+
+
+@pytest.mark.parametrize(
+    ("fault", "result", "prior"),
+    (
+        ("context", ("pair_context_unresolved", "unknown"), ("none", "none")),
+        ("enter", ("pair_enter", "attribute"), ("none", "none")),
+        (
+            "raw",
+            ("schema_raw_checkout", "asyncpg_connection_failure"),
+            ("none", "none"),
+        ),
+        ("path", ("schema_setup_unresolved", "permission"), ("none", "none")),
+        ("read", ("schema_file_read", "permission"), ("none", "none")),
+        ("ddl", ("schema_ddl_execute", "asyncpg_duplicate_schema"), ("none", "none")),
+        ("exit", ("pair_exit", "asyncpg_interface"), ("none", "none")),
+        (
+            "dual",
+            ("pair_exit", "asyncpg_interface"),
+            ("schema_ddl_execute", "asyncpg_duplicate_schema"),
+        ),
+    ),
+)
+def test_real_anchored_scenario_native_schema_failure_sites(
+    fault, result, prior, monkeypatch
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    from asyncpg import exceptions as pg
+
+    from f6_tests import test_vk_durable as fixture
+    from f6_tests.pg_fixture_admission import Pair
+
+    owners = _schema_owners()
+    canary = "PRIVATE-schema-canary"
+    seen = []
+
+    class StubStack:
+        async def __aexit__(self, _kind, _value, _trace):
+            if fault in ("exit", "dual"):
+                raise pg.InterfaceError(canary)
+            return False
+
+    class Raw:
+        async def execute(self, schema):
+            assert "publication_f6" in schema
+            seen.append("ddl")
+            if fault in ("ddl", "dual"):
+                raise pg.DuplicateSchemaError(canary)
+
+    class Writer:
+        async def get_raw_connection(self):
+            seen.append("raw")
+            if fault == "raw":
+                raise pg.ConnectionFailureError(canary)
+            return SimpleNamespace(driver_connection=Raw())
+
+    class FailingPath:
+        @property
+        def parents(self):
+            return [self, self]
+
+        def __truediv__(self, name):
+            assert name == "app/publication_queue/schema.sql"
+            return self
+
+        def read_text(self):
+            seen.append("read")
+            raise PermissionError(canary)
+
+    def fake_path(_name):
+        if fault == "path":
+            raise PermissionError(canary)
+        return FailingPath()
+
+    pair = Pair()
+    pair.stack = StubStack()
+    pair.writer = Writer()
+    if fault == "enter":
+        del pair.writer
+
+    async def preadmitted(*_args):
+        return (
+            SimpleNamespace(engine=None, observer=None, dispose=pair.dispose)
+            if fault == "context"
+            else pair
+        )
+
+    async def must_not_run(*_args):
+        raise AssertionError("case body is beyond the held-out schema fault")
+
+    monkeypatch.setattr(fixture, "admit_pair", preadmitted)
+    if fault in ("path", "read"):
+        monkeypatch.setattr(fixture, "Path", fake_path)
+    try:
+        asyncio.run(
+            fixture.scenario((SimpleNamespace(port=5432), "fixture"), must_not_run)
+        )
+    except Exception as exc:
+        receipt = reporter.chain(exc, owners, reporter._trusted_classes())
+    else:
+        pytest.fail("fixture must produce the exact held-out fault")
+    assert receipt[0] == (*result, "unknown")
+    assert receipt[1] == (*prior, "none" if prior[0] == "none" else "unknown")
+    assert canary not in repr(receipt)
+    assert (
+        seen
+        == {
+            "context": [],
+            "enter": [],
+            "raw": ["raw"],
+            "path": ["raw"],
+            "read": ["raw", "read"],
+            "ddl": ["raw", "ddl"],
+            "exit": ["raw", "ddl"],
+            "dual": ["raw", "ddl"],
+        }[fault]
+    )
+
+
+def test_micro_mapping_requires_exact_code_position_and_helper():
+    owners = _schema_owners()
+    scenario = owners["scenario"]
+    pairs = owners["schema_offsets"]
+    groups = {name for _, name in pairs.values()}
+    assert groups == {
+        "pair_context_unresolved",
+        "schema_raw_checkout",
+        "schema_file_read",
+        "schema_ddl_execute",
+        "schema_ready_flag",
+    }
+    for offset, (line, stage) in pairs.items():
+        assert reporter.point(owners, [(scenario, line, offset)]) == (stage, "unknown")
+        assert reporter.point(owners, [(scenario.replace(), line, offset)]) == (
+            "unknown",
+            "unknown",
+        )
+    context_at = next(
+        offset
+        for offset, value in pairs.items()
+        if value == (185, "pair_context_unresolved")
+    )
+    assert reporter.point(
+        owners, [(scenario, 185, context_at), (owners["pair_exit"].replace(), 202, 64)]
+    ) == ("pair_context_unresolved", "unknown")
+    ddl_at = next(
+        offset for offset, value in pairs.items() if value[1] == "schema_ddl_execute"
+    )
+    assert reporter.point(owners, [(scenario, 191, ddl_at)]) == (
+        "schema_setup_unresolved",
+        "unknown",
+    )
+    assert reporter.point(owners, [(scenario, 191, 1_000_000)]) == (
+        "schema_setup_unresolved",
+        "unknown",
+    )
+
+
+def test_traceback_depth_bound_never_uses_deeper_site():
+    def recurse(depth):
+        if depth:
+            return recurse(depth - 1)
+        raise TimeoutError("PRIVATE")
+
+    try:
+        recurse(150)
+    except TimeoutError as exc:
+        receipt = reporter.chain(exc, {}, reporter._trusted_classes())
+    assert receipt[0] == ("unknown", "timeout", "unknown")
+    assert "PRIVATE" not in repr(receipt)
+
+
+def test_native_types_are_exact_not_name_or_mro():
+    from asyncpg import exceptions as pg
+    from sqlalchemy import exc as sa
+
+    class DuplicateSchemaError(pg.DuplicateSchemaError):
+        @property
+        def orig(self):
+            pytest.fail("no dynamic attribute reads")
+
+    prior = pg.DuplicateSchemaError("PRIVATE")
+    wrapper = sa.ProgrammingError("PRIVATE SQL", {}, RuntimeError("PRIVATE orig"))
+    wrapper.__cause__ = prior
+    assert reporter.chain(wrapper, {}, reporter._trusted_classes())[:2] == [
+        ("unknown", "sqlalchemy_programming", "unknown"),
+        ("unknown", "asyncpg_duplicate_schema", "unknown"),
+    ]
+    assert reporter.chain(
+        DuplicateSchemaError("PRIVATE"), {}, reporter._trusted_classes()
+    )[0] == ("unknown", "unknown", "unknown")

@@ -1,5 +1,6 @@
 """Fixed diagnostics for ordinary CatRuler runtime-durable CI; no recovery authority."""
 
+import dis
 import hashlib
 import json
 import os
@@ -233,6 +234,9 @@ def graph(root, items):
         "t_seed": _nested(tc, "seed", 328),
         "t_prove": _nested(to, "prove", 365),
         "scenario": scenario,
+        "pair_enter": get(M, "__aenter__", 198, "Pair"),
+        "pair_exit": get(M, "__aexit__", 201, "Pair"),
+        "schema_offsets": _schema_offsets(scenario),
         "verify": _nested(scenario, "verify_connection", 153),
         "seed": get(V, "seed", 241, "Fixture"),
         "setup": get(G, "setup", 26),
@@ -253,9 +257,64 @@ def _span(line, spans):
     )
 
 
+# These columns describe expressions in the anchored scenario source, not a
+# range of offsets, and match only original CPython 3.13 instructions. A failed
+# CALL or SEND identifies the attempted operation, not a server-side outcome.
+_PAIR_POSITION = (185, 185, 19, 23)
+_AWAIT_OPS = frozenset({"GET_AWAITABLE", "SEND", "CLEANUP_THROW", "END_SEND"})
+_SCHEMA_EXPRS = {
+    # position => (stage, exact operation allowlist)
+    (187, 187, 24, 46): ("schema_raw_checkout", frozenset({"CALL"})),
+    (187, 187, 18, 46): ("schema_raw_checkout", _AWAIT_OPS),
+    (191, 191, 18, 29): ("schema_file_read", frozenset({"CALL"})),
+    (188, 192, 18, 13): ("schema_ddl_execute", frozenset({"CALL"})),
+    (188, 192, 12, 13): ("schema_ddl_execute", _AWAIT_OPS),
+    (193, 193, 8, 20): ("schema_ready_flag", frozenset({"STORE_FAST"})),
+}
+
+
+def _schema_offsets(scenario):
+    if (
+        sys.implementation.name != "cpython"
+        or sys.version_info[:2] != (3, 13)
+        or type(scenario) is not CodeType
+    ):
+        return {}
+    result = {}
+    seen = set()
+    for ins in dis.get_instructions(scenario, adaptive=False, show_caches=False):
+        if ins.offset in seen:
+            return {}  # No classification from an ambiguous decoder.
+        seen.add(ins.offset)
+        pos = ins.positions
+        if pos is None:
+            continue
+        location = (pos.lineno, pos.end_lineno, pos.col_offset, pos.end_col_offset)
+        if location == _PAIR_POSITION:
+            # CPython reuses this expression position for enter, normal exit
+            # and exceptional exit. Only a verified child Pair method resolves it.
+            result[ins.offset] = (pos.lineno, "pair_context_unresolved")
+            continue
+        match = _SCHEMA_EXPRS.get(location)
+        if match is not None and ins.opname in match[1]:
+            result[ins.offset] = (pos.lineno, match[0])
+    return result
+
+
+def _schema_stage(owners, line, offset):
+    match = owners.get("schema_offsets", {}).get(offset)
+    return (
+        match[1]
+        if match is not None and match[0] == line
+        else "pair_context_unresolved" if line == 185 else "schema_setup_unresolved"
+    )
+
+
 def point(owners, frames):
     if not owners:
         return "unknown", "unknown"
+    offsets = tuple(frame[2] if len(frame) == 3 else None for frame in frames)
+    frames = [(frame[0], frame[1]) for frame in frames]
     scenario = owners["scenario"]
     admit = owners["admit"]
     q_check = owners["q_check"]
@@ -328,14 +387,27 @@ def point(owners, frames):
                 ),
                 branch,
             )
+        if code is owners.get("pair_enter") or code is owners.get("pair_exit"):
+            match = next(
+                (p for p in range(index - 1, -1, -1) if frames[p][0] is scenario),
+                None,
+            )
+            if match is not None and owners.get("schema_offsets", {}).get(
+                offsets[match]
+            ) == (185, "pair_context_unresolved"):
+                if code is owners.get("pair_enter") and line == 199:
+                    return "pair_enter", branch
+                if code is owners.get("pair_exit") and line == 202:
+                    return "pair_exit", branch
         if code is owners["verify"] and (scenario, 210) in prior:
             return "schema_cleanup_identity", branch
         if code is scenario:
+            if 185 <= line <= 193:
+                return _schema_stage(owners, line, offsets[index]), branch
             stage = _span(
                 line,
                 (
                     (183, 183, "pair_admit"),
-                    (185, 193, "schema_setup"),
                     (194, 195, "seed"),
                     (196, 196, "scenario_invoke"),
                     (197, 205, "postcondition"),
@@ -406,7 +478,7 @@ def chain(exc, owners, classes):
         frames = []
         tb = traceback_slot.__get__(exc, type(exc))
         while tb is not None and len(frames) < 128:
-            frames.append((tb.tb_frame.f_code, tb.tb_lineno))
+            frames.append((tb.tb_frame.f_code, tb.tb_lineno, tb.tb_lasti))
             tb = tb.tb_next
         stage, source = point(owners, frames) if tb is None else ("unknown", "unknown")
         category = next((name for cls, name in classes if type(exc) is cls), "unknown")
@@ -421,27 +493,76 @@ def chain(exc, owners, classes):
     return (observed + [("none", "none", "none")] * 3)[:3]
 
 
-def run(out, root, arguments, event_revision, *, collect_only=False):
-    """Call only after FD 1/2 have been permanently redirected by the launcher."""
-    import pytest
+def _trusted_classes():
     from asyncpg import exceptions as pg
     from sqlalchemy import exc as sa
 
-    classes = (
+    return (
         (AssertionError, "assertion"),
         (TimeoutError, "timeout"),
         (RuntimeError, "runtime"),
         (OSError, "os"),
+        (FileNotFoundError, "file_missing"),
+        (PermissionError, "permission"),
+        (IsADirectoryError, "file_is_directory"),
+        (NotADirectoryError, "file_not_directory"),
+        (UnicodeDecodeError, "unicode_decode"),
+        (ImportError, "import"),
+        (AttributeError, "attribute"),
+        (ConnectionResetError, "connection_reset"),
+        (BrokenPipeError, "broken_pipe"),
         (sa.NoResultFound, "no_result"),
         (sa.MultipleResultsFound, "multiple_results"),
         (sa.DBAPIError, "sqlalchemy_dbapi"),
         (sa.OperationalError, "sqlalchemy_operational"),
         (sa.InterfaceError, "sqlalchemy_interface"),
+        (sa.ProgrammingError, "sqlalchemy_programming"),
+        (sa.InternalError, "sqlalchemy_internal"),
+        (sa.DatabaseError, "sqlalchemy_database"),
+        (sa.IntegrityError, "sqlalchemy_integrity"),
+        (sa.DataError, "sqlalchemy_data"),
+        (sa.DisconnectionError, "sqlalchemy_disconnection"),
+        (sa.TimeoutError, "sqlalchemy_timeout"),
         (pg.ConnectionDoesNotExistError, "asyncpg_gone_08003"),
         (pg.CannotConnectNowError, "asyncpg_unavailable_57p03"),
+        (pg.ConnectionFailureError, "asyncpg_connection_failure"),
+        (pg.ConnectionRejectionError, "asyncpg_connection_rejected"),
+        (pg.ProtocolViolationError, "asyncpg_protocol_violation"),
+        (pg.QueryCanceledError, "asyncpg_query_cancelled"),
+        (pg.AdminShutdownError, "asyncpg_admin_shutdown"),
+        (pg.CrashShutdownError, "asyncpg_crash_shutdown"),
+        (pg.TooManyConnectionsError, "asyncpg_too_many_connections"),
+        (pg.InterfaceError, "asyncpg_interface"),
+        (pg.InternalClientError, "asyncpg_internal_client"),
+        (pg.InvalidSchemaNameError, "asyncpg_invalid_schema"),
+        (pg.InsufficientPrivilegeError, "asyncpg_insufficient_privilege"),
+        (pg.DuplicateSchemaError, "asyncpg_duplicate_schema"),
+        (pg.DuplicateTableError, "asyncpg_duplicate_table"),
+        (pg.DuplicateObjectError, "asyncpg_duplicate_object"),
+        (pg.PostgresSyntaxError, "asyncpg_syntax"),
+        (pg.UndefinedTableError, "asyncpg_undefined_table"),
+        (pg.UndefinedObjectError, "asyncpg_undefined_object"),
+        (pg.FeatureNotSupportedError, "asyncpg_unsupported"),
+        (pg.ReadOnlySQLTransactionError, "asyncpg_read_only"),
+        (pg.InvalidTransactionStateError, "asyncpg_transaction_state"),
+        (pg.InFailedSQLTransactionError, "asyncpg_failed_transaction"),
+        (pg.SerializationError, "asyncpg_serialization"),
+        (pg.DeadlockDetectedError, "asyncpg_deadlock"),
+        (pg.LockNotAvailableError, "asyncpg_lock_unavailable"),
+        (pg.StatementCompletionUnknownError, "asyncpg_statement_unknown"),
+        (pg.DiskFullError, "asyncpg_disk_full"),
+        (pg.OutOfMemoryError, "asyncpg_out_of_memory"),
+        (pg.InternalServerError, "asyncpg_internal_server"),
         (pg.PostgresError, "asyncpg_postgres"),
         (pg.PostgresConnectionError, "asyncpg_connection"),
     )
+
+
+def run(out, root, arguments, event_revision, *, collect_only=False):
+    """Call only after FD 1/2 have been permanently redirected by the launcher."""
+    import pytest
+
+    classes = _trusted_classes()
 
     def emit(row):
         print(f"{PREFIX} {row}", file=out, flush=True)
