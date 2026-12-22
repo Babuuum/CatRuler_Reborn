@@ -18,6 +18,9 @@ from app.core.services.generation.provider_foundation.caption_contract import (
     CaptionContractError,
     caption_text,
 )
+from app.core.services.generation.provider_foundation.response_body import (
+    GENERATION_REASONS,
+)
 from app.core.services.generation.provider_foundation.routes import (
     MAX_IMAGE_SEED,
     ROUTES,
@@ -99,6 +102,14 @@ def item_bytes(ordinal, value, *, caption_version=1):
     return value
 
 
+class ImagePayloadError(ValueError):
+    """Fixed local image-validation observation."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
 def image_fingerprint(value):
     """Identity of the bounded first decoded image, independent of stored bytes.
 
@@ -107,7 +118,7 @@ def image_fingerprint(value):
     is decoded, and metadata or suffixes never contribute to identity.
     """
     if type(value) not in (bytes,) or not 0 < len(value) <= FRAME_LIMIT:
-        raise ValueError("Invalid generation image")
+        raise ImagePayloadError("image_decode_or_bounds")
     if value.startswith(b"\x89PNG\r\n\x1a\n") and value.endswith(
         b"\x00\x00\x00\x00IEND\xaeB`\x82"
     ):
@@ -115,9 +126,9 @@ def image_fingerprint(value):
     elif value.startswith(b"\xff\xd8\xff") and value.endswith(b"\xff\xd9"):
         expected = "JPEG"
     else:
-        raise ValueError("Invalid generation image")
+        raise ImagePayloadError("image_decode_or_bounds")
     if ImageFile.LOAD_TRUNCATED_IMAGES:
-        raise ValueError("Unsafe image decoder configuration")
+        raise ImagePayloadError("image_decode_or_bounds")
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -131,7 +142,7 @@ def image_fingerprint(value):
                         or width * height > 4_000_000
                         or getattr(image, "n_frames", 1) != 1
                     ):
-                        raise ValueError("Invalid generation image")
+                        raise ImagePayloadError("image_decode_or_bounds")
                     if verify:
                         image.verify()
                     else:
@@ -142,8 +153,8 @@ def image_fingerprint(value):
                             )
                             return digest(dimensions + rgba.tobytes())
     except Exception:
-        raise ValueError("Invalid generation image") from None
-    raise ValueError("Invalid generation image")
+        raise ImagePayloadError("image_decode_or_bounds") from None
+    raise ImagePayloadError("image_decode_or_bounds")
 
 
 @dataclass
@@ -154,6 +165,7 @@ class GenerationObservation:
     http_status: int | None = None
     transport_reason: str | None = None
     caption_reason: str | None = None
+    generation_reason: str | None = None
 
     def transport_failed(self, error):
         for kind, reason in (
@@ -167,7 +179,9 @@ class GenerationObservation:
                 return
         self.transport_reason = "transport_error"
 
-    def failure(self, *, storage=False, timed_out=False, quota=False):
+    def failure(
+        self, *, storage=False, timed_out=False, quota=False, include_generation=True
+    ):
         if storage:
             stage, reason = "storage", "storage_or_ack_unconfirmed"
         elif not self.handler_entered:
@@ -179,6 +193,9 @@ class GenerationObservation:
                 if reason in ("caption_body_read", "caption_body_close")
                 else "response"
             )
+        elif include_generation and self.generation_reason in GENERATION_REASONS:
+            reason = self.generation_reason
+            stage = "transport" if reason in ("body_read", "body_close") else "response"
         elif self.transport_reason:
             stage, reason = "transport", self.transport_reason
         elif timed_out:
@@ -346,6 +363,9 @@ class DailyGeneration:
                 ),
             )
             generator._bind_daily_workers_free(self.policy)
+            generator._daily_generation_rejected = lambda reason: setattr(
+                observation, "generation_reason", reason
+            )
             if ordinal == 0 and recipe.caption_version == 2:
                 generator._daily_caption_rejected = lambda reason: setattr(
                     observation, "caption_reason", reason
@@ -369,10 +389,15 @@ class DailyGeneration:
             if not called or provider != "cloudflare":
                 if ordinal == 0 and recipe.caption_version == 2:
                     observation.caption_reason = "caption_result_binding"
+                else:
+                    observation.generation_reason = "generation_result_binding"
                 raise ProviderError("Generation result not bound to dispatch")
             return item_bytes(ordinal, result, caption_version=recipe.caption_version)
         except CaptionContractError as exc:
             observation.caption_reason = exc.reason
+            raise
+        except ImagePayloadError as exc:
+            observation.generation_reason = exc.reason
             raise
         finally:
             self._busy = False

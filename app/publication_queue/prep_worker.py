@@ -19,6 +19,7 @@ from .caption_fallback import RANK_BUDGET_SECONDS, AdmissionReason
 from .domain import Material, digest, utc
 from .generation_adapter import (
     GenerationObservation,
+    ImagePayloadError,
     Recipe,
     image_fingerprint,
     item_bytes,
@@ -174,7 +175,7 @@ class GenerationQueue(Queue):
         return completed
 
     @staticmethod
-    def _check_payload(n, payload, seen_pixels, caption_version):
+    def _check_payload(n, payload, seen_pixels, caption_version, *, new=False):
         if n == 0:
             check(
                 item_bytes(n, payload.decode(), caption_version=caption_version)
@@ -182,6 +183,8 @@ class GenerationQueue(Queue):
             )
         else:
             pixels = image_fingerprint(payload)
+            if new and pixels in seen_pixels:
+                raise ImagePayloadError("image_duplicate_pixels")
             check(pixels not in seen_pixels)
             seen_pixels.add(pixels)
 
@@ -230,7 +233,9 @@ class GenerationQueue(Queue):
                     self._check_payload(
                         ordinal, row.payload, seen_pixels, recipe.caption_version
                     )
-                self._check_payload(n, data, seen_pixels, recipe.caption_version)
+                self._check_payload(
+                    n, data, seen_pixels, recipe.caption_version, new=True
+                )
             changed = await conn.execute(
                 text(
                     """
@@ -410,7 +415,9 @@ class GenerationQueue(Queue):
                 )
             else:
                 check(data is None)
-                diagnostic = observation.failure(quota=result == "pool_exhausted")
+                diagnostic = observation.failure(
+                    quota=result == "pool_exhausted", include_generation=False
+                )
             changed = await conn.execute(
                 text(
                     """
@@ -699,7 +706,17 @@ class PreparationWorker:
                         await self.queue.store_generation(*(await context()), n, None)
                         return "free_cap_exhausted"
                     storage = True
-                    await self.queue.store_generation(*(await context()), n, data)
+                    try:
+                        await self.queue.store_generation(*(await context()), n, data)
+                    except ImagePayloadError as exc:
+                        # Only an exact new-payload pixel comparison raises this
+                        # pre-mutation diagnosis. DB/ACK uncertainty stays storage.
+                        if exc.reason == "image_duplicate_pixels":
+                            trace = getattr(self.generator, "observation", None)
+                            if trace is not None:
+                                trace.generation_reason = exc.reason
+                                storage = False
+                        raise
                     completed.append(data)
                     active = None
                 return (

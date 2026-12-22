@@ -7,9 +7,9 @@ and atomic quota reservation. A budget estimate is never authorization.
 import asyncio
 import base64
 import binascii
+import json
 import re
 from collections.abc import Awaitable, Callable
-from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -17,15 +17,24 @@ import httpx
 
 from app.core.services.generation.quota_denial import DefinitiveQuotaDeniedError
 
+from .response_body import MAX_RESPONSE_BYTES as MAX_RESPONSE_BYTES
+from .response_body import BodyError, BodyProfile, read_provider_reply
 from .routes import MAX_IMAGE_SEED, ROUTES, Route
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
-MAX_RESPONSE_BYTES = 15 * 1024 * 1024
 TIMEOUT = httpx.Timeout(connect=5, read=30, write=30, pool=5)
 
 
 class ProviderError(Exception):
     """Safe, static public reason: never include upstream bodies or exceptions."""
+
+
+class ProviderResponseError(ProviderError):
+    """Fixed observation from the response parser, never an upstream value."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class DispatchPolicy(Protocol):
@@ -60,7 +69,7 @@ class Image:
 
 def image_bytes(data: bytes, mime: str | None = None) -> Image:
     if not data or len(data) > MAX_IMAGE_BYTES:
-        raise ProviderError("Invalid image size")
+        raise ProviderResponseError("image_decode_or_bounds")
     detected = None
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         detected = "image/png"
@@ -69,24 +78,34 @@ def image_bytes(data: bytes, mime: str | None = None) -> Image:
     elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
         detected = "image/webp"
     if detected is None or (mime is not None and mime != detected):
-        raise ProviderError("Invalid image MIME or signature")
+        raise ProviderResponseError("image_signature_or_mime_invalid")
     return Image(data, detected)
 
 
 def base64_image(value: object) -> Image:
     if not isinstance(value, str) or len(value) > (MAX_IMAGE_BYTES + 2) // 3 * 4:
-        raise ProviderError("Invalid Base64 image")
+        raise ProviderResponseError("image_base64_invalid")
     try:
         data = base64.b64decode(value, validate=True)
     except (ValueError, binascii.Error):
-        raise ProviderError("Invalid Base64 image") from None
+        raise ProviderResponseError("image_base64_invalid") from None
     return image_bytes(data)
 
 
 def nonempty_text(value: object) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise ProviderError("Invalid text response")
+        raise ProviderResponseError("provider_envelope_invalid")
     return value
+
+
+def _choice_text(result):
+    choices = result.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ProviderResponseError("provider_envelope_invalid")
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        raise ProviderResponseError("provider_envelope_invalid")
+    return nonempty_text(message.get("content"))
 
 
 TaskState = Literal["pending", "succeeded", "failed"]
@@ -107,6 +126,7 @@ class ProviderRegistry:
         policy: DispatchPolicy | None = None,
         status_decoder: StatusDecoder | None = None,
         caption_rejected: Callable[[str], None] | None = None,
+        generation_rejected: Callable[[str], None] | None = None,
         max_polls: int = 20,
         poll_interval: float = 1,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -115,6 +135,7 @@ class ProviderRegistry:
             raise ProviderError("Invalid polling bounds")
         self._transport = transport
         self._caption_rejected = caption_rejected
+        self._generation_rejected = generation_rejected
         self._policy = policy if policy is not None else DenyDispatch()
         self._status_decoder = status_decoder
         self._max_polls = max_polls
@@ -169,38 +190,48 @@ class ProviderRegistry:
                             "messages": [{"role": "user", "content": prompt}],
                         },
                     )
-                    return nonempty_text(
-                        self._json(response)["choices"][0]["message"]["content"]
-                    )
+                    return _choice_text(self._json(response))
                 if route.provider == "kandinsky":
                     return await self._kandinsky(client, prompt)
                 raise ProviderError("Unsupported provider")
+        except (BodyError, ProviderResponseError) as exc:
+            if self._generation_rejected is not None:
+                self._generation_rejected(exc.reason)
+            raise ProviderResponseError(exc.reason) from None
         except ProviderError:
             raise
         except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError):
             raise ProviderError("Provider request or response failed") from None
 
-    async def _request(self, client, method, url, *, cloudflare_quota=False, **kwargs):
-        async with client.stream(method, url, **kwargs) as response:
-            if not 200 <= response.status_code < 300 and not (
-                cloudflare_quota and response.status_code == 429
-            ):
-                raise ProviderError("Provider returned unsuccessful HTTP status")
-            data = bytearray()
-            async with aclosing(response.aiter_bytes()) as chunks:
-                async for chunk in chunks:
-                    data.extend(chunk)
-                    if len(data) > MAX_RESPONSE_BYTES:
-                        raise ProviderError("Provider response exceeds size limit")
-            return httpx.Response(
-                response.status_code, headers=response.headers, content=bytes(data)
-            )
+    async def _request(
+        self, client, method, url, *, profile=BodyProfile.SUCCESS, **kwargs
+    ):
+        reply = await read_provider_reply(
+            client, method, url, profile=profile, cap=MAX_RESPONSE_BYTES, **kwargs
+        )
+        if not profile.accepts(reply.status):
+            raise ProviderError("Provider returned unsuccessful HTTP status")
+        return reply
 
     @staticmethod
     def _json(response):
-        value = response.json()
+        def unique(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError
+            return obj
+
+        def reject_constant(_):
+            raise ValueError
+
+        try:
+            value = json.loads(
+                response.data, object_pairs_hook=unique, parse_constant=reject_constant
+            )
+        except (UnicodeError, ValueError, RecursionError):
+            raise ProviderResponseError("provider_json_invalid") from None
         if not isinstance(value, dict):
-            raise ProviderError("Invalid JSON response")
+            raise ProviderResponseError("provider_envelope_invalid")
         return value
 
     async def _cloudflare(self, client, route, prompt, credentials, *, seed=None):
@@ -251,36 +282,36 @@ class ProviderRegistry:
                 self._caption_rejected(exc.reason)
                 raise ProviderError("Invalid daily caption response") from None
         response = await self._request(
-            client, "POST", url, cloudflare_quota=True, **kwargs
+            client, "POST", url, profile=BodyProfile.CLOUDFLARE, **kwargs
         )
         envelope = self._json(response)
-        if response.status_code == 429:
-            errors = envelope.get("errors")
-            if (
-                envelope.get("success") is False
-                and envelope.get("result") is None
-                and set(envelope) <= {"success", "errors", "messages", "result"}
-                and isinstance(errors, list)
-                and len(errors) == 1
-                and isinstance(errors[0], dict)
-                and isinstance(errors[0].get("code"), int)
-                and errors[0]["code"] == 3036
-            ):
-                raise DefinitiveQuotaDeniedError(
-                    "pool", "cloudflare", provider="cloudflare"
-                )
-            raise ProviderError("Provider returned unsuccessful HTTP status")
-        if envelope.get("success") is not True:
-            raise ProviderError("Cloudflare reported failure")
-        result = envelope["result"]
+        if response.status == 429:
+            from .caption_contract import (
+                CaptionContractError,
+                validate_cloudflare_quota,
+            )
+
+            try:
+                validate_cloudflare_quota(envelope)
+            except CaptionContractError:
+                raise ProviderResponseError("provider_envelope_invalid") from None
+            raise DefinitiveQuotaDeniedError(
+                "pool", "cloudflare", provider="cloudflare"
+            )
+        if envelope.get("success") is not True or (
+            "errors" in envelope and envelope["errors"] != []
+        ):
+            raise ProviderResponseError("provider_envelope_invalid")
+        result = envelope.get("result")
         if not isinstance(result, dict):
-            raise ProviderError("Invalid Cloudflare result")
+            raise ProviderResponseError("provider_envelope_invalid")
         if route.modality == "text":
             direct = result.get("response")
             if isinstance(direct, str) and direct.strip():
                 return nonempty_text(direct)
-            message = result["choices"][0]["message"]
-            return nonempty_text(message["content"])
+            return _choice_text(result)
+        if "image" not in result:
+            raise ProviderResponseError("provider_envelope_invalid")
         return base64_image(result["image"])
 
     async def _kandinsky(self, client, prompt):
@@ -294,26 +325,21 @@ class ProviderRegistry:
                 "params": {"query": prompt, "resolution": "1024x1024"},
             },
         )
-        task_id = self._json(response)["task_id"]
+        task_id = self._json(response).get("task_id")
         if not isinstance(task_id, str) or not re.fullmatch(
             r"[A-Za-z0-9_-]{1,128}", task_id
         ):
-            raise ProviderError("Invalid task identifier")
+            raise ProviderResponseError("provider_envelope_invalid")
         for attempt in range(self._max_polls):
             response = await self._request(client, "GET", f"{base}/{task_id}")
+            envelope = self._json(response)
             try:
-                state = self._status_decoder(self._json(response))
+                state = self._status_decoder(envelope)
             except Exception:
                 raise ProviderError("Invalid task status") from None
             if state == "succeeded":
                 result = await self._request(client, "GET", f"{base}/{task_id}/result")
-                mime = (
-                    result.headers.get("content-type", "")
-                    .split(";", 1)[0]
-                    .strip()
-                    .lower()
-                )
-                return image_bytes(result.content, mime)
+                return image_bytes(result.data, result.mime.value)
             if state != "pending":
                 raise ProviderError("Task failed or status unknown")
             if attempt + 1 < self._max_polls:

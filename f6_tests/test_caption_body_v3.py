@@ -231,9 +231,12 @@ def test_old_double_decoder_reproduced_and_new_registry_reads_real_stream():
 
         transport = httpx.MockTransport(physical)
         async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
-            registry = ProviderRegistry(transport=transport, policy=Allowed())
-            with pytest.raises(httpx.DecodingError):
-                await registry._request(client, "POST", "https://fixture.invalid/")
+            async with client.stream("POST", "https://fixture.invalid/") as upstream:
+                decoded = b"".join([chunk async for chunk in upstream.aiter_bytes()])
+                with pytest.raises(httpx.DecodingError):
+                    httpx.Response(
+                        upstream.status_code, headers=upstream.headers, content=decoded
+                    )
         rejected = []
         registry = ProviderRegistry(
             transport=httpx.MockTransport(physical),

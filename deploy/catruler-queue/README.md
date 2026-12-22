@@ -365,3 +365,11 @@ an audit fact, not an appointment. An expired atomic caption with a mismatched
 owner, unexpired attempt proof, or otherwise unverifiable ledger stays
 untouched and deferred for operator review; it is not replayed. An unconfirmed transaction is read back
 once without a second write; operational credentials are never opened.
+
+Apply `provider-response-diagnostics.sql` after the composite queue schema and
+before running the shared Provider Foundation response reader. The reader
+uses one bounded raw response across the existing Cloudflare, Zveno and
+Kandinsky contracts, with separate fixed diagnostics for confirmed framing,
+parsing, image validation and binding failures. An unknown transport or
+storage outcome is not reclassified or retried. Existing historical
+diagnostics and appointments retain their values.

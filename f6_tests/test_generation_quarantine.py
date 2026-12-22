@@ -394,7 +394,7 @@ def test_durable_sanitized_generation_failure_receipt(
             "timeout": ("transport", "read_timeout", True, None),
             "body_timeout": ("transport", "read_timeout", True, 200),
             "http": ("response", "upstream_http", True, 503),
-            "invalid": ("response", "response_invalid_or_unconfirmed", True, 200),
+            "invalid": ("response", "provider_envelope_invalid", True, 200),
             "storage": ("storage", "storage_or_ack_unconfirmed", True, 200),
         }
         assert tuple(stored) == (0, *expected[case])

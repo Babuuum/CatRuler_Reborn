@@ -385,6 +385,7 @@ class PostGenerator:
         self._timeout = timeout
         self._foundation_transport_factory = foundation_transport_factory
         self._daily_caption_rejected = None
+        self._daily_generation_rejected = None
         self._free_guard = FreeOnlyGuard()
         self._foundation_policy = FoundationFreePolicy()
         self._daily_workers_free_policy = None
@@ -726,6 +727,7 @@ class PostGenerator:
                 ),
                 policy=self._daily_workers_free_policy or self._foundation_policy,
                 caption_rejected=self._daily_caption_rejected,
+                generation_rejected=self._daily_generation_rejected,
             )
             try:
                 # The transport wait stops at response headers. The enclosing

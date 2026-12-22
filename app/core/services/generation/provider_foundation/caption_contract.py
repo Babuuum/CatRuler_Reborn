@@ -83,8 +83,11 @@ def _strict_json(body, reason):
 
 
 def cloudflare_quota(body):
+    validate_cloudflare_quota(_strict_json(body, "caption_quota_unconfirmed"))
+
+
+def validate_cloudflare_quota(data):
     reason = "caption_quota_unconfirmed"
-    data = _strict_json(body, reason)
     if type(data) not in (dict,):
         raise CaptionContractError(reason)
     errors = data.get("errors")
