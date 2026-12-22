@@ -48,9 +48,25 @@ class PhotoRole(RoleSecret):
     scope: Scope = field(repr=False)
 
 
+@dataclass(frozen=True, repr=False)
+class VerifiedReadRole(RoleSecret):
+    group: int
+    anchor: int
+    valid_until: int
+
+    def current(self, group, now):
+        return (
+            positive(self.group)
+            and self.group == group
+            and positive(self.anchor)
+            and type(self.valid_until) in (int,)
+            and now < self.valid_until
+        )
+
+
 def role_secret(value, source, *, photo=False):
     check(
-        type(value) is (PhotoRole if photo else RoleSecret)
+        type(value) in ((PhotoRole,) if photo else (RoleSecret, VerifiedReadRole))
         and value.source == source
         and type(value.secret) in (str,)
         and TOKEN_PATTERN.fullmatch(value.secret)
@@ -104,7 +120,7 @@ class CandidatePhoto:
         self._verify, self._clock = verify, clock
         self._lock = asyncio.Lock()
         self._active = None
-        self._last_verified = None
+        self._operation_deadline = None
 
     def _still_current(self, snapshot, expires):
         try:
@@ -121,39 +137,46 @@ class CandidatePhoto:
         except Exception:
             return False
 
-    async def resolve(self, state, *, expires, initial=False):
+    async def resolve(self, state, *, operation_deadline, initial=False):
         async with self._lock:
             try:
                 now = self._clock()
-                if state is Active.GOOD:
-                    return (
-                        self._active
-                        if self._active and self._active.still_current()
-                        else None
+                check(type(operation_deadline) in (int,) and now < operation_deadline)
+                if (
+                    self._active
+                    and self._active.still_current()
+                    and state in (Active.GOOD, Active.ABSENT)
+                ):
+                    if self._operation_deadline == operation_deadline:
+                        return self._active
+                    old = self._active
+                    return PhotoRole(
+                        old.source,
+                        old.secret,
+                        lambda: self._clock() < operation_deadline
+                        and old.still_current(),
+                        old.scope,
                     )
                 if state not in (Active.EXPIRED, Active.DENIED) and not (
                     state is Active.ABSENT and initial is True
                 ):
                     return None
                 self._active = None
-                check(type(expires) in (int,) and now < expires <= now + 86400)
                 snapshot = _read(self.directory, live_vk_token=True)
-                check(snapshot is not None)
+                check(
+                    snapshot is not None
+                    and self._still_current(snapshot, operation_deadline)
+                )
                 token = snapshot.secret._for_scoped_verification()
-                if self._last_verified is not None and self._last_verified.matches(
-                    token.encode()
-                ):
-                    return None
-                check(self._still_current(snapshot, expires))
-                async with asyncio.timeout(30):
+                async with asyncio.timeout(min(30, operation_deadline - now)):
                     proof = await self._verify(self.scope, token)
                 check(
                     type(proof) is Scope
                     and proof == self.scope
-                    and self._still_current(snapshot, expires)
+                    and self._still_current(snapshot, operation_deadline)
                 )
-                until = min(expires, self._clock() + 300)
-                self._last_verified = snapshot.secret
+                until = min(operation_deadline, self._clock() + 300)
+                self._operation_deadline = operation_deadline
                 self._active = PhotoRole(
                     self.source,
                     token,
@@ -224,12 +247,21 @@ def _token_form(request):
 class BoundVKTransport(httpx.AsyncBaseTransport):
     """No other methods, proxy, redirects, or ungranted upload destinations."""
 
-    def __init__(self, group, photo, wall, transport_factory, current):
+    def __init__(
+        self,
+        group,
+        photo,
+        wall,
+        transport_factory,
+        current,
+        reader_current=lambda: True,
+    ):
         check(
             positive(group) and photo and wall and photo != wall and callable(current)
         )
         self._group, self._photo, self._wall = str(group), photo, wall
         self._transport_factory, self._current = transport_factory, current
+        self._reader_current = reader_current
         self._transport = None
         self._upload = None
 
@@ -258,6 +290,7 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
             check(form.get("access_token") == (self._wall if wall else self._photo))
             check(form.get("v") == _VERSION)
             if wall:
+                check(self._reader_current() is True)
                 check(
                     form.get("owner_id") == "-" + self._group
                     and form.get("from_group") == "1"
@@ -308,7 +341,7 @@ class WallRead:
         self._group, self._secret = group, secret
         self._transport_factory, self._clock = transport_factory, clock
 
-    async def __call__(self, owner, post):
+    async def _record(self, owner, post):
         check(type(owner) in (int,) and owner == -self._group and positive(post))
         transport = self._transport_factory()
 
@@ -350,6 +383,18 @@ class WallRead:
                 and item.get("is_archived", 0) in (False, 0)
                 and type(item.get("text")) in (str,)
             )
+            return item
+        except Exception:
+            raise VKRoleError("independent_wall_read_unverified") from None
+        finally:
+            await transport.aclose()
+
+    async def probe(self, post):
+        await self._record(-self._group, post)
+
+    async def __call__(self, owner, post):
+        try:
+            item = await self._record(owner, post)
             attachments = item["attachments"]
             check(
                 type(attachments) in (list,)
@@ -363,5 +408,3 @@ class WallRead:
             return Observation(owner, post, self._clock(), True, refs, item["text"])
         except Exception:
             raise VKRoleError("independent_wall_read_unverified") from None
-        finally:
-            await transport.aclose()

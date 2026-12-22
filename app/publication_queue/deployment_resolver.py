@@ -1,0 +1,384 @@
+"""Fixed composition from a protected supervisor-provided FD; no ambient settings."""
+
+import fcntl
+import json
+import os
+import re
+import socket
+import stat
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import PurePosixPath
+from types import SimpleNamespace
+
+from sqlalchemy import URL, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.repositories.provider_account_billing_repo import (
+    ProviderAccountBillingRepository,
+)
+from app.services.catruler_workers_free import DailyWorkersFreePolicy
+
+from .photo_grant_candidate import Active, Directory, Scope
+from .prep_worker import DirectFreeAuthority
+from .runtime import DeploymentProof, ProviderRole, RoleBindings, Runtime, require
+from .runtime_vk import (
+    CandidatePhoto,
+    ScopedCommunity,
+    VerifiedReadRole,
+    VKPhotoVerifier,
+    WallRead,
+)
+
+RESOLVER = "app.publication_queue.deployment_resolver:resolve_runtime"
+
+
+def _pairs(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate provisioning field")
+    return result
+
+
+def read_protected_fd(fd, maximum):
+    if type(fd) not in (int,) or fd < 3:
+        raise ValueError("invalid provisioned FD")
+    before = os.fstat(fd)
+
+    def stamp(info):
+        return (
+            info.st_uid,
+            info.st_mode,
+            info.st_nlink,
+            info.st_size,
+            info.st_dev,
+            info.st_ino,
+            info.st_ctime_ns,
+            info.st_mtime_ns,
+        )
+
+    if (
+        before.st_uid != 0
+        or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
+        or before.st_mode not in (stat.S_IFREG | 0o400, stat.S_IFREG | 0o600)
+        or before.st_nlink != 1
+        or not 1 <= before.st_size <= maximum
+    ):
+        raise ValueError("unprotected provisioned FD")
+    raw = os.pread(fd, before.st_size + 1, 0)
+    if len(raw) != before.st_size or stamp(before) != stamp(os.fstat(fd)):
+        raise ValueError("provisioned FD changed")
+    return raw
+
+
+def _secret(fd):
+    raw = read_protected_fd(fd, 4096)
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    require(bool(raw) and all(33 <= c < 127 for c in raw))
+    return raw.decode("ascii")
+
+
+def _object(raw, names):
+    require(type(raw) in (dict,) and set(raw) == set(names.split()))
+    return raw
+
+
+def _datetime(value):
+    dt = datetime.fromisoformat(value)
+    require(dt.utcoffset() == timedelta(0))
+    return dt
+
+
+def _db(raw):
+    config = _object(raw, "host port database role password_fd marker")
+    host = config["host"]
+    require(type(host) in (str,) and (host == "127.0.0.1" or _absolute(host)))
+    require(type(config["port"]) in (int,) and 1 <= config["port"] <= 65535)
+    for name in ("database", "role"):
+        require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,62}", config[name]))
+    require(re.fullmatch(r"[a-zA-Z0-9_-]{16,128}", config["marker"]))
+    fd = config["password_fd"]
+    require(fd is None or type(fd) in (int,) and fd >= 3)
+    require(host != "127.0.0.1" or fd is not None)
+    return config
+
+
+def _engine(config):
+    password = (
+        _secret(config["password_fd"]) if config["password_fd"] is not None else ""
+    )
+    if config["host"] == "127.0.0.1":
+        url = URL.create(
+            "postgresql+asyncpg",
+            username=config["role"],
+            database=config["database"],
+            host=config["host"],
+            port=config["port"],
+        )
+    else:
+        url = URL.create(
+            "postgresql+asyncpg",
+            username=config["role"],
+            database=config["database"],
+            query={"host": config["host"], "port": str(config["port"])},
+        )
+    # URL translation can discard a blank password. Pass the empty string at
+    # the driver boundary: asyncpg reads PGPASSWORD/pgpass only for None.
+    # This still permits Unix peer/trust, but cannot supply a password fallback.
+    # Explicit local-only endpoint; no DSN, host list or ambient SSL override.
+    return create_async_engine(
+        url,
+        hide_parameters=True,
+        connect_args={"timeout": 3, "ssl": False, "password": password},
+    )
+
+
+async def _check_db(conn, config):
+    current = (
+        await conn.execute(
+            text(
+                """
+        SELECT current_database(),current_user,session_user,pg_is_in_recovery(),
+          shobj_description(d.oid,'pg_database')
+        FROM pg_database d WHERE d.datname=current_database()
+    """
+            )
+        )
+    ).one()
+    require(
+        current
+        == (config["database"], config["role"], config["role"], False, config["marker"])
+    )
+
+
+def _absolute(path):
+    if type(path) not in (str,) or not path.startswith("/") or len(path) > 1024:
+        return False
+    parsed = PurePosixPath(path)
+    return str(parsed) == path and len(parsed.parts) > 1 and ".." not in parsed.parts
+
+
+def _photo_directory(config):
+    path = config["path"]
+    require(_absolute(path))
+    require(
+        all(type(config[n]) in (int,) and config[n] >= 0 for n in ("uid", "dev", "ino"))
+    )
+
+    def fresh():
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open("/", flags)
+        try:
+            for part in PurePosixPath(path).parts[1:]:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            out, fd = fd, None
+            return out
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    return Directory(fresh, config["uid"], config["dev"], config["ino"])
+
+
+def _identity(spec, provision, now):
+    require(
+        provision["plan_hash"] == spec.plan_hash()
+        and (provision["source"], provision["image"], provision["host"])
+        == (spec.source, spec.image, spec.host)
+        and socket.gethostname() == spec.host
+        and type(provision["restore_generation"]) in (int,)
+        and provision["restore_generation"] >= spec.restore_floor
+        and provision["old_publisher_disabled"] is True
+        and provision["exclusive_authority"] is True
+    )
+    verified, expires = map(
+        _datetime, (provision["verified_at"], provision["valid_until"])
+    )
+    require(verified <= now < expires <= verified + timedelta(minutes=5))
+    return expires
+
+
+async def resolve_runtime(spec, provisioning_fd):
+    """Only trusted explicit local provisioning. DB preflight is read-only."""
+    require(spec.valid() and spec.entry_source == RESOLVER)
+    raw = json.loads(
+        read_protected_fd(provisioning_fd, 16384), object_pairs_hook=_pairs
+    )
+    provision = _object(
+        raw,
+        "plan_hash source image host restore_generation old_publisher_disabled exclusive_authority verified_at valid_until queue_db app_db photo provider community_key_fd reader",
+    )
+    _identity(spec, provision, datetime.now(UTC))
+    queue_db, app_db = _db(provision["queue_db"]), _db(provision["app_db"])
+    require((queue_db["database"], queue_db["role"]) == (spec.database, spec.db_role))
+    photo = _object(provision["photo"], "path uid dev ino initial")
+    require(photo["initial"] is True)
+    provider = _object(
+        provision["provider"],
+        "account token_fd direct_workers_ai hard_free_cap plan_change_controlled allow_unknown_headroom known_exhausted verified_at valid_until",
+    )
+    reader = _object(provision["reader"], "group anchor source token_fd")
+    require(
+        type(reader["group"]) in (int,)
+        and reader["group"] == spec.group
+        and type(reader["anchor"]) in (int,)
+        and 0 < reader["anchor"] < 2**63
+        and reader["source"] == spec.reader_source
+        and (
+            reader["token_fd"] is None
+            or type(reader["token_fd"]) in (int,)
+            and reader["token_fd"] >= 3
+        )
+    )
+    engine = _engine(queue_db)
+    app_engine = None
+
+    @asynccontextmanager
+    async def sessions():
+        nonlocal app_engine
+        if app_engine is None:
+            app_engine = _engine(app_db)
+        async with async_sessionmaker(app_engine)() as session:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            await _check_db(session, app_db)
+            yield session
+
+    async def prove(plan):
+        now = datetime.now(UTC)
+        expires = _identity(plan, provision, now)
+        async with engine.begin() as conn:
+            await conn.execute(text("SET TRANSACTION READ ONLY"))
+            await _check_db(conn, queue_db)
+        return DeploymentProof(
+            plan.plan_hash(),
+            provision["source"],
+            provision["image"],
+            provision["host"],
+            provision["restore_generation"],
+            True,
+            True,
+            expires,
+        )
+
+    async def fresh():
+        await runtime._preflight()
+
+    async def billing(account):
+        async with sessions() as session:
+            row = await ProviderAccountBillingRepository(session).get(
+                "cloudflare", account
+            )
+            if row is not None:
+                session.expunge(row)
+            return row
+
+    async def authority():
+        now = datetime.now(UTC)
+        verified, until = map(
+            _datetime, (provider["verified_at"], provider["valid_until"])
+        )
+        require(
+            provider["account"] == spec.generation_account
+            and provider["direct_workers_ai"] is True
+            and type(provider["hard_free_cap"]) in (int,)
+            and provider["hard_free_cap"] == 10_000
+            and provider["plan_change_controlled"] is True
+            and provider["allow_unknown_headroom"] is True
+            and (
+                provider["known_exhausted"] is None
+                or provider["known_exhausted"] is False
+            )
+            and verified <= now < until <= verified + timedelta(minutes=5)
+        )
+        expires = min(until, await runtime._preflight())
+        return DirectFreeAuthority(
+            spec.generation_account,
+            expires,
+            True,
+            True,
+            True,
+            True,
+            provider["known_exhausted"],
+        )
+
+    async def provider_role():
+        await authority()
+        policy = DailyWorkersFreePolicy(spec.generation_account, billing)
+        require((await policy.evidence()).allowed)
+        key = _secret(provider["token_fd"])
+        settings = SimpleNamespace(
+            CLOUDFLARE_API_TOKEN=key,
+            CLOUDFLARE_ACCOUNT_ID=spec.generation_account,
+            OPEN_ROUTER_API_KEY="",
+            HUGGING_FACE_API_KEY="",
+            POLLEN_API_KEY="",
+        )
+        return ProviderRole(RESOLVER, settings, policy, authority)
+
+    async def community():
+        await fresh()
+        return await ScopedCommunity(
+            sessions,
+            _secret(provision["community_key_fd"]),
+            owner=spec.owner,
+            channel=spec.channel,
+            group=spec.group,
+            source=spec.wall_source,
+        )()
+
+    tracker = None
+
+    async def photo_role():
+        nonlocal tracker
+        await fresh()
+        if tracker is None:
+            scope = Scope(
+                spec.photo_account, spec.group, str(spec.channel), spec.photo_source
+            )
+            tracker = CandidatePhoto(
+                _photo_directory(photo), scope, spec.photo_source, VKPhotoVerifier()
+            )
+        return await tracker.resolve(
+            Active.ABSENT,
+            operation_deadline=int(spec.deadline.timestamp()),
+            initial=True,
+        )
+
+    async def read_role():
+        await fresh()
+        wall = (await community()).secret if reader["token_fd"] is None else None
+        token = wall if wall is not None else _secret(reader["token_fd"])
+        proof = WallRead(
+            spec.group,
+            token,
+            runtime.transport_factory,
+            clock=lambda: int(datetime.now(UTC).timestamp()),
+        )
+        await proof.probe(reader["anchor"])
+        await fresh()
+        return VerifiedReadRole(
+            spec.reader_source,
+            token,
+            spec.group,
+            reader["anchor"],
+            min(
+                int(spec.deadline.timestamp()), int(datetime.now(UTC).timestamp()) + 300
+            ),
+        )
+
+    async def close():
+        await engine.dispose()
+        if app_engine is not None:
+            await app_engine.dispose()
+
+    runtime = Runtime(
+        spec,
+        engine,
+        prove,
+        RoleBindings(provider_role, photo_role, community, read_role),
+        close=close,
+    )
+    return runtime

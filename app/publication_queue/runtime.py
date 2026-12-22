@@ -18,7 +18,7 @@ from app.services.catruler_workers_free import DailyWorkersFreePolicy
 from .domain import Evidence, Slot, digest, utc
 from .generation_adapter import DailyGeneration
 from .prep_worker import DirectFreeAuthority, GenerationQueue, PreparationWorker
-from .runtime_vk import BoundVKTransport, WallRead, role_secret
+from .runtime_vk import BoundVKTransport, VerifiedReadRole, WallRead, role_secret
 from .vk_queue import VKQueue
 from .vk_worker import VKWorker
 
@@ -173,9 +173,15 @@ class Runtime:
         *,
         transport_factory=direct_transport,
         clock=lambda: datetime.now(UTC),
+        close=None,
     ):
         self.spec, self.engine, self.prove, self.roles = spec, engine, prove, roles
         self.transport_factory, self.clock = transport_factory, clock
+        self._close = close
+
+    async def aclose(self):
+        if self._close is not None:
+            await self._close()
 
     async def _preflight(self, *, enforce_window=True):
         spec = self.spec
@@ -238,7 +244,10 @@ class Runtime:
                     True,
                 )
             )
-            return min(proof.valid_until, spec.deadline)
+            end = min(proof.valid_until, spec.deadline)
+            if enforce_window:
+                require(spec.prepare_at <= utc(self.clock()) < end)
+            return end
 
     async def preflight(self):
         try:
@@ -264,7 +273,9 @@ class Runtime:
 
     async def _prep_proof(self):
         require(utc(self.clock()) < self.spec.due)
-        return min(await self._preflight(), self.spec.due)
+        end = min(await self._preflight(), self.spec.due)
+        require(utc(self.clock()) < end)
+        return end
 
     async def _prep_evidence(self):
         return Evidence(
@@ -340,7 +351,15 @@ class Runtime:
             ).prep_once()
         if status.state not in ("ready", "accepted"):
             return "standby"
-        reader = role_secret(await self.roles.reader(), spec.reader_source)
+        read_role = await self.roles.reader()
+        reader = role_secret(read_role, spec.reader_source)
+
+        def reader_current():
+            return type(read_role) is not VerifiedReadRole or read_role.current(
+                spec.group, int(time())
+            )
+
+        require(reader_current())
 
         def gate():
             return _GatedTransport(self._preflight, self.transport_factory)
@@ -363,9 +382,24 @@ class Runtime:
             )
             == (spec.photo_account, spec.group, str(spec.channel), spec.photo_source)
         )
-        require(len({wall, photo, reader}) == 3)
+        require(photo not in (wall, reader))
+        if wall == reader:
+            require(type(read_role) is VerifiedReadRole and reader_current())
+
+        async def send_admitted():
+            await self._preflight()
+            require(candidate.still_current() is True and reader_current())
+
+        def send_transport():
+            return _GatedTransport(send_admitted, self.transport_factory)
+
         transport = BoundVKTransport(
-            spec.group, photo, wall, gate, candidate.still_current
+            spec.group,
+            photo,
+            wall,
+            send_transport,
+            candidate.still_current,
+            reader_current,
         )
         wire = VKAdapter(Platform("vk", str(spec.group), wall, photo, True), 30)
         try:

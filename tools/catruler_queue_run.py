@@ -2,14 +2,15 @@
 
 import argparse
 import asyncio
-import importlib
 import json
-import os
-import re
-import stat
 from datetime import datetime
 from uuid import UUID
 
+from app.publication_queue.deployment_resolver import (
+    RESOLVER,
+    read_protected_fd,
+    resolve_runtime,
+)
 from app.publication_queue.runtime import Runtime, RuntimeSpec
 
 _MAX_SPEC = 8192
@@ -23,24 +24,7 @@ def _pairs(pairs):
 
 
 def read_spec(fd):
-    entry = os.fstat(fd)
-    if (
-        entry.st_uid != 0
-        or entry.st_nlink != 1
-        or entry.st_mode not in (stat.S_IFREG | 0o400, stat.S_IFREG | 0o600)
-        or not 1 <= entry.st_size <= _MAX_SPEC
-    ):
-        raise ValueError("unprotected deployment spec")
-    raw = os.pread(fd, entry.st_size + 1, 0)
-    after = os.fstat(fd)
-    if len(raw) != entry.st_size or (
-        entry.st_dev,
-        entry.st_ino,
-        entry.st_ctime_ns,
-        entry.st_size,
-        entry.st_mode,
-    ) != (after.st_dev, after.st_ino, after.st_ctime_ns, after.st_size, after.st_mode):
-        raise ValueError("deployment spec changed")
+    raw = read_protected_fd(fd, _MAX_SPEC)
     fields = json.loads(raw, object_pairs_hook=_pairs)
     if set(fields) != set(RuntimeSpec.__dataclass_fields__):
         raise ValueError("incomplete spec")
@@ -51,34 +35,28 @@ def read_spec(fd):
     return RuntimeSpec(**fields)
 
 
-def _resolver(name):
-    if not re.fullmatch(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*:[a-zA-Z_]\w*", name):
-        raise ValueError("invalid provisioned resolver")
-    module, symbol = name.split(":")
-    return getattr(importlib.import_module(module), symbol)
-
-
-async def execute(args, *, load_spec=read_spec, load_resolver=_resolver):
+async def execute(args):
     if args.mode is None:
         return "disabled"
     if (
         args.spec_fd is None
-        or args.resolver is None
+        or args.provision_fd is None
+        or args.resolver not in (None, RESOLVER)
         or not 1 <= args.ticks <= 20
         or (args.mode != "tick" and args.ticks != 1)
     ):
         return "not_admitted"
+    runtime = None
     try:
-        spec = load_spec(args.spec_fd)
+        spec = read_spec(args.spec_fd)
         if (
             type(spec) is not RuntimeSpec
             or not spec.valid()
-            or spec.entry_source != args.resolver
+            or spec.entry_source != RESOLVER
         ):
             return "not_admitted"
-        # This is explicitly installed trusted application glue, never discovered.
         async with asyncio.timeout(5):
-            runtime = await load_resolver(args.resolver)(spec)
+            runtime = await resolve_runtime(spec, args.provision_fd)
         if type(runtime) is not Runtime or runtime.spec != spec:
             return "not_admitted"
         if args.mode == "preflight":
@@ -94,12 +72,20 @@ async def execute(args, *, load_spec=read_spec, load_resolver=_resolver):
         return status
     except Exception:
         return "not_admitted"
+    finally:
+        if type(runtime) is Runtime:
+            try:
+                await runtime.aclose()
+            except Exception:
+                # The CLI is exiting; never leak driver/credential diagnostics.
+                pass
 
 
 def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("preflight", "run-once", "tick"), nargs="?")
     parser.add_argument("--spec-fd", type=int)
+    parser.add_argument("--provision-fd", type=int)
     parser.add_argument("--resolver")
     parser.add_argument("--ticks", type=int, default=1)
     return parser.parse_args(argv)

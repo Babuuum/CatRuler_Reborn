@@ -82,7 +82,10 @@ def test_candidate_rejects_bad_file(tmp_path, kind):
     else:
         tmp_path.chmod(0o755)
     assert (
-        asyncio.run(tracker.resolve(Active.ABSENT, expires=200, initial=True)) is None
+        asyncio.run(
+            tracker.resolve(Active.ABSENT, operation_deadline=200, initial=True)
+        )
+        is None
     )
     verify.assert_not_awaited()
 
@@ -112,15 +115,15 @@ def test_candidate_pins_verified_snapshot_once(tmp_path, result):
 
     async def run():
         state = Active.UNKNOWN if result == "unknown" else Active.ABSENT
-        first = await tracker.resolve(state, expires=300, initial=True)
+        first = await tracker.resolve(state, operation_deadline=300, initial=True)
         if result != "good":
             assert first is None
             return
         assert first.still_current()
-        assert await tracker.resolve(Active.GOOD, expires=300) is first
+        assert await tracker.resolve(Active.GOOD, operation_deadline=300) is first
         path.write_text("other")
         assert not first.still_current()
-        assert await tracker.resolve(Active.GOOD, expires=300) is None
+        assert await tracker.resolve(Active.GOOD, operation_deadline=300) is None
 
     asyncio.run(run())
     assert count == int(result != "unknown")
@@ -143,23 +146,17 @@ def test_actual_vk_auth_identity_and_capability(tmp_path):
     _, tracker = candidate(
         tmp_path, VKPhotoVerifier(lambda: httpx.MockTransport(physical))
     )
-    proof = asyncio.run(tracker.resolve(Active.ABSENT, expires=250, initial=True))
+    proof = asyncio.run(
+        tracker.resolve(Active.ABSENT, operation_deadline=250, initial=True)
+    )
     assert proof.still_current()
     assert calls == ["/method/users.get", "/method/photos.getWallUploadServer"]
 
 
 def test_cli_default_and_unprotected_spec(tmp_path):
     async def run():
-        assert (
-            await execute(parse([]), load_spec=lambda _: pytest.fail("spec read"))
-            == "disabled"
-        )
-        assert (
-            await execute(
-                parse(["preflight"]), load_spec=lambda _: pytest.fail("spec read")
-            )
-            == "not_admitted"
-        )
+        assert await execute(parse([])) == "disabled"
+        assert await execute(parse(["preflight"])) == "not_admitted"
 
     asyncio.run(run())
     path = tmp_path / "spec"
@@ -270,12 +267,9 @@ async def provision(f, physical, *, seconds=2):
 
 
 async def cli(runtime, mode):
-    args = parse([mode, "--spec-fd", "7", "--resolver", RESOLVER])
-    return await execute(
-        args,
-        load_spec=lambda fd: runtime.spec,
-        load_resolver=lambda name: AsyncMock(return_value=runtime),
-    )
+    # Old fixture-runtime cases exercise the same service; literal CLI provision is
+    # covered independently by test_deployment_resolver.
+    return await (runtime.preflight() if mode == "preflight" else runtime.once())
 
 
 @pytest.mark.parametrize(
