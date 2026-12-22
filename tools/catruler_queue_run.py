@@ -61,12 +61,16 @@ async def execute(args):
             return "not_admitted"
         async with asyncio.timeout(5):
             runtime = await resolve_runtime(
-                spec, args.provision_fd, preflight=args.mode == "preflight"
+                spec,
+                args.provision_fd,
+                preflight=args.mode in ("preflight", "prepare-preflight"),
             )
         if type(runtime) is not Runtime or runtime.spec != spec:
             return "not_admitted"
         if args.mode == "preflight":
             return await runtime.preflight()
+        if args.mode == "prepare-preflight":
+            return await runtime.preparation_preflight()
         status = "standby"
         async with asyncio.timeout(135):
             for turn in range(args.ticks):
@@ -89,7 +93,11 @@ async def execute(args):
 
 def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("preflight", "run-once", "tick"), nargs="?")
+    parser.add_argument(
+        "mode",
+        choices=("preflight", "prepare-preflight", "run-once", "tick"),
+        nargs="?",
+    )
     parser.add_argument("--spec-fd", type=int)
     parser.add_argument("--provision-fd", type=int)
     parser.add_argument("--resolver")
@@ -110,6 +118,7 @@ def main(argv=None):
             "temp_observed/save_unconfirmed",
             "prep_unresolved",
             "free_cap_exhausted",
+            "billing_blocked",
             "accepted_unverified",
             "no_known_receipt",
         }

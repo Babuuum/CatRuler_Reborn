@@ -18,6 +18,7 @@ from app.services.catruler_workers_free import DailyWorkersFreePolicy
 from .domain import Evidence, Slot, digest, utc
 from .generation_adapter import DailyGeneration
 from .prep_worker import DirectFreeAuthority, GenerationQueue, PreparationWorker
+from .repository import _PREDECESSOR
 from .runtime_vk import BoundVKTransport, VerifiedReadRole, WallRead, role_secret
 from .vk_queue import VKQueue
 from .vk_worker import VKWorker
@@ -25,6 +26,10 @@ from .vk_worker import VKWorker
 
 class RuntimeDeniedError(Exception):
     """No credentials, paths or exceptions are returned to operators."""
+
+
+class BillingEvidenceBlockedError(RuntimeDeniedError):
+    """The admitted Billing Read operation failed closed; do not retry this slot."""
 
 
 def require(condition):
@@ -277,6 +282,39 @@ class Runtime:
         require(utc(self.clock()) < end)
         return end
 
+    async def _check_prep_candidate(self):
+        end = await self._prep_proof()
+        async with self.engine.begin() as conn:
+            await conn.execute(text("SET TRANSACTION READ ONLY"))
+            eligible = (
+                await conn.execute(
+                    text(
+                        f"""
+                SELECT 1 FROM publication_f6.appointment a
+                WHERE a.target=:target AND a.due=:due
+                  AND a.prepare_at=:prepare AND a.deadline=:deadline
+                  AND a.state IN ('pending','preparing') AND {_PREDECESSOR}
+            """
+                    ),
+                    dict(
+                        target=self.spec.target,
+                        due=self.spec.due,
+                        prepare=self.spec.prepare_at,
+                        deadline=self.spec.deadline,
+                    ),
+                )
+            ).scalar_one_or_none()
+        require(eligible == 1 and utc(self.clock()) < end)
+        return end
+
+    async def preparation_preflight(self):
+        try:
+            async with asyncio.timeout(5):
+                await self._check_prep_candidate()
+            return "preflight_ok"
+        except Exception:
+            return "not_admitted"
+
     async def _prep_evidence(self):
         return Evidence(
             self.spec.target,
@@ -309,6 +347,8 @@ class Runtime:
         try:
             async with asyncio.timeout(125):
                 return await self._once()
+        except BillingEvidenceBlockedError:
+            return "billing_blocked"
         except Exception:
             return "not_admitted"
 
@@ -340,11 +380,22 @@ class Runtime:
                 return "standby"
             role = await self.roles.provider()
             require(type(role) is ProviderRole and role.source == spec.entry_source)
+
+            async def before_generation_wire():
+                await self._prep_proof()
+                if role.policy.uses_subscription_evidence:
+                    fresh = await role.authority()
+                    require(
+                        type(fresh) is DirectFreeAuthority
+                        and fresh.account == spec.generation_account
+                        and utc(self.clock()) < fresh.valid_until
+                    )
+
             generator = DailyGeneration(
                 role.settings,
                 role.policy,
                 transport_factory=lambda: _GatedTransport(
-                    self._prep_proof, self.transport_factory
+                    before_generation_wire, self.transport_factory
                 ),
             )
             return await PreparationWorker(

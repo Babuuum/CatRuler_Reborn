@@ -9,14 +9,14 @@ from urllib.parse import parse_qsl
 
 import httpx
 from cryptography.fernet import Fernet
+from sqlalchemy import select, text
 
-from app.core.db.models.models import PlatformEnum
+from app.core.db.models.models import Channel, PlatformEnum, VKChannelConfig
 from app.core.services.posters.vk_auth import (
     TOKEN_PATTERN,
     trusted_upload_url,
     verify_photo_rights,
 )
-from app.repositories.channel_repo import get_external
 
 from .photo_grant_candidate import Active, Directory, Scope, _read
 from .vk_contract import Observation, PhotoRef, positive
@@ -78,8 +78,9 @@ def role_secret(value, source, *, photo=False):
 class ScopedCommunity:
     """Existing encrypted channel field; exact owner/channel/group before decryption."""
 
-    def __init__(self, sessions, key, *, owner, channel, group, source):
+    def __init__(self, sessions, key, *, owner, channel, group, source, view=False):
         self._sessions, self._key = sessions, key
+        self._view = view
         self._owner, self._channel, self._group, self._source = (
             owner,
             channel,
@@ -90,20 +91,49 @@ class ScopedCommunity:
     async def __call__(self):
         try:
             async with self._sessions() as session:
-                channel = await get_external(
-                    session, self._owner, PlatformEnum.vk, str(self._group)
-                )
-                check(
-                    channel is not None
-                    and channel.id == self._channel
-                    and channel.user_id == self._owner
-                    and channel.platform is PlatformEnum.vk
-                    and channel.is_active is True
-                    and channel.vk_config is not None
-                    and channel.vk_config.channel_id == self._channel
-                    and channel.vk_config.group_id == str(self._group)
-                )
-                ciphertext = channel.vk_config._community_token
+                if self._view:
+                    result = await session.execute(
+                        text(
+                            """
+                        SELECT id,user_id,platform,is_active,group_id,channel_id,ciphertext
+                        FROM catruler_scope.vk_publication_channel
+                        WHERE id=:id AND user_id=:owner AND platform='vk' AND is_active
+                          AND group_id=:group AND channel_id=:id
+                    """
+                        ),
+                        dict(
+                            id=self._channel, owner=self._owner, group=str(self._group)
+                        ),
+                    )
+                    row = result.one_or_none()
+                    check(
+                        row is not None
+                        and tuple(row[:6])
+                        == (
+                            self._channel,
+                            self._owner,
+                            "vk",
+                            True,
+                            str(self._group),
+                            self._channel,
+                        )
+                    )
+                    ciphertext = row[6]
+                else:
+                    result = await session.execute(
+                        select(VKChannelConfig._community_token)
+                        .select_from(Channel)
+                        .join(VKChannelConfig, VKChannelConfig.channel_id == Channel.id)
+                        .where(
+                            Channel.id == self._channel,
+                            Channel.user_id == self._owner,
+                            Channel.platform == PlatformEnum.vk,
+                            Channel.is_active.is_(True),
+                            VKChannelConfig.group_id == str(self._group),
+                        )
+                    )
+                    ciphertext = result.scalar_one_or_none()
+                check(type(ciphertext) in (str,) and bool(ciphertext))
             # Same existing storage format with explicitly injected key; no settings singleton.
             token = Fernet(self._key).decrypt(ciphertext.encode()).decode()
             return RoleSecret(self._source, token)

@@ -373,3 +373,128 @@ def test_standalone_preflight_opens_only_queue_db_handle(monkeypatch):
     assert payload["reader"]["token_fd"] is None
     assert payload["community_key_fd"] is None
     assert payload["provider"]["direct_workers_ai"] is False
+
+
+@pytest.mark.parametrize("verdict", ["not_admitted", "preflight_ok"])
+def test_billing_fd_only_after_child_preparation_gate(monkeypatch, verdict):
+    plan, _ = plans(datetime.now(UTC))
+    due = datetime.now(UTC) + timedelta(minutes=1)
+    spec = replace(plan.control, due=due, deadline=due + timedelta(minutes=2))
+    events = []
+    config = {"billing_evidence": {"mode": "free_inferred_no_subscription"}}
+
+    monkeypatch.setattr(supervisor, "read_json", lambda *args: config)
+
+    def provision(
+        spec, stack, now, *, preflight=False, role_record=None, billing_admitted=False
+    ):
+        assert role_record is config
+        events.append(("provision", preflight, billing_admitted))
+        if billing_admitted:
+            assert verdict == "preflight_ok"
+            return {}, {41, 42}
+        return {}, {41}
+
+    def child(spec, stack, payload, fds, mode):
+        events.append(("child", mode, fds))
+        return verdict if mode == "prepare-preflight" else "ready"
+
+    monkeypatch.setattr(supervisor, "_provision", provision)
+    monkeypatch.setattr(supervisor, "_run_child", child)
+    monkeypatch.setattr(supervisor, "_claim_billing", lambda _: True)
+    assert supervisor.run_tick(spec) == (
+        "ready" if verdict == "preflight_ok" else verdict
+    )
+    assert events[:2] == [
+        ("provision", True, False),
+        ("child", "prepare-preflight", {41}),
+    ]
+    assert events[2:] == (
+        [("provision", False, True), ("child", "run-once", {41, 42})]
+        if verdict == "preflight_ok"
+        else []
+    )
+
+
+def test_billing_receipt_survives_restart_and_rejects_wrong_identity(
+    tmp_path, monkeypatch
+):
+    import json
+    from types import SimpleNamespace
+
+    plan, _ = plans(datetime.now(UTC))
+    spec = plan.control
+    state = tmp_path / "billing"
+    state.mkdir(mode=0o700)
+    original_fstat, original_lstat = supervisor.os.fstat, type(state).lstat
+
+    def fake_owner(stat_result):
+        return SimpleNamespace(
+            **{
+                key: (0 if key == "st_uid" else getattr(stat_result, key))
+                for key in (
+                    "st_uid",
+                    "st_mode",
+                    "st_dev",
+                    "st_ino",
+                    "st_nlink",
+                    "st_size",
+                    "st_ctime_ns",
+                    "st_mtime_ns",
+                )
+            }
+        )
+
+    monkeypatch.setattr(supervisor, "BILLING_STATE", state)
+    monkeypatch.setattr(supervisor, "protected_path", lambda path: path)
+    monkeypatch.setattr(
+        supervisor.os, "fstat", lambda fd: fake_owner(original_fstat(fd))
+    )
+    monkeypatch.setattr(
+        type(state),
+        "lstat",
+        lambda path: (
+            fake_owner(original_lstat(path)) if path == state else original_lstat(path)
+        ),
+    )
+    assert supervisor._claim_billing(spec)
+    assert not supervisor._claim_billing(spec)  # same on-disk state, no memory needed
+    different = replace(spec, occurrence=uuid4())
+    assert supervisor._claim_billing(different)
+    receipt = state / f"billing-{spec.plan_hash()}.json"
+    contents = json.loads(receipt.read_text())
+    assert contents["occurrence"] == str(spec.occurrence)
+    receipt.write_text(json.dumps(contents | {"occurrence": str(different.occurrence)}))
+    with pytest.raises(RuntimeDeniedError):
+        supervisor._claim_billing(spec)
+    receipt.unlink()
+    receipt.symlink_to(state / f"billing-{different.plan_hash()}.json")
+    with pytest.raises(OSError):
+        supervisor._claim_billing(spec)
+    state.chmod(0o755)
+    with pytest.raises(RuntimeDeniedError):
+        supervisor._claim_billing(different)
+
+
+def test_publish_stage_never_checks_or_opens_billing_receipt(monkeypatch):
+    plan, _ = plans(datetime.now(UTC) - timedelta(hours=1))
+    conf = {"billing_evidence": {"mode": "free_inferred_no_subscription"}}
+    monkeypatch.setattr(supervisor, "read_json", lambda *args: conf)
+
+    def prevent(*args):
+        pytest.fail("publication stage tried to use a Billing receipt")
+
+    def provision(
+        spec, stack, now, *, preflight=False, role_record=None, billing_admitted=False
+    ):
+        assert not preflight and not billing_admitted and role_record is conf
+        return {}, {41}
+
+    def child(spec, stack, payload, fds, mode):
+        assert fds == {41} and mode == "run-once"
+        return "confirmed"
+
+    monkeypatch.setattr(supervisor, "_claim_billing", prevent)
+    monkeypatch.setattr(supervisor, "_provision", provision)
+    monkeypatch.setattr(supervisor, "_run_child", child)
+    assert supervisor.run_tick(plan.control) == "confirmed"

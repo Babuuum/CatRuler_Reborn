@@ -41,8 +41,9 @@ No secret goes into a command argument or into the journal.
    frame_hashes, bridge_refs, accepted_at, post_id. Never grant table-wide
    UPDATE on appointment, nor INSERT/DELETE or UPDATE on its roster columns.
    Role must not own/be a member of its administrator or be able to change
-   policy, target, arm, schema or roster. Application DB role has read-only
-   access to the existing channel and account-billing fields. Use peer with
+   policy, target, arm, schema or roster. For the live Billing Read mode, create
+   a separate app login with only CONNECT and the two exact scope views below
+   (no base-table rights or administrator memberships). Use peer with
    explicit OS mapping or local-loopback scoped passwords; avoid /tmp Unix paths
    with the service's sandbox.
 4. The designated photo directory must be anchored using its actual device
@@ -92,13 +93,38 @@ atomically. The formats are validated, not shell-evaluated.
   projection persists only for the unit instance; restart on approved key change. Other named references are root-only raw files under `roles/`.
   The existing encrypted community role is retrieved from the scoped app DB.
   Reader anchor is an actual previously established wall post; do not guess it.
-* `free.json`: actual trusted per-account evidence with the provider fields
-  in the resolver contract except `token_fd`, observed and expiring in at
-  most five minutes. Do not advance timestamps from cached evidence. The
-  supervisor also demands the existing account-specific billing evidence via
-  the app resolver. A recurring trusted Free evidence producer has not yet
-  been established for the deployment; without it the service intentionally
-  cannot sustain a three-day run. Hard free cap does not imply available quota.
+* `roles.json.billing_evidence` optionally enables recurring evidence:
+  `{"mode":"free_inferred_no_subscription","account":"<exact account>","plan_change_controlled":true}`.
+  Only use an already-authorized owner-controlled exact account; the separate
+  root-owned 0400/0600 `roles/billing-read` credential needs Cloudflare **Billing Read**
+  for that account, never generation, access mutation, or subscription write.
+  This mode does not read `free.json`. A fixed preflight first proves the
+  current host/DB/arm/epoch, prep slot and predecessor without opening any
+  operational credential. Only after admission does a new child get the
+  dedicated descriptor and obtain one bounded, TLS-verified GET to the exact
+  account's unfiltered `/subscriptions` endpoint. A successful complete
+  page-1/per-page-25 empty result plus the historical exact owner-observed
+  Workers Free database row yields `free_inferred_no_subscription`, not a
+  dashboard observation and not a remaining-quota assertion. Paid/unknown or
+  contradictory evidence, missing scope, nonempty/malformed/incomplete pages,
+  denied access, timeouts and redirects stop generation. A fresh proof is reused
+  only for the same admitted preparation, maximum five minutes or its earlier
+  deadline; no timestamp extension or re-stamping of app rows. The last gate
+  rechecks proof and policy before any cost call. Direct Workers AI only;
+  no Gateway, changed account, paid fallback, upgrade, or retry of probe
+  within or after interruption of the admitted operation. The root-owned
+  systemd StateDirectory `/var/lib/catruler-queue` records a durable once-only
+  receipt for the exact occurrence/plan before opening its Billing descriptor.
+  Preserve these receipts alongside the database across restores; never delete
+  them to retry or rearm an occurrence. A ready independently proven material
+  stage can still publish inside its existing window, without the Billing
+  descriptor or another subscription request.
+* Without explicit recurring mode, `free.json` is the unchanged manual
+  path: trusted per-account evidence with the prior provider fields except
+  `token_fd`, observed and expiring in at most five minutes. Do not advance
+  timestamps from cached evidence. The existing app observation must pass its
+  original 24-hour limit. With recurring mode, actual quota and successful
+  publication still require independent confirmation.
 * `plan.json`: `{"control": <exact RuntimeSpec>, "run": []}` initially.
   The UTC due and deadline must be genuinely future; materialization requires
   time remaining before T−10. For the later pilot, use the *identical* control
@@ -107,6 +133,29 @@ atomically. The formats are validated, not shell-evaluated.
   IDs. Do not edit plan identity after writing the arms. Terminal predecessor
   UNKNOWN/denied blocks subsequent sends; operator must reconcile it rather
   than create a replacement roster.
+
+## Exact application grants (recurring Billing Read mode)
+
+Run `psql -X -v ON_ERROR_STOP=1 -v owner_id=... -v channel_id=... -v group_id=...
+-v cloudflare_account=... -v app_role=... -f deploy/catruler-queue/app-scope.sql`
+as the existing trusted app schema administrator on the verified application
+database; arguments are identifiers, never credentials. The app role must be
+separate and not inherit SELECT or write rights on any app base table. Grant
+CONNECT as needed and only the schema/view rights from the template. The
+security-barrier VK view exposes only the intended active VK channel and
+ciphertext; no Telegram credential table is accessed. The second view exposes
+only the exact account's existing billing status metadata; the runtime makes
+no dashboard/DB observation writes. The runtime verifies both bindings again
+and rejects missing/multiple rows or broad effective privileges. The read-only
+ACL check covers the role, role memberships (including roles it can become),
+effective PUBLIC/direct/inherited table and column privileges, required
+security-barrier views, and owner/admin/schema mutation privileges. This
+installation template never removes existing grants implicitly: use a fresh
+least-privilege app role or independently reconcile existing grants before
+admission. Do not install an ad hoc broader view.
+
+Cloudflare references: [List account subscriptions](https://developers.cloudflare.com/api/accounts/subscriptions/methods/get/)
+and [Workers plan and billing](https://developers.cloudflare.com/workers/platform/pricing/).
 
 ## Commands (only once each authority has been verified)
 

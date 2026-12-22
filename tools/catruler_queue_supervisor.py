@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 from contextlib import ExitStack
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
@@ -23,11 +24,13 @@ from app.publication_queue.deployment_resolver import (
     read_protected_fd,
 )
 from app.publication_queue.runtime import require
+from app.services.cloudflare_billing_evidence import MODE
 from tools.catruler_queue_install import load_plan
 
 CONFIG = Path("/etc/catruler-queue")
 BUNDLE = Path("/opt/catruler-queue/release")
 STATE = Path("/run/catruler-queue")
+BILLING_STATE = Path("/var/lib/catruler-queue")
 PYTHON = BUNDLE / "venv/bin/python"
 USER = "catruler-queue"
 SYSTEMD_PROVIDER = Path("/run/credentials/catruler-queue.service/cloudflare-existing")
@@ -49,6 +52,7 @@ _TERMINAL = frozenset(
         "prep_unresolved",
         "free_cap_exhausted",
         "accepted_unverified",
+        "billing_blocked",
         "no_known_receipt",
         "rejected",
         "prep_failed",
@@ -261,19 +265,43 @@ def _role(ref, stack):
     require(
         type(ref) in (str,)
         and ref
-        in {"queue-password", "app-password", "provider", "community-key", "reader"}
+        in {
+            "queue-password",
+            "app-password",
+            "provider",
+            "community-key",
+            "reader",
+            "billing-read",
+        }
     )
     fd = open_fd(CONFIG / "roles" / ref, stack)
     # The resolver checks permissions privately at the boundary before use.
     return fd
 
 
-def _provision(spec, stack, now, *, preflight=False):
+def _provision(
+    spec, stack, now, *, preflight=False, role_record=None, billing_admitted=False
+):
     policy = read_json(CONFIG / "local.json", stack)
     seal = read_json(CONFIG / "bundle.json", stack, 4_000_000)
     check_local(spec, policy, seal)
-    record = read_json(CONFIG / "roles.json", stack)
-    _object(record, "queue_db app_db photo provider community_key_fd reader")
+    record = (
+        read_json(CONFIG / "roles.json", stack)
+        if role_record is None
+        else deepcopy(role_record)
+    )
+    live_billing = isinstance(record, dict) and "billing_evidence" in record
+    fields = "queue_db app_db photo provider community_key_fd reader"
+    _object(record, fields + (" billing_evidence" if live_billing else ""))
+    if live_billing:
+        settings = _object(
+            record.pop("billing_evidence"), "mode account plan_change_controlled"
+        )
+        require(
+            settings["mode"] == MODE
+            and settings["account"] == spec.generation_account
+            and settings["plan_change_controlled"] is True
+        )
     require(record["queue_db"]["marker"] == policy["queue_marker"])
     require(record["community_key_fd"] == "community-key")
     source = record["provider"]
@@ -312,29 +340,51 @@ def _provision(spec, stack, now, *, preflight=False):
             valid_until=until.isoformat(),
         )
         record["community_key_fd"] = None
+        if live_billing:
+            record["provider"].update(billing_mode=MODE, billing_fd=None)
     else:
-        evidence = read_json(CONFIG / "free.json", stack)
-        _object(
-            evidence,
-            "account direct_workers_ai hard_free_cap plan_change_controlled "
-            "allow_unknown_headroom known_exhausted verified_at valid_until",
-        )
-        observed, until = map(
-            _datetime, (evidence["verified_at"], evidence["valid_until"])
-        )
-        require(
-            observed <= now < until <= observed + timedelta(minutes=5)
-            and evidence["account"] == spec.generation_account
-            and evidence["direct_workers_ai"] is True
-            and type(evidence["hard_free_cap"]) in (int,)
-            and evidence["hard_free_cap"] == 10000
-            and evidence["plan_change_controlled"] is True
-            and evidence["allow_unknown_headroom"] is True
-            and (
-                evidence["known_exhausted"] is None
-                or evidence["known_exhausted"] is False
+        if live_billing:
+            until = now + timedelta(
+                minutes=5
+            )  # Host proof only, not a Free observation.
+            billing_fd = _role("billing-read", stack) if billing_admitted else None
+            if billing_fd is not None:
+                fds.add(billing_fd)
+            evidence = dict(
+                billing_mode=MODE,
+                billing_fd=billing_fd,
+                account=spec.generation_account,
+                direct_workers_ai=True,
+                hard_free_cap=10000,
+                plan_change_controlled=True,
+                allow_unknown_headroom=True,
+                known_exhausted=None,
+                verified_at=None,
+                valid_until=None,
             )
-        )
+        else:
+            evidence = read_json(CONFIG / "free.json", stack)
+            _object(
+                evidence,
+                "account direct_workers_ai hard_free_cap plan_change_controlled "
+                "allow_unknown_headroom known_exhausted verified_at valid_until",
+            )
+            observed, until = map(
+                _datetime, (evidence["verified_at"], evidence["valid_until"])
+            )
+            require(
+                observed <= now < until <= observed + timedelta(minutes=5)
+                and evidence["account"] == spec.generation_account
+                and evidence["direct_workers_ai"] is True
+                and type(evidence["hard_free_cap"]) in (int,)
+                and evidence["hard_free_cap"] == 10000
+                and evidence["plan_change_controlled"] is True
+                and evidence["allow_unknown_headroom"] is True
+                and (
+                    evidence["known_exhausted"] is None
+                    or evidence["known_exhausted"] is False
+                )
+            )
         if source == "provider":
             provider_fd = _role("provider", stack)
             record["provider"] = dict(evidence, token_fd=provider_fd)
@@ -400,40 +450,120 @@ def _descriptor(data, stack):
     return open_fd(path, stack)
 
 
+def _state_identity(fd):
+    anchor = os.fstat(fd)
+    current = BILLING_STATE.lstat()
+    require(
+        anchor.st_uid == current.st_uid == 0
+        and anchor.st_mode == current.st_mode == (stat.S_IFDIR | 0o700)
+        and (anchor.st_dev, anchor.st_ino) == (current.st_dev, current.st_ino)
+    )
+
+
+def _claim_billing(spec):
+    """Durably spend the local once-per-occurrence Billing operation."""
+    digest = spec.plan_hash()
+    require(re.fullmatch(r"[a-f0-9]{64}", digest))
+    name = f"billing-{digest}.json"
+    expected = json.dumps(
+        dict(mode=MODE, plan_hash=digest, occurrence=str(spec.occurrence)),
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    nofollow = os.O_NOFOLLOW | os.O_CLOEXEC
+    with ExitStack() as stack:
+        directory = os.open(protected_path(BILLING_STATE), os.O_DIRECTORY | nofollow)
+        stack.callback(os.close, directory)
+        _state_identity(directory)
+        try:
+            fd = os.open(
+                name,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | nofollow,
+                0o600,
+                dir_fd=directory,
+            )
+        except FileExistsError:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | nofollow, dir_fd=directory)
+            stack.callback(os.close, fd)
+            require(read_protected_fd(fd, 512) == expected)
+            _state_identity(directory)
+            return False
+        with os.fdopen(fd, "wb") as file:
+            require(file.write(expected) == len(expected))
+            file.flush()
+            os.fsync(file.fileno())
+        os.fsync(directory)
+        _state_identity(directory)
+    return True
+
+
 def run_tick(spec, *, preflight=False):
     with ExitStack() as stack:
-        payload, fds = _provision(spec, stack, datetime.now(UTC), preflight=preflight)
-        spec_fd = _descriptor(vars(spec), stack)
-        provision_fd = _descriptor(payload, stack)
-        role = pwd.getpwnam(USER)
-        require(role.pw_uid != 0 and role.pw_gid != 0)
-        argv = [
-            str(PYTHON),
-            "-s",
-            "-B",
-            "-m",
-            "tools.catruler_queue_run",
-            "preflight" if preflight else "run-once",
-            "--spec-fd",
-            str(spec_fd),
-            "--provision-fd",
-            str(provision_fd),
-        ]
-        with subprocess.Popen(
-            argv,
-            cwd=BUNDLE,
-            env=_ENV,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            user=role.pw_uid,
-            group=role.pw_gid,
-            extra_groups=[],
-            pass_fds=(spec_fd, provision_fd, *fds),
-            start_new_session=True,
-            text=True,
-        ) as proc:
-            return child_status(proc, preflight=preflight)
+        role_record = read_json(CONFIG / "roles.json", stack)
+        now = datetime.now(UTC)
+        billing = not preflight and (
+            isinstance(role_record, dict)
+            and "billing_evidence" in role_record
+            and spec.prepare_at <= now < spec.due
+        )
+        if billing:
+            with ExitStack() as queue_only:
+                payload, fds = _provision(
+                    spec, queue_only, now, preflight=True, role_record=role_record
+                )
+                status = _run_child(spec, queue_only, payload, fds, "prepare-preflight")
+            if status != "preflight_ok":
+                return status
+            now = datetime.now(UTC)
+            if not spec.prepare_at <= now < spec.due:
+                return "standby"
+            if not _claim_billing(spec):
+                return "billing_blocked"
+        payload, fds = _provision(
+            spec,
+            stack,
+            now,
+            preflight=preflight,
+            role_record=role_record,
+            billing_admitted=billing,
+        )
+        return _run_child(
+            spec, stack, payload, fds, "preflight" if preflight else "run-once"
+        )
+
+
+def _run_child(spec, stack, payload, fds, mode):
+    spec_fd = _descriptor(vars(spec), stack)
+    provision_fd = _descriptor(payload, stack)
+    role = pwd.getpwnam(USER)
+    require(role.pw_uid != 0 and role.pw_gid != 0)
+    argv = [
+        str(PYTHON),
+        "-s",
+        "-B",
+        "-m",
+        "tools.catruler_queue_run",
+        mode,
+        "--spec-fd",
+        str(spec_fd),
+        "--provision-fd",
+        str(provision_fd),
+    ]
+    with subprocess.Popen(
+        argv,
+        cwd=BUNDLE,
+        env=_ENV,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        user=role.pw_uid,
+        group=role.pw_gid,
+        extra_groups=[],
+        pass_fds=(spec_fd, provision_fd, *fds),
+        start_new_session=True,
+        text=True,
+    ) as proc:
+        return child_status(proc, preflight=(mode != "run-once"))
 
 
 def child_status(proc, *, preflight=False, stop=_STOP, budget=135):

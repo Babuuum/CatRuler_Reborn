@@ -15,6 +15,7 @@ from cryptography.fernet import Fernet
 
 from app.publication_queue.deployment_resolver import RESOLVER
 from app.publication_queue.runtime import RuntimeSpec
+from f6_tests.test_cloudflare_billing_evidence import BILLING_TOKEN, CANONICAL
 from f6_tests.test_generation_adapter import ACCOUNT, TOKEN, response
 from f6_tests.test_runtime_queue import PHOTO, READER, WALL, candidate
 from f6_tests.test_vk_durable import cluster, scenario  # noqa: F401
@@ -95,12 +96,39 @@ def test_raw_photo_proof_expires_without_oauth_metadata(tmp_path):
         "marker",
         "old_running",
         "stale_epoch",
+        "billing_live",
+        "billing_missing",
+        "billing_paid",
+        "billing_ambiguous",
+        "billing_denied_scope",
+        "billing_predecessor_unknown",
+        "billing_base_column",
+        "billing_inherited_write",
+        "billing_set_role_select",
+        "billing_public_column",
     ],
 )
 def test_literal_cli_pg_and_mock_wire(
     cluster, tmp_path, monkeypatch, mode  # noqa: F811
 ):  # noqa: F811
     async def check(f):
+        live_billing = mode.startswith("billing_")
+        if live_billing:
+            original_dns = socket.getaddrinfo
+
+            def fixture_dns(host, *args, **kwargs):
+                if host != "127.0.0.1":
+                    pytest.fail("unapproved DNS in disposable Billing fixture")
+                return original_dns(host, *args, **kwargs)
+
+            monkeypatch.setattr(socket, "getaddrinfo", fixture_dns)
+        app_role = "app_ro_" + uuid4().hex if live_billing else None
+        app_password = uuid4().hex
+        app_parent = (
+            "app_broad_" + uuid4().hex
+            if mode in ("billing_inherited_write", "billing_set_role_select")
+            else None
+        )
         await f.sql("DELETE FROM publication_f6.appointment")
         await f.sql(
             "INSERT INTO publication_f6.free_policy VALUES (:account,10)",
@@ -113,7 +141,10 @@ def test_literal_cli_pg_and_mock_wire(
         url, marker = cluster
         assert marker is not None
         due = (
-            await f.sql("SELECT clock_timestamp()+interval '3 seconds'")
+            await f.sql(
+                "SELECT clock_timestamp()+make_interval(secs=>:seconds)",
+                seconds=8 if live_billing else 3,
+            )
         ).scalar_one()
         owner, channel = uuid4(), uuid4()
         spec = RuntimeSpec(
@@ -145,7 +176,7 @@ def test_literal_cli_pg_and_mock_wire(
             due=due,
             hash=spec.plan_hash(),
         )
-        if mode == "stale_epoch":
+        if mode in ("stale_epoch", "billing_denied_scope"):
             await f.sql("UPDATE publication_f6.target SET epoch=2")
         fixture_root = tmp_path / "synthetic-root"
         fixture_root.mkdir(mode=0o700)
@@ -283,6 +314,41 @@ def test_literal_cli_pg_and_mock_wire(
                 ),
             },
         }
+        if live_billing:
+            await f.sql(f"CREATE ROLE {app_role} LOGIN PASSWORD '{app_password}'")
+            config["app_db"] = db | dict(
+                role=app_role, password_fd=fd("app-password", app_password.encode())
+            )
+            config["provider"].update(
+                billing_mode="free_inferred_no_subscription",
+                billing_fd=fd("billing-read", BILLING_TOKEN.encode()),
+                verified_at=None,
+                valid_until=None,
+            )
+            predecessor = (
+                due - timedelta(hours=1)
+                if mode == "billing_predecessor_unknown"
+                else None
+            )
+            if predecessor:
+                await f.sql(
+                    """
+                    INSERT INTO publication_f6.appointment(target,due,prepare_at,deadline,state)
+                    VALUES('one',:prev,:prev,:prev_end,'unknown')
+                """,
+                    prev=predecessor,
+                    prev_end=predecessor + timedelta(minutes=1),
+                )
+            await f.sql(
+                """
+                INSERT INTO publication_f6.appointment(target,due,prepare_at,deadline,predecessor)
+                VALUES('one',:due,:prep,:end,:predecessor)
+            """,
+                due=due,
+                prep=spec.prepare_at,
+                end=spec.deadline,
+                predecessor=predecessor,
+            )
         if mode == "protected_dotenv":
             config["provider"]["protected_dotenv"] = True
         args = [
@@ -291,6 +357,16 @@ def test_literal_cli_pg_and_mock_wire(
             "--provision-fd",
             str(fd("provision", encode(config))),
         ]
+        if live_billing:
+            preflight_provider = config["provider"] | {"billing_fd": None}
+            preflight_config = config | {
+                "provider": preflight_provider,
+                "app_db": config["app_db"] | {"password_fd": None},
+                "community_key_fd": None,
+            }
+            preflight_args = args[:3] + [str(fd("preflight", encode(preflight_config)))]
+        else:
+            preflight_args = args
         calls = []
 
         async def physical(req):
@@ -302,6 +378,25 @@ def test_literal_cli_pg_and_mock_wire(
                 else {}
             )
             if req.url.host == "api.cloudflare.com":
+                if method == "subscriptions":
+                    assert live_billing and req.method == "GET"
+                    assert not req.url.query
+                    assert req.headers["authorization"] == "Bearer " + BILLING_TOKEN
+                    if mode == "billing_ambiguous":
+                        return httpx.Response(
+                            200,
+                            json=CANONICAL
+                            | {
+                                "result_info": {
+                                    "page": 1,
+                                    "per_page": 25,
+                                    "cursor": "unknown",
+                                }
+                            },
+                        )
+                    return httpx.Response(200, json=CANONICAL)
+                if live_billing:
+                    assert req.headers["authorization"] == "Bearer " + TOKEN
                 return response(
                     sum(
                         name.startswith("@") or name.endswith(("-flash", "-4b"))
@@ -401,18 +496,132 @@ def test_literal_cli_pg_and_mock_wire(
                 channel=actual_channel,
                 token=Fernet(key).encrypt(WALL.encode()).decode(),
             )
-            await f.sql(
-                """INSERT INTO provider_account_billing VALUES
-                ('cloudflare',:account,false,:status,clock_timestamp(),'unverified',NULL,NULL,NULL)""",
-                account=ACCOUNT,
-                status={"paid": "paid", "unknown_free": "unknown"}.get(mode, "free"),
-            )
-            preflight = await execute(parse(["preflight", *args]))
+            if mode != "billing_missing":
+                await f.sql(
+                    """INSERT INTO provider_account_billing VALUES
+                    ('cloudflare',:account,false,:status,
+                      clock_timestamp() - make_interval(days=>:age),
+                      'unverified',NULL,NULL,NULL)""",
+                    account=ACCOUNT,
+                    status={
+                        "paid": "paid",
+                        "billing_paid": "paid",
+                        "unknown_free": "unknown",
+                    }.get(mode, "free"),
+                    age=3 if live_billing else 0,
+                )
+            if live_billing:
+                from pathlib import Path
+
+                from sqlalchemy import text
+                from sqlalchemy.exc import DBAPIError
+
+                unrelated = uuid4()
+                await f.sql(
+                    "INSERT INTO channels VALUES (:channel,:owner,'vk','unrelated',true,localtimestamp)",
+                    channel=unrelated,
+                    owner=owner,
+                )
+                await f.sql(
+                    "INSERT INTO vk_channel_configs VALUES (:id,:channel,'8','not-authorized')",
+                    id=uuid4(),
+                    channel=unrelated,
+                )
+                await f.sql(
+                    """
+                    INSERT INTO provider_account_billing VALUES
+                    ('cloudflare',:account,false,'paid',clock_timestamp(),'unverified',NULL,NULL,NULL)
+                """,
+                    account="f" * 32,
+                )
+                # Execute the shipped corrected scope template with synthetic
+                # typed psql literals expanded without touching real credentials.
+                script = Path("deploy/catruler-queue/app-scope.sql").read_text()
+                for name, val in dict(
+                    owner_id=owner,
+                    channel_id=channel,
+                    group_id=7,
+                    cloudflare_account=ACCOUNT,
+                ).items():
+                    script = script.replace(":'" + name + "'", f"'{val}'")
+                script = script.replace(':"app_role"', f'"{app_role}"')
+                async with f.engine.begin() as conn:
+                    statements = "\n".join(
+                        line
+                        for line in script.splitlines()
+                        if not line.startswith("--")
+                    ).split(";")
+                    for command in statements:
+                        if command.strip() not in ("BEGIN", "COMMIT", ""):
+                            await conn.execute(text(command))
+                for base in (
+                    "channels",
+                    "tg_channel_configs",
+                    "vk_channel_configs",
+                    "provider_account_billing",
+                ):
+                    with pytest.raises(DBAPIError):
+                        async with f.engine.begin() as conn:
+                            await conn.execute(text(f"SET LOCAL ROLE {app_role}"))
+                            await conn.execute(text(f"SELECT * FROM {base}"))
+                async with f.engine.begin() as conn:
+                    await conn.execute(text(f"SET LOCAL ROLE {app_role}"))
+                    assert (
+                        await conn.execute(
+                            text("SELECT id FROM catruler_scope.vk_publication_channel")
+                        )
+                    ).all() == [(channel,)]
+                    accounts = (
+                        await conn.execute(
+                            text(
+                                "SELECT account_id FROM catruler_scope.cloudflare_billing_evidence"
+                            )
+                        )
+                    ).all()
+                    assert accounts == (
+                        [] if mode == "billing_missing" else [(ACCOUNT,)]
+                    )
+                if mode == "billing_base_column":
+                    await f.sql(
+                        f"GRANT SELECT(community_token) ON vk_channel_configs TO {app_role}"
+                    )
+                if mode == "billing_public_column":
+                    await f.sql(
+                        "GRANT SELECT(community_token) ON vk_channel_configs TO PUBLIC"
+                    )
+                if app_parent is not None:
+                    await f.sql(f"CREATE ROLE {app_parent} NOLOGIN")
+                    if mode == "billing_inherited_write":
+                        await f.sql(
+                            f"GRANT UPDATE(dashboard_status) ON provider_account_billing TO {app_parent}"
+                        )
+                        await f.sql(f"GRANT {app_parent} TO {app_role}")
+                    else:
+                        await f.sql(
+                            f"GRANT SELECT(community_token) ON vk_channel_configs TO {app_parent}"
+                        )
+                        await f.sql(
+                            f"GRANT {app_parent} TO {app_role} WITH INHERIT FALSE, SET TRUE"
+                        )
+                snapshot = (
+                    await f.sql(
+                        "SELECT * FROM provider_account_billing ORDER BY account_id"
+                    )
+                ).all()
+
+            preflight = await execute(parse(["preflight", *preflight_args]))
             assert calls == []
-            assert (
-                await f.sql("SELECT count(*) FROM publication_f6.appointment")
-            ).scalar_one() == 0
-            if mode in ("no_reader", "marker", "old_running", "stale_epoch"):
+            if not live_billing:
+                assert (
+                    await f.sql("SELECT count(*) FROM publication_f6.appointment")
+                ).scalar_one() == 0
+            if mode in (
+                "no_reader",
+                "marker",
+                "old_running",
+                "stale_epoch",
+                "billing_denied_scope",
+            ):
                 assert preflight == "not_admitted"
                 assert await execute(parse(["run-once", *args])) == "not_admitted"
                 assert calls == []
@@ -421,6 +630,14 @@ def test_literal_cli_pg_and_mock_wire(
             if mode == "preflight_no_roles":
                 assert calls == []
                 return
+            if live_billing:
+                prep = await execute(parse(["prepare-preflight", *preflight_args]))
+                assert prep == (
+                    "not_admitted"
+                    if mode == "billing_predecessor_unknown"
+                    else "preflight_ok"
+                )
+                assert not calls
             if mode == "race":
                 results = await asyncio.gather(
                     execute(parse(["run-once", *args])),
@@ -431,10 +648,35 @@ def test_literal_cli_pg_and_mock_wire(
                 status = "ready"
             else:
                 status = await execute(parse(["run-once", *args]))
-            if mode in ("paid", "unknown_free"):
+            if mode in ("paid", "unknown_free", "billing_predecessor_unknown"):
                 assert status == "not_admitted" and calls == []
                 return
-            assert status == "ready" and len(calls) == 5
+            if mode in (
+                "billing_missing",
+                "billing_paid",
+                "billing_base_column",
+                "billing_inherited_write",
+                "billing_set_role_select",
+                "billing_public_column",
+            ):
+                assert status == "billing_blocked" and calls == []
+                return
+            if mode == "billing_ambiguous":
+                assert status == "billing_blocked" and calls == ["subscriptions"]
+                return
+            if live_billing:
+                assert (
+                    status == "ready"
+                    and len(calls) == 6
+                    and calls.count("subscriptions") == 1
+                )
+                assert (
+                    await f.sql(
+                        "SELECT * FROM provider_account_billing ORDER BY account_id"
+                    )
+                ).all() == snapshot
+            else:
+                assert status == "ready" and len(calls) == 5
             await asyncio.sleep(
                 max(0, (due - datetime.now(UTC)).total_seconds()) + 0.02
             )
@@ -474,6 +716,13 @@ def test_literal_cli_pg_and_mock_wire(
                 )
                 assert calls.count("photos.saveWallPhoto") == 4
         finally:
+            if app_role is not None:
+                await f.sql("DROP SCHEMA IF EXISTS catruler_scope CASCADE")
+                await f.sql(f"DROP OWNED BY {app_role}")
+                await f.sql(f"DROP ROLE {app_role}")
+                if app_parent is not None:
+                    await f.sql(f"DROP OWNED BY {app_parent}")
+                    await f.sql(f"DROP ROLE {app_parent}")
             for file in files:
                 file.close()
             for table in (

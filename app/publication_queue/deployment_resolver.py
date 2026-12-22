@@ -18,10 +18,18 @@ from app.repositories.provider_account_billing_repo import (
     ProviderAccountBillingRepository,
 )
 from app.services.catruler_workers_free import DailyWorkersFreePolicy
+from app.services.cloudflare_billing_evidence import MODE, SubscriptionEvidence
 
 from .photo_grant_candidate import Active, Directory, Scope
 from .prep_worker import DirectFreeAuthority
-from .runtime import DeploymentProof, ProviderRole, RoleBindings, Runtime, require
+from .runtime import (
+    BillingEvidenceBlockedError,
+    DeploymentProof,
+    ProviderRole,
+    RoleBindings,
+    Runtime,
+    require,
+)
 from .runtime_vk import (
     CandidatePhoto,
     ScopedCommunity,
@@ -169,6 +177,64 @@ async def _check_db(conn, config):
     )
 
 
+async def _check_scoped_app_acl(conn):
+    # Check every role the authenticated principal can become, not only
+    # immediately inherited grants. PostgreSQL's privilege functions include
+    # PUBLIC, owners and column ACLs rather than inspecting grantees by name.
+    await conn.execute(text("SET LOCAL statement_timeout='2s'"))
+    result = await conn.execute(
+        text(
+            """
+        WITH expected(schema_name, relation_name, kind) AS (
+            VALUES ('public','channels','r'),
+                   ('public','vk_channel_configs','r'),
+                   ('public','tg_channel_configs','r'),
+                   ('public','provider_account_billing','r'),
+                   ('catruler_scope','vk_publication_channel','v'),
+                   ('catruler_scope','cloudflare_billing_evidence','v')
+        ), objects AS (
+            SELECT c.oid,c.relowner,c.relkind,c.reloptions,e.kind
+              FROM expected e
+              JOIN pg_catalog.pg_namespace n ON n.nspname=e.schema_name
+              JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=e.relation_name
+        ), reachable AS (
+            SELECT oid,rolsuper,rolbypassrls,rolcreaterole,rolcreatedb,rolreplication
+              FROM pg_catalog.pg_roles
+              WHERE rolname=current_user OR pg_catalog.pg_has_role(oid,'MEMBER')
+        )
+        SELECT (SELECT count(*)=6 FROM objects)
+          AND pg_catalog.has_schema_privilege('catruler_scope','USAGE')
+          AND NOT EXISTS (
+            SELECT 1 FROM reachable r
+            WHERE r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication
+              OR pg_catalog.has_database_privilege(r.oid,current_database(),'CREATE')
+              OR pg_catalog.has_schema_privilege(r.oid,'catruler_scope','CREATE')
+              OR pg_catalog.has_schema_privilege(r.oid,'public','CREATE')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM objects o WHERE o.relkind::text<>o.kind
+              OR (o.kind='v' AND (
+                NOT coalesce(o.reloptions @> ARRAY['security_barrier=true'],false)
+                OR coalesce(o.reloptions @> ARRAY['security_invoker=true'],false)
+                OR NOT pg_catalog.has_table_privilege(o.oid,'SELECT')
+              ))
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM objects o CROSS JOIN reachable r
+            WHERE r.oid=o.relowner
+              OR pg_catalog.has_table_privilege(r.oid,o.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+              OR pg_catalog.has_any_column_privilege(r.oid,o.oid,'INSERT,UPDATE,REFERENCES')
+              OR (o.kind='r' AND (
+                pg_catalog.has_table_privilege(r.oid,o.oid,'SELECT')
+                OR pg_catalog.has_any_column_privilege(r.oid,o.oid,'SELECT')
+              ))
+          )
+    """
+        )
+    )
+    require(result.scalar_one() is True)
+
+
 def _absolute(path):
     if type(path) not in (str,) or not path.startswith("/") or len(path) > 1024:
         return False
@@ -242,6 +308,21 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
     if isinstance(raw_provider, dict) and "protected_dotenv" in raw_provider:
         provider_fields += " protected_dotenv"
         require(raw_provider["protected_dotenv"] is True)
+    live_billing = isinstance(raw_provider, dict) and "billing_mode" in raw_provider
+    if live_billing:
+        provider_fields += " billing_mode billing_fd"
+        require(
+            raw_provider["billing_mode"] == MODE
+            and raw_provider["account"] == spec.generation_account
+            and (
+                (raw_provider["billing_fd"] is None)
+                or (
+                    not preflight
+                    and type(raw_provider["billing_fd"]) in (int,)
+                    and raw_provider["billing_fd"] >= 3
+                )
+            )
+        )
     provider = _object(raw_provider, provider_fields)
     reader = _object(provision["reader"], "group anchor source token_fd")
     require(
@@ -256,6 +337,18 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             and reader["token_fd"] >= 3
         )
     )
+    if live_billing and not preflight and provider["billing_fd"] is not None:
+        require(
+            provider["billing_fd"]
+            not in (
+                provisioning_fd,
+                queue_db["password_fd"],
+                app_db["password_fd"],
+                provider["token_fd"],
+                provision["community_key_fd"],
+                reader["token_fd"],
+            )
+        )
     engine = _engine(queue_db)
     app_engine = None
 
@@ -267,6 +360,8 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
         async with async_sessionmaker(app_engine)() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
             await _check_db(session, app_db)
+            if live_billing:
+                await _check_scoped_app_acl(session)
             yield session
 
     async def prove(plan):
@@ -291,6 +386,20 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
 
     async def billing(account):
         async with sessions() as session:
+            if live_billing:
+                result = await session.execute(
+                    text(
+                        """
+                    SELECT provider,account_id,zero_cost_guaranteed,dashboard_status,
+                           dashboard_observed_at,machine_status,machine_verified_at,machine_expires_at
+                    FROM catruler_scope.cloudflare_billing_evidence
+                    WHERE provider='cloudflare' AND account_id=:account
+                """
+                    ),
+                    dict(account=account),
+                )
+                row = result.mappings().one_or_none()
+                return SimpleNamespace(**row) if row is not None else None
             row = await ProviderAccountBillingRepository(session).get(
                 "cloudflare", account
             )
@@ -298,11 +407,27 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
                 session.expunge(row)
             return row
 
-    async def authority():
-        now = datetime.now(UTC)
-        verified, until = map(
-            _datetime, (provider["verified_at"], provider["valid_until"])
+    bill = None
+    if live_billing and not preflight and provider["billing_fd"] is not None:
+
+        async def admit_billing():
+            return await runtime._check_prep_candidate()
+
+        bill = SubscriptionEvidence(
+            spec.generation_account,
+            spec.plan_hash(),
+            admit_billing,
+            lambda: _secret(provider["billing_fd"]),
         )
+    policy = DailyWorkersFreePolicy(
+        spec.generation_account,
+        billing,
+        billing_proof=bill.get if bill is not None else None,
+        plan_hash=spec.plan_hash() if bill is not None else None,
+    )
+
+    async def authority():
+        require(not preflight)
         require(
             provider["account"] == spec.generation_account
             and provider["direct_workers_ai"] is True
@@ -314,9 +439,24 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
                 provider["known_exhausted"] is None
                 or provider["known_exhausted"] is False
             )
-            and verified <= now < until <= verified + timedelta(minutes=5)
         )
-        expires = min(until, await runtime._preflight())
+        if live_billing:
+            require(bill is not None)
+            boundary = await runtime._check_prep_candidate()
+            if not (await policy.evidence()).allowed:
+                raise BillingEvidenceBlockedError("billing_evidence_unavailable")
+            proof = await bill.get()
+            if proof is None:
+                raise BillingEvidenceBlockedError("billing_evidence_unavailable")
+            expires = min(proof.expires, boundary)
+            require(datetime.now(UTC) < expires)
+        else:
+            now = datetime.now(UTC)
+            verified, until = map(
+                _datetime, (provider["verified_at"], provider["valid_until"])
+            )
+            require(verified <= now < until <= verified + timedelta(minutes=5))
+            expires = min(until, await runtime._preflight())
         return DirectFreeAuthority(
             spec.generation_account,
             expires,
@@ -330,8 +470,8 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
     async def provider_role():
         require(not preflight)
         await authority()
-        policy = DailyWorkersFreePolicy(spec.generation_account, billing)
-        require((await policy.evidence()).allowed)
+        if not live_billing:
+            require((await policy.evidence()).allowed)
         fd = provider["token_fd"]
         key = (
             _provider_token(read_protected_fd(fd, 4096), spec.generation_account)
@@ -357,6 +497,7 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             channel=spec.channel,
             group=spec.group,
             source=spec.wall_source,
+            view=live_billing,
         )()
 
     tracker = None
