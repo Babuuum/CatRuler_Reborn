@@ -5,15 +5,26 @@ cd "$(dirname "$0")/.."
 py="${FR6_PYTHON:-python3.13}"
 if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable ]]; then
   reporter_args=()
-  if [[ "$1" == --runtime-durable && "${2:-}" == --safe-ci-report && $# == 2 ]]; then
-    [[ "${REVIEW_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
-    reporter_args=("$REVIEW_SHA")
-  else
-    [[ $# == 1 ]]
-  fi
+  cohort= lane= anchor= boot=
   pod=(podman --remote=false)
   test "$("${pod[@]}" info --format '{{.Host.Security.Rootless}}')" = true
-  image=$("${pod[@]}" image inspect docker.io/library/postgres:16-alpine --format '{{.Id}}')
+  if [[ "$1" == --runtime-durable ]]; then
+    source offline_tests/f6_pg_owner_proof.sh
+  fi
+  if [[ "$1" == --runtime-durable && "${2:-}" == --safe-ci-cohort && $# == 5 ]]; then
+    [[ "${REVIEW_SHA:-}" =~ ^[0-9a-f]{40}$ && "$3" =~ ^[ABC]$ ]]
+    cohort=$3 image=$4 lane=$5
+    f6_claim_cohort_launch "$lane" "$image" "$cohort" "$REVIEW_SHA" "$PPID"
+    reporter_args=("$REVIEW_SHA" "$cohort")
+  else
+    if [[ "$1" == --runtime-durable && "${2:-}" == --safe-ci-report && $# == 2 ]]; then
+      [[ "${REVIEW_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
+      reporter_args=("$REVIEW_SHA")
+    else
+      [[ $# == 1 ]]
+    fi
+    image=$("${pod[@]}" image inspect docker.io/library/postgres:16-alpine --format '{{.Id}}')
+  fi
   [[ "$image" =~ ^(sha256:)?[0-9a-f]{64}$ ]]
   work=$(mktemp -d)
   proof_pid=
@@ -25,16 +36,38 @@ if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --run
       wait "$proof_pid" || true
     fi
     cid=
+    fixture_end=unverified
+    removed=not_created
+    cleanup_rc=0
     if [[ -s "$work/cid" ]]; then
       read -r cid < "$work/cid" || true
       if [[ "$cid" =~ ^[0-9a-f]{64}$ ]]; then
-        timeout --kill-after=2 8 "${pod[@]}" rm -f "$cid" >/dev/null || rc=1
+        if [[ -n "$cohort" ]]; then
+          fixture_end=$(f6_owner_end_state "$cid" "$image" "$anchor")
+        fi
+        if timeout --kill-after=2 8 "${pod[@]}" rm -f "$cid" >/dev/null; then
+          removed=removed
+        else
+          removed=unverified
+          cleanup_rc=1
+        fi
       else
-        rc=1
+        removed=unverified
+        cleanup_rc=1
       fi
     fi
+    if [[ -n "$cohort" ]]; then
+      printf 'F6_RUNTIME_COHORT cohort=%s phase=after state=%s\n' "$cohort" "$fixture_end"
+    fi
     rm -f -- "$work/cid"
-    rmdir -- "$work" || rc=1
+    rmdir -- "$work" || cleanup_rc=1
+    if [[ -n "$cohort" ]]; then
+      if [[ "$cleanup_rc" != 0 ]]; then removed=unverified; fi
+      printf 'F6_RUNTIME_COHORT cohort=%s phase=cleanup state=%s\n' "$cohort" "$removed"
+      if [[ "$rc" == 0 ]]; then rc=$cleanup_rc; fi
+    elif [[ "$cleanup_rc" != 0 ]]; then
+      rc=$cleanup_rc
+    fi
     exit "$rc"
   }
   trap cleanup_vk EXIT
@@ -67,13 +100,14 @@ if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --run
   (( port >= 1024 && port <= 65535 ))
   proof_env=()
   if [[ "$1" == --runtime-durable ]]; then
-    source offline_tests/f6_pg_owner_proof.sh
+    lifecycle=unverified
     if anchor=$(f6_owner_snapshot "$cid" "$image") &&
        boot=$(f6_owned_pg_stamp "$cid" "$marker") &&
        [[ "$(f6_owner_snapshot "$cid" "$image")" == "$anchor" ]]; then
+      lifecycle=anchored
       coproc F6_PROOF {
         trap - EXIT
-        f6_serve_owner_proof "$cid" "$image" "$anchor" "$boot" "$marker"
+        f6_serve_owner_proof "$cid" "$image" "$anchor" "$boot" "$marker" "$lane"
       }
       proof_pid=$F6_PROOF_PID
       proof_read=${F6_PROOF[0]}
@@ -86,12 +120,15 @@ if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --run
       fi
       exec {proof_read}<&- {proof_write}>&-
     fi
+    if [[ -n "$cohort" ]]; then
+      printf 'F6_RUNTIME_COHORT cohort=%s phase=before state=%s\n' "$cohort" "$lifecycle"
+    fi
   fi
   env -i "${proof_env[@]}" HOME="$work" PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD" VK_FIXTURE_PORT="$port" \
     VK_FIXTURE_PASSWORD="$pass" VK_FIXTURE_MARKER="$marker" "$py" -B - "$1" "${reporter_args[@]}" <<'PYTEST'
 import sys
-if len(sys.argv) == 3:
+if len(sys.argv) in (3, 4):
     import os
     with open(os.devnull, "wb") as sink:
         receipt = os.fdopen(os.dup(1), "w", encoding="ascii", buffering=1)
@@ -135,11 +172,12 @@ args = [
     "--noconftest", "-p", "no:cacheprovider", "-p", "pytest_asyncio.plugin",
     "-o", "xfail_strict=true", *minimum,
 ]
-if len(sys.argv) == 3:
+if len(sys.argv) in (3, 4):
     try:
         from pathlib import Path
         from offline_tests.f6_ci_runtime_reporter import run
-        result = run(receipt, Path.cwd().resolve(), args, sys.argv[2])
+        result = run(receipt, Path.cwd().resolve(), args, sys.argv[2],
+                     cohort=sys.argv[3] if len(sys.argv) == 4 else None)
     except BaseException:
         print("F6_RUNTIME_V1 final outcome=bootstrap_error", file=receipt, flush=True)
         result = 3
