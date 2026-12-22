@@ -538,3 +538,84 @@ def test_factory_error_is_private(leaf, caplog):
     assert asyncio.run(tracker.check()) is Decision.INVALID
     assert not fake.calls
     assert VALUE.decode() not in caplog.text
+
+
+def _unexpected_call(*args):
+    pytest.fail("unexpected comparison, conversion or file access")
+
+
+class _HostileType(type):
+    __eq__ = __ne__ = _unexpected_call
+    __hash__ = type.__hash__
+
+
+class _Int(int, metaclass=_HostileType):
+    __abs__ = __lt__ = __le__ = _unexpected_call
+
+
+class _Float(float, metaclass=_HostileType):
+    __float__ = _unexpected_call
+
+
+class _Str(str, metaclass=_HostileType):
+    __eq__ = __ne__ = strip = _unexpected_call
+
+
+class _Bytes(bytes, metaclass=_HostileType):
+    __len__ = _unexpected_call
+
+
+def test_exact_scope_and_directory_types(monkeypatch):
+    for field in ("account", "channel", "profile", "role"):
+        with pytest.raises(ValueError):
+            replace(SCOPE, **{field: _Str(getattr(SCOPE, field))})
+    assert replace(SCOPE, group=1).group == 1
+    with pytest.raises(ValueError):
+        replace(SCOPE, group=0)
+    with pytest.raises(ValueError):
+        Directory(lambda: 0, 0, 0, -1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", _unexpected_call)
+        patch.setattr(os, "close", _unexpected_call)
+        for value in (True, False, _Int(1)):
+            with pytest.raises(ValueError):
+                replace(SCOPE, group=value)
+            with pytest.raises(ValueError):
+                Directory(lambda: 0, value, 0, 0)
+            directory = Directory(lambda value=value: value, 0, 0, 0)
+            assert photo_grant_candidate._read(directory) is None
+
+
+def test_exact_timestamp_types_and_bounds():
+    limit = 2**53
+    for value in (0, 1 - limit, limit - 1, -0.5, float(limit)):
+        assert photo_grant_candidate._timestamp(value)
+    for value in (
+        True,
+        False,
+        _Int(1),
+        _Float(1.0),
+        -limit,
+        limit,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ):
+        assert not photo_grant_candidate._timestamp(value)
+        fake = Fake()
+        fake.now = value
+        assert asyncio.run(fixture(fake).check()) is Decision.ACTIVE_UNKNOWN
+        assert not fake.calls
+
+
+def test_exact_bytes_for_candidate_and_match():
+    fake = Fake()
+    tracker = fixture(fake)
+    tracker.write(_Bytes(VALUE))
+    assert asyncio.run(tracker.check()) is Decision.INVALID
+    assert not fake.calls
+    tracker.write(VALUE)
+    fake.expected = _Bytes(VALUE)
+    assert asyncio.run(tracker.check()) is Decision.DENIED
+    assert len(fake.calls) == 1

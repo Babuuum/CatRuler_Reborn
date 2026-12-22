@@ -61,6 +61,11 @@ class Failure(Enum):
     UNAVAILABLE = auto()
 
 
+def _is_exact(value: object, expected: type) -> bool:
+    """Reject subclasses (including bool for int) without invoking equality hooks."""
+    return type(value) is expected
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class Scope:
     account: str
@@ -71,11 +76,11 @@ class Scope:
 
     def __post_init__(self):
         for value in (self.account, self.channel, self.profile):
-            if type(value) is not str or not value or value.strip() != value:
+            if not _is_exact(value, str) or not value or value.strip() != value:
                 raise ValueError("missing binding")
-        if type(self.group) is not int or self.group <= 0:
+        if not _is_exact(self.group, int) or self.group <= 0:
             raise ValueError("invalid group")
-        if type(self.role) is not str or self.role != "photo":
+        if not _is_exact(self.role, str) or self.role != "photo":
             raise ValueError("invalid role")
 
 
@@ -88,7 +93,7 @@ class Directory:
 
     def __post_init__(self):
         if not callable(self.fresh_fd) or any(
-            type(n) is not int or n < 0 for n in (self.uid, self.dev, self.ino)
+            not _is_exact(n, int) or n < 0 for n in (self.uid, self.dev, self.ino)
         ):
             raise ValueError("invalid directory binding")
 
@@ -100,7 +105,7 @@ class _Secret:
         self.__value = value
 
     def matches(self, expected: bytes) -> bool:
-        return type(expected) is bytes and compare_digest(self.__value, expected)
+        return _is_exact(expected, bytes) and compare_digest(self.__value, expected)
 
     def _fingerprint(self, key: bytes) -> bytes:
         return blake2b(self.__value, key=key, digest_size=32).digest()
@@ -160,7 +165,7 @@ def _stamp(info: os.stat_result) -> tuple:
 
 def _read(directory: Directory) -> _Snapshot | None:
     parent = directory.fresh_fd()
-    if type(parent) is not int or parent < 0:
+    if not _is_exact(parent, int) or parent < 0:
         return None
     try:
         root = os.fstat(parent)
@@ -200,8 +205,8 @@ def _read(directory: Directory) -> _Snapshot | None:
 
 
 def _timestamp(value: object) -> bool:
-    return (type(value) is int and abs(value) < 2**53) or (
-        type(value) is float and math.isfinite(value)
+    return (_is_exact(value, int) and abs(value) < 2**53) or (
+        _is_exact(value, float) and math.isfinite(value)
     )
 
 
@@ -396,7 +401,7 @@ class MemoryFixture(_Tracker):
             self._revision += 1
             self._candidate = (
                 _parse(synthetic, (self._revision,))
-                if type(synthetic) is bytes and len(synthetic) <= 1026
+                if _is_exact(synthetic, bytes) and len(synthetic) <= 1026
                 else None
             )
 
