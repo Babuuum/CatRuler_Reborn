@@ -299,3 +299,13 @@ CREATE TRIGGER generation_item_sealed
 BEFORE INSERT OR UPDATE OR DELETE ON publication_f6.generation_item
 FOR EACH ROW EXECUTE FUNCTION publication_f6.seal_generation_item();
 REVOKE ALL ON publication_f6.generation_item FROM PUBLIC;
+
+-- Deployment-owned single occurrence permit. The runner never creates/rearms it.
+CREATE TABLE publication_f6.runtime_arm (
+    target text NOT NULL REFERENCES publication_f6.target(name),
+    due timestamptz NOT NULL,
+    plan_hash text NOT NULL CHECK (plan_hash ~ '^[0-9a-f]{64}$'),
+    enabled boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (target,due)
+);
+REVOKE ALL ON publication_f6.runtime_arm FROM PUBLIC;

@@ -42,6 +42,7 @@ class Queue:
             raise ValueError("queue requires hidden SQL parameters and disabled echo")
         self.engine = engine
         self.fixture_clock = fixture_clock
+        self.exact_prep_due = None
 
     async def _now(self, conn: AsyncConnection) -> datetime:
         if self.fixture_clock is not None:
@@ -156,6 +157,9 @@ class Queue:
                     SELECT FROM publication_f6.fixture_item i WHERE (i.target,i.due)=(a.target,a.due)
                     AND NOT i.completed)))))"""
             p = dict(target=e.target, now=now, epoch=e.epoch, group=e.group_id)
+            if prep and self.exact_prep_due is not None:
+                p["exact_prep_due"] = self.exact_prep_due
+                where += " AND a.due=:exact_prep_due"
             if not prep:
                 p["epoch"] = e.epoch
                 where += " AND a.epoch=:epoch"
@@ -485,19 +489,23 @@ class Queue:
             )
             return valid
 
-    async def sweep(self, limit: int = 40) -> int:
+    async def sweep(
+        self, limit: int = 40, *, slot: tuple[str, datetime] | None = None
+    ) -> int:
         if not 1 <= limit <= 100:
             raise ValueError("invalid sweep bound")
+        scope = " AND target=:target AND due=:due" if slot is not None else ""
+        params = dict(zip(("target", "due"), slot)) if slot is not None else {}
         async with self.engine.begin() as conn:
             now = await self._now(conn)
             rows = (
                 await conn.execute(
                     text(
-                        """
+                        f"""
               WITH picked AS MATERIALIZED (
                 SELECT target,due,state,prepare_started FROM publication_f6.appointment
-                WHERE (deadline<=:now AND state IN ('pending','preparing','ready','uploading','intent'))
-                   OR (state='preparing' AND prepare_started AND lease_until<=:now AND (fixture_checkpoint IS NULL OR prep_attempts>=2))
+                WHERE ((deadline<=:now AND state IN ('pending','preparing','ready','uploading','intent'))
+                   OR (state='preparing' AND prepare_started AND lease_until<=:now AND (fixture_checkpoint IS NULL OR prep_attempts>=2))){scope}
                 ORDER BY due,target FOR UPDATE SKIP LOCKED LIMIT :limit
               )
               UPDATE publication_f6.appointment a
@@ -508,7 +516,7 @@ class Queue:
               RETURNING a.target,a.due,a.state
             """
                     ),
-                    dict(now=now, limit=limit),
+                    dict(now=now, limit=limit) | params,
                 )
             ).all()
             for target, due, state in rows:

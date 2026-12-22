@@ -1,4 +1,4 @@
-"""Offline only. A new worker can recover a proof, never upload handles."""
+"""A new worker can recover a proof, never upload handles."""
 
 from time import time
 
@@ -59,9 +59,12 @@ class VKWorker:
             result = await adapter.wall(tuple(saved))
             if pending is None or not await self.queue.finish(lease, pending, result):
                 return "unknown"
-        except BlockedError:
+        except Exception:
             return "unknown" if len(saved) == 4 else "upload_unknown"
-        return await self.verify_known(due, lease.target)
+        try:
+            return await self.verify_known(due, lease.target)
+        except Exception:
+            return "accepted_unverified"
 
     async def verify_known(self, due, target):
         try:

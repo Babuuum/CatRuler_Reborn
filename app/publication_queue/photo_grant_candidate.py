@@ -110,6 +110,9 @@ class _Secret:
     def _fingerprint(self, key: bytes) -> bytes:
         return blake2b(self.__value, key=key, digest_size=32).digest()
 
+    def _for_scoped_verification(self) -> str:
+        return self.__value.decode("ascii")
+
     def __reduce__(self):
         raise TypeError("private candidate")
 
@@ -163,7 +166,7 @@ def _stamp(info: os.stat_result) -> tuple:
     )
 
 
-def _read(directory: Directory) -> _Snapshot | None:
+def _read(directory: Directory, *, live_vk_token: bool = False) -> _Snapshot | None:
     parent = directory.fresh_fd()
     if not _is_exact(parent, int) or parent < 0:
         return None
@@ -197,7 +200,17 @@ def _read(directory: Directory) -> _Snapshot | None:
             current = os.stat("token.txt", dir_fd=parent, follow_symlinks=False)
             if before != _stamp(current) or _stamp(root) != _stamp(os.fstat(parent)):
                 return None
-            return _parse(raw, (_stamp(root), before))
+            version = (_stamp(root), before)
+            if live_vk_token:
+                from app.core.services.posters.vk_auth import TOKEN_PATTERN
+
+                match = re.fullmatch(rb"([A-Za-z0-9._-]{20,1024})(?:\r?\n)?", raw)
+                if match is None or not TOKEN_PATTERN.fullmatch(
+                    match[1].decode("ascii")
+                ):
+                    return None
+                return _Snapshot(version, _Secret(match[1]))
+            return _parse(raw, version)
         finally:
             os.close(fd)
     finally:

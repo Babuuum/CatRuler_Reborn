@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 py="${FR6_PYTHON:-python3.13}"
-if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable ]]; then
+if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable ]]; then
   [[ $# == 1 ]]
   pod=(podman --remote=false)
   test "$("${pod[@]}" info --format '{{.Host.Security.Rootless}}')" = true
@@ -72,6 +72,8 @@ if sys.argv[1] == "--gen-durable":
         "f6_tests/test_generation_adapter.py": 18,
         "f6_tests/test_generation_pg.py": 10,
     }
+if sys.argv[1] == "--runtime-durable":
+    minimum = {"f6_tests/test_runtime_queue.py": 19}
 collected, reports, problems = [], defaultdict(list), []
 
 

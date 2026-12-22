@@ -1,4 +1,4 @@
-"""Inert offline port. No scheduler, database, default network or provider policy."""
+"""Inert VK port; only exact fixture or role-bound runtime transport."""
 
 import asyncio
 from collections.abc import Awaitable, Callable
@@ -14,6 +14,7 @@ from app.core.services.posters.poster import (
     VKRejection,
 )
 
+from .runtime_vk import BoundVKTransport
 from .vk_contract import (
     Attempt,
     Committed,
@@ -103,14 +104,18 @@ class QueueVK:
         self,
         attempt: Attempt,
         wire: VKAdapter,
-        transport: httpx.MockTransport,
+        transport: httpx.MockTransport | BoundVKTransport,
         commit: Callable[[Intent], Awaitable[Committed | None]],
         *,
         qualified: frozenset[tuple[str, int]] = frozenset(),
     ):
         platform = wire.platform
         if not (
-            type(transport) is httpx.MockTransport
+            (
+                type(transport) is httpx.MockTransport
+                or type(transport) is BoundVKTransport
+                and transport.matches(platform)
+            )
             and type(attempt) is Attempt
             and platform.type == "vk"
             and platform.channel_id == str(attempt.group)

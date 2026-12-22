@@ -1,0 +1,374 @@
+"""Explicit, single-occurrence service composition; import has no side effects."""
+
+import asyncio
+import json
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from time import time
+from uuid import UUID
+
+import httpx
+from sqlalchemy import text
+
+from app.core.services.posters.poster import Platform, VKAdapter
+from app.services.catruler_workers_free import DailyWorkersFreePolicy
+
+from .domain import Evidence, Slot, digest, utc
+from .generation_adapter import DailyGeneration
+from .prep_worker import DirectFreeAuthority, GenerationQueue, PreparationWorker
+from .runtime_vk import BoundVKTransport, WallRead, role_secret
+from .vk_queue import VKQueue
+from .vk_worker import VKWorker
+
+
+class RuntimeDeniedError(Exception):
+    """No credentials, paths or exceptions are returned to operators."""
+
+
+def require(condition):
+    if not condition:
+        raise RuntimeDeniedError("runtime_not_admitted")
+
+
+@dataclass(frozen=True)
+class RuntimeSpec:
+    source: str
+    image: str
+    host: str
+    schema: str
+    database: str
+    db_role: str
+    restore_floor: int
+    target: str
+    owner: UUID
+    channel: UUID
+    group: int
+    photo_account: str
+    generation_account: str
+    occurrence: UUID
+    due: datetime
+    deadline: datetime
+    epoch: int
+    photo_source: str
+    wall_source: str
+    reader_source: str
+    entry_source: str
+    enabled: bool = False
+
+    def valid(self) -> bool:
+        return bool(
+            self.enabled is True
+            and re.fullmatch(r"[a-f0-9]{40}", self.source)
+            and re.fullmatch(r"sha256:[a-f0-9]{64}", self.image)
+            and self.schema == "publication_f6"
+            and all(
+                type(value) in (str,)
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", value)
+                for value in (
+                    self.host,
+                    self.database,
+                    self.db_role,
+                    self.target,
+                    self.photo_source,
+                    self.wall_source,
+                    self.reader_source,
+                    self.entry_source,
+                )
+            )
+            and len(
+                {
+                    self.photo_source,
+                    self.wall_source,
+                    self.reader_source,
+                    self.entry_source,
+                }
+            )
+            == 4
+            and all(
+                type(value) in (UUID,) and value.int
+                for value in (self.owner, self.channel, self.occurrence)
+            )
+            and all(
+                type(value) in (int,) and 0 < value < 2**31
+                for value in (self.group, self.epoch, self.restore_floor)
+            )
+            and re.fullmatch(r"[1-9][0-9]{0,18}", self.photo_account)
+            and re.fullmatch(r"[a-f0-9]{32}", self.generation_account)
+            and self.due.utcoffset() == timedelta(0)
+            and self.deadline.utcoffset() == timedelta(0)
+            and timedelta(0) < self.deadline - self.due <= timedelta(minutes=5)
+        )
+
+    @property
+    def prepare_at(self):
+        return self.due - timedelta(minutes=10)
+
+    def plan_hash(self):
+        return digest(
+            json.dumps(
+                {key: str(value) for key, value in vars(self).items()},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        )
+
+
+@dataclass(frozen=True)
+class DeploymentProof:
+    plan_hash: str
+    source: str
+    image: str
+    host: str
+    restore_generation: int
+    old_publisher_disabled: bool
+    exclusive_authority: bool
+    valid_until: datetime
+
+
+@dataclass(frozen=True)
+class ProviderRole:
+    source: str
+    settings: object = field(repr=False)
+    policy: DailyWorkersFreePolicy = field(repr=False)
+    authority: Callable[[], Awaitable[DirectFreeAuthority]] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class RoleBindings:
+    provider: Callable[[], Awaitable[ProviderRole]] = field(repr=False)
+    photo: Callable[[], Awaitable[object]] = field(repr=False)
+    community: Callable[[], Awaitable[object]] = field(repr=False)
+    reader: Callable[[], Awaitable[object]] = field(repr=False)
+
+
+class _GatedTransport(httpx.AsyncBaseTransport):
+    def __init__(self, check, factory):
+        self._check, self._factory = check, factory
+        self._inner = None
+
+    async def handle_async_request(self, request):
+        await self._check()
+        if self._inner is None:
+            self._inner = self._factory()
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self):
+        if self._inner is not None:
+            await self._inner.aclose()
+
+
+def direct_transport():
+    return httpx.AsyncHTTPTransport(retries=0, verify=True, trust_env=False)
+
+
+class Runtime:
+    def __init__(
+        self,
+        spec,
+        engine,
+        prove,
+        roles,
+        *,
+        transport_factory=direct_transport,
+        clock=lambda: datetime.now(UTC),
+    ):
+        self.spec, self.engine, self.prove, self.roles = spec, engine, prove, roles
+        self.transport_factory, self.clock = transport_factory, clock
+
+    async def _preflight(self, *, enforce_window=True):
+        spec = self.spec
+        require(type(spec) is RuntimeSpec and spec.valid())
+        now = utc(self.clock())
+        if enforce_window:
+            require(spec.prepare_at <= now < spec.deadline)
+        proof = await self.prove(spec)
+        require(
+            type(proof) is DeploymentProof
+            and (proof.plan_hash, proof.source, proof.image, proof.host)
+            == (spec.plan_hash(), spec.source, spec.image, spec.host)
+            and spec.restore_floor <= proof.restore_generation
+            and proof.old_publisher_disabled is True
+            and proof.exclusive_authority is True
+            and now < utc(proof.valid_until) <= now + timedelta(minutes=5)
+        )
+        require(not self.engine.echo and self.engine.sync_engine.hide_parameters)
+        async with self.engine.begin() as conn:
+            await conn.execute(text("SET TRANSACTION READ ONLY"))
+            db = (
+                await conn.execute(
+                    text(
+                        """
+                SELECT current_database(),current_user,session_user,
+                    to_regnamespace('publication_f6') IS NOT NULL, clock_timestamp()
+            """
+                    )
+                )
+            ).one()
+            require(tuple(db[:4]) == (spec.database, spec.db_role, spec.db_role, True))
+            db_now = utc(db[4])
+            require(abs(db_now - now) <= timedelta(seconds=5))
+            row = (
+                await conn.execute(
+                    text(
+                        """
+                SELECT t.epoch,t.wall_group_id,t.armed,t.legacy_stopped,t.restore_verified,
+                       t.free_account,t.free_model,t.bridge_fixture,a.plan_hash,a.enabled
+                FROM publication_f6.runtime_arm a
+                JOIN publication_f6.target t ON t.name=a.target
+                WHERE a.target=:target AND a.due=:due
+            """
+                    ),
+                    dict(target=spec.target, due=spec.due),
+                )
+            ).one_or_none()
+            require(
+                row
+                == (
+                    spec.epoch,
+                    spec.group,
+                    True,
+                    True,
+                    True,
+                    spec.generation_account,
+                    "cf_flux_klein",
+                    False,
+                    spec.plan_hash(),
+                    True,
+                )
+            )
+            return min(proof.valid_until, spec.deadline)
+
+    async def preflight(self):
+        try:
+            async with asyncio.timeout(5):
+                await self._preflight(enforce_window=False)
+            return "preflight_ok"
+        except Exception:
+            return "not_admitted"
+
+    async def _evidence(self):
+        expires = await self._preflight()
+        spec = self.spec
+        return Evidence(
+            spec.target,
+            spec.epoch,
+            spec.generation_account,
+            "cf_flux_klein",
+            expires,
+            True,
+            True,
+            spec.group,
+        )
+
+    async def _prep_proof(self):
+        require(utc(self.clock()) < self.spec.due)
+        return min(await self._preflight(), self.spec.due)
+
+    async def _prep_evidence(self):
+        return Evidence(
+            self.spec.target,
+            self.spec.epoch,
+            self.spec.generation_account,
+            "cf_flux_klein",
+            await self._prep_proof(),
+            True,
+            True,
+            self.spec.group,
+        )
+
+    async def _status(self):
+        spec = self.spec
+        async with self.engine.begin() as conn:
+            await conn.execute(text("SET TRANSACTION READ ONLY"))
+            return (
+                await conn.execute(
+                    text(
+                        """
+                SELECT state,prepare_at,deadline FROM publication_f6.appointment
+                WHERE target=:target AND due=:due
+            """
+                    ),
+                    dict(target=spec.target, due=spec.due),
+                )
+            ).one_or_none()
+
+    async def once(self):
+        try:
+            async with asyncio.timeout(125):
+                return await self._once()
+        except Exception:
+            return "not_admitted"
+
+    async def _once(self):
+        spec = self.spec
+        require(type(spec) is RuntimeSpec and spec.valid())
+        now = utc(self.clock())
+        if now < spec.prepare_at:
+            return "standby"
+        await self._preflight(enforce_window=now < spec.deadline)
+        queue = GenerationQueue(self.engine)
+        queue.exact_prep_due = spec.due
+        if now >= spec.deadline:
+            await queue.sweep(limit=1, slot=(spec.target, spec.due))
+            return "closed"
+        if now < spec.due:
+            await queue.schedule(
+                (Slot(spec.target, spec.due, spec.prepare_at, spec.deadline),)
+            )
+        status = await self._status()
+        if status is None:
+            return "no_catchup"
+        require(
+            status.prepare_at == spec.prepare_at and status.deadline == spec.deadline
+        )
+        if now < spec.due:
+            if status.state not in ("pending", "preparing"):
+                return "standby"
+            role = await self.roles.provider()
+            require(type(role) is ProviderRole and role.source == spec.entry_source)
+            generator = DailyGeneration(
+                role.settings,
+                role.policy,
+                transport_factory=lambda: _GatedTransport(
+                    self._prep_proof, self.transport_factory
+                ),
+            )
+            return await PreparationWorker(
+                queue, generator, self._prep_evidence, role.authority
+            ).prep_once()
+        if status.state not in ("ready", "accepted"):
+            return "standby"
+        reader = role_secret(await self.roles.reader(), spec.reader_source)
+
+        def gate():
+            return _GatedTransport(self._preflight, self.transport_factory)
+
+        read = WallRead(spec.group, reader, gate, clock=lambda: int(time()))
+        vk_queue = VKQueue(self.engine, self._evidence)
+        if status.state == "accepted":
+            return await VKWorker(vk_queue, None, None, read).verify_known(
+                spec.due, spec.target
+            )
+        wall = role_secret(await self.roles.community(), spec.wall_source)
+        candidate = await self.roles.photo()
+        photo = role_secret(candidate, spec.photo_source, photo=True)
+        require(
+            (
+                candidate.scope.account,
+                candidate.scope.group,
+                candidate.scope.channel,
+                candidate.scope.profile,
+            )
+            == (spec.photo_account, spec.group, str(spec.channel), spec.photo_source)
+        )
+        require(len({wall, photo, reader}) == 3)
+        transport = BoundVKTransport(
+            spec.group, photo, wall, gate, candidate.still_current
+        )
+        wire = VKAdapter(Platform("vk", str(spec.group), wall, photo, True), 30)
+        try:
+            return await VKWorker(vk_queue, wire, transport, read).send_once(spec.due)
+        finally:
+            await transport.aclose()

@@ -147,6 +147,7 @@ jobs:
           grep -Eq '^2 passed(, [0-9]+ warnings?)? in ' "$RUNNER_TEMP/f6.log"
           bash offline_tests/run_publication_f6_pg.sh --vk-durable
           bash offline_tests/run_publication_f6_pg.sh --gen-durable
+          bash offline_tests/run_publication_f6_pg.sh --runtime-durable
 
   candidate:
     needs: checks
