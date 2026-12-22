@@ -145,6 +145,7 @@ jobs:
           export FR6_PYTHON="$(poetry env info --executable)"
           bash offline_tests/run_publication_f6_pg.sh | tee "$RUNNER_TEMP/f6.log"
           grep -Eq '^2 passed(, [0-9]+ warnings?)? in ' "$RUNNER_TEMP/f6.log"
+          bash offline_tests/run_publication_f6_pg.sh --vk-durable
 
   candidate:
     needs: checks

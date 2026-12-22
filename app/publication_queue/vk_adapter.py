@@ -129,9 +129,17 @@ class QueueVK:
         self._photos: dict[int, tuple[Saved, VKPhoto]] = {}
         self._closed = False
 
+    async def _offline_request(self, request):
+        # HTTPX logs request.url at INFO after transport returns. Upload URLs
+        # are ephemeral capabilities, including their path and query.
+        try:
+            return await self._transport.handle_async_request(request)
+        finally:
+            request.url = httpx.URL("https://offline.invalid/")
+
     def _client(self):
         return httpx.AsyncClient(
-            transport=self._transport,
+            transport=httpx.MockTransport(self._offline_request),
             timeout=self._wire._timeout(),
             trust_env=False,
             follow_redirects=False,
@@ -167,7 +175,13 @@ class QueueVK:
             async with self._client() as client:
                 for number in range(1, 4):
                     if not await self._confirmed(
-                        Intent(attempt, "temp", ordinal, number)
+                        Intent(
+                            attempt,
+                            "temp",
+                            ordinal,
+                            number,
+                            prior=tuple(dispatch.prior),
+                        )
                     ):
                         return dispatch.stopped(Reason.UNCONFIRMED)
                     uploaded = await self._wire._temp_once(
@@ -193,7 +207,9 @@ class QueueVK:
                         return self._error(dispatch, uploaded)
                     break
                 dispatch.advance(Stage.SAVE)
-                if not await self._confirmed(Intent(attempt, "save", ordinal)):
+                if not await self._confirmed(
+                    Intent(attempt, "save", ordinal, prior=tuple(dispatch.prior))
+                ):
                     return dispatch.stopped(Reason.UNCONFIRMED)
                 photo = await self._wire._save_once(
                     client, base, params, uploaded, strict=True, on_start=dispatch.start
@@ -201,7 +217,11 @@ class QueueVK:
                 if not isinstance(photo, VKPhoto):
                     return self._error(dispatch, photo)
                 saved = Saved(
-                    attempt, ordinal, PhotoRef(photo.owner, photo.photo_id), object()
+                    attempt,
+                    ordinal,
+                    PhotoRef(photo.owner, photo.photo_id),
+                    object(),
+                    photo._access_key is not None,
                 )
             self._photos[ordinal] = (saved, photo)
             return dispatch.finish(Outcome.OK, Reason.SUCCESS, saved)

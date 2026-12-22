@@ -143,3 +143,108 @@ CREATE TABLE publication_f6.fixture_item (
     PRIMARY KEY (target,due,ordinal),
     FOREIGN KEY (target,due) REFERENCES publication_f6.appointment(target,due)
 );
+
+-- VK staging v1. Apply this suffix once to a legacy F6 database.
+CREATE TABLE publication_f6.vk_run (
+    target text NOT NULL,
+    due timestamptz NOT NULL,
+    attempt uuid NOT NULL UNIQUE,
+    lease_until timestamptz NOT NULL,
+    owner uuid NOT NULL,
+    epoch integer NOT NULL CHECK (epoch > 0),
+    group_id bigint NOT NULL CHECK (group_id > 0),
+    caption_hash text NOT NULL CHECK (caption_hash ~ '^[0-9a-f]{64}$'),
+    PRIMARY KEY (target,due),
+    UNIQUE (target,due,attempt,owner,epoch),
+    FOREIGN KEY (target,due) REFERENCES publication_f6.appointment
+);
+CREATE TABLE publication_f6.vk_item (
+    target text NOT NULL,
+    due timestamptz NOT NULL,
+    ordinal smallint NOT NULL CHECK (ordinal BETWEEN 1 AND 4),
+    frame_hash text NOT NULL CHECK (frame_hash ~ '^[0-9a-f]{64}$'),
+    saved boolean NOT NULL DEFAULT false,
+    photo_owner bigint CHECK (photo_owner <> 0 AND photo_owner > '-9223372036854775808'::bigint),
+    photo_id bigint CHECK (photo_id > 0),
+    requires_access_key boolean,
+    PRIMARY KEY (target,due,ordinal),
+    FOREIGN KEY (target,due) REFERENCES publication_f6.appointment,
+    FOREIGN KEY (target,due) REFERENCES publication_f6.vk_run,
+    UNIQUE (target,due,frame_hash),
+    UNIQUE (target,due,photo_owner,photo_id),
+    CHECK (num_nonnulls(photo_owner,photo_id,requires_access_key) =
+           CASE WHEN saved THEN 3 ELSE 0 END)
+);
+CREATE TABLE publication_f6.vk_intent (
+    target text NOT NULL,
+    due timestamptz NOT NULL,
+    stage text NOT NULL,
+    ordinal smallint NOT NULL,
+    seq smallint NOT NULL,
+    attempt uuid NOT NULL,
+    owner uuid NOT NULL,
+    epoch integer NOT NULL,
+    reserved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    finished_at timestamptz,
+    -- Unfinished reservations are permanently ambiguous, never reclaimable.
+    outcome text NOT NULL DEFAULT 'unknown'
+        CHECK (outcome IN ('unknown','ok','qualified_rejected','retryable_temp','not_sent')),
+    grant_outcome text CHECK (grant_outcome IN ('unknown','ok','qualified_rejected','not_sent')),
+    wire_started boolean,
+    post_id bigint CHECK (post_id > 0),
+    PRIMARY KEY (target,due,stage,ordinal,seq),
+    FOREIGN KEY (target,due,attempt,owner,epoch) REFERENCES publication_f6.vk_run(target,due,attempt,owner,epoch),
+    CHECK ((stage='temp' AND ordinal BETWEEN 1 AND 4 AND seq BETWEEN 1 AND 3)
+        OR (stage='save' AND ordinal BETWEEN 1 AND 4 AND seq=1)
+        OR (stage='wall' AND ordinal=0 AND seq=1)),
+    CHECK ((finished_at IS NULL AND outcome='unknown' AND wire_started IS NULL)
+        OR (finished_at >= reserved_at AND finished_at IS NOT NULL AND wire_started IS NOT NULL)),
+    CHECK ((grant_outcome IS NOT NULL) = (stage='temp' AND finished_at IS NOT NULL)),
+    CHECK (outcome <> 'retryable_temp' OR stage='temp'),
+    CHECK (outcome NOT IN ('ok','retryable_temp','qualified_rejected') OR wire_started IS TRUE),
+    CHECK (stage <> 'temp' OR NOT wire_started OR grant_outcome='ok'),
+    CHECK ((post_id IS NOT NULL) = (stage='wall' AND outcome='ok'))
+);
+
+CREATE FUNCTION publication_f6.vk_seal() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP='DELETE' THEN
+        RAISE EXCEPTION 'permanent VK reservation' USING ERRCODE='check_violation';
+    END IF;
+    IF TG_TABLE_NAME='vk_run' THEN
+        IF TG_OP='INSERT' AND EXISTS (
+            SELECT FROM publication_f6.appointment a
+            WHERE (a.target,a.due,a.owner,a.epoch,a.wall_group_id) =
+                  (NEW.target,NEW.due,NEW.owner,NEW.epoch,NEW.group_id)
+              AND a.state='uploading' AND a.lease_until=NEW.lease_until AND NEW.caption_hash=encode(sha256(convert_to(a.caption,'UTF8')),'hex')
+        ) THEN RETURN NEW; END IF;
+    ELSIF TG_TABLE_NAME='vk_item' THEN
+        IF TG_OP='INSERT' THEN
+            IF NOT NEW.saved AND EXISTS (
+                SELECT FROM publication_f6.appointment a WHERE (a.target,a.due)=(NEW.target,NEW.due)
+                  AND NEW.frame_hash=a.frame_hashes[NEW.ordinal]
+            ) THEN RETURN NEW; END IF;
+        ELSIF NOT OLD.saved AND NEW.saved AND
+            (OLD.target,OLD.due,OLD.ordinal,OLD.frame_hash) =
+            (NEW.target,NEW.due,NEW.ordinal,NEW.frame_hash) AND EXISTS (
+                SELECT FROM publication_f6.vk_intent i
+                WHERE (i.target,i.due,i.ordinal)=(NEW.target,NEW.due,NEW.ordinal)
+                  AND i.stage='save' AND i.outcome='ok'
+            ) THEN RETURN NEW;
+        END IF;
+    ELSIF TG_OP='INSERT' THEN
+        IF NEW.finished_at IS NULL THEN RETURN NEW; END IF;
+    ELSIF OLD.finished_at IS NULL AND NEW.finished_at IS NOT NULL AND
+        (OLD.target,OLD.due,OLD.stage,OLD.ordinal,OLD.seq,OLD.attempt,OLD.owner,OLD.epoch,OLD.reserved_at) =
+        (NEW.target,NEW.due,NEW.stage,NEW.ordinal,NEW.seq,NEW.attempt,NEW.owner,NEW.epoch,NEW.reserved_at)
+        THEN RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'invalid VK transition' USING ERRCODE='check_violation';
+END;
+$$;
+CREATE TRIGGER vk_run_sealed BEFORE INSERT OR UPDATE OR DELETE ON publication_f6.vk_run
+FOR EACH ROW EXECUTE FUNCTION publication_f6.vk_seal();
+CREATE TRIGGER vk_item_sealed BEFORE INSERT OR UPDATE OR DELETE ON publication_f6.vk_item
+FOR EACH ROW EXECUTE FUNCTION publication_f6.vk_seal();
+CREATE TRIGGER vk_intent_sealed BEFORE INSERT OR UPDATE OR DELETE ON publication_f6.vk_intent
+FOR EACH ROW EXECUTE FUNCTION publication_f6.vk_seal();

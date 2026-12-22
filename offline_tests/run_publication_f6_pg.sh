@@ -3,6 +3,103 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 py="${FR6_PYTHON:-python3.13}"
+if [[ "${1:-}" == --vk-durable ]]; then
+  [[ $# == 1 ]]
+  pod=(podman --remote=false)
+  test "$("${pod[@]}" info --format '{{.Host.Security.Rootless}}')" = true
+  image=$("${pod[@]}" image inspect docker.io/library/postgres:16-alpine --format '{{.Id}}')
+  [[ "$image" =~ ^(sha256:)?[0-9a-f]{64}$ ]]
+  work=$(mktemp -d)
+  cleanup_vk() {
+    rc=$?
+    trap - EXIT
+    cid=
+    if [[ -s "$work/cid" ]]; then
+      read -r cid < "$work/cid" || true
+      if [[ "$cid" =~ ^[0-9a-f]{64}$ ]]; then
+        timeout --kill-after=2 8 "${pod[@]}" rm -f "$cid" >/dev/null || rc=1
+      else
+        rc=1
+      fi
+    fi
+    rm -f -- "$work/cid"
+    rmdir -- "$work" || rc=1
+    exit "$rc"
+  }
+  trap cleanup_vk EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  pass=$("$py" -B -c 'import secrets; print(secrets.token_hex(24))')
+  marker=$("$py" -B -c 'import secrets; print(secrets.token_hex(24))')
+  [[ "$pass" =~ ^[a-f0-9]{48}$ && "$marker" =~ ^[a-f0-9]{48}$ && "$pass" != "$marker" ]]
+  POSTGRES_PASSWORD="$pass" timeout --kill-after=2 20 "${pod[@]}" run \
+    --pull=never --detach --cidfile "$work/cid" --label io.catruler.test=vk-durable \
+    --tmpfs /var/lib/postgresql/data:rw,size=256m -p 127.0.0.1::5432 \
+    -e POSTGRES_DB=vk_test -e POSTGRES_USER=vk_owner -e POSTGRES_PASSWORD \
+    "$image" >/dev/null
+  cid=$(<"$work/cid")
+  [[ "$cid" =~ ^[0-9a-f]{64}$ ]]
+  ready=false
+  for ((n=0; n<30; n++)); do
+    if timeout --kill-after=1 2 "${pod[@]}" exec "$cid" pg_isready -q -h 127.0.0.1 -U vk_owner -d vk_test; then
+      ready=true
+      break
+    fi
+    sleep .5
+  done
+  test "$ready" = true
+  printf "COMMENT ON DATABASE vk_test IS '%s';\n" "$marker" | \
+    timeout --kill-after=1 5 "${pod[@]}" exec -i "$cid" psql -X -v ON_ERROR_STOP=1 -U vk_owner -d vk_test >/dev/null 2>&1
+  binding=$(timeout --kill-after=1 5 "${pod[@]}" port "$cid" 5432/tcp)
+  [[ "$binding" =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]]
+  port=${BASH_REMATCH[1]}
+  (( port >= 1024 && port <= 65535 ))
+  env -i HOME="$work" PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
+    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD" VK_FIXTURE_PORT="$port" \
+    VK_FIXTURE_PASSWORD="$pass" VK_FIXTURE_MARKER="$marker" "$py" -B - <<'PYTEST'
+from collections import Counter, defaultdict
+import sys
+import pytest
+
+minimum = {
+    "f6_tests/test_vk_durable.py": 25,
+    "f6_tests/test_vk_adapter.py": 100,
+    "tests/test_vk_upload_retry.py": 1,
+    "offline_tests/test_vk_gallery_once.py": 1,
+}
+collected, reports, problems = [], defaultdict(list), []
+
+
+def pytest_itemcollected(item):
+    collected.append(item.nodeid)
+
+
+def pytest_deselected(items):
+    problems.extend(item.nodeid for item in items)
+
+
+def pytest_runtest_logreport(report):
+    reports[report.nodeid].append(report.when)
+    if not report.passed or hasattr(report, "wasxfail"):
+        problems.append(report.nodeid)
+
+
+status = pytest.main([
+    "-q", "--tb=no", "-c", "/dev/null", "--rootdir=.",
+    "--noconftest", "-p", "no:cacheprovider", "-p", "pytest_asyncio.plugin",
+    "-o", "xfail_strict=true", *minimum,
+], plugins=[sys.modules[__name__]])
+counts = Counter(node.partition("::")[0] for node in collected)
+if (status or problems or len(collected) != len(set(collected))
+        or set(counts) != set(minimum)
+        or any(counts[path] < count for path, count in minimum.items())
+        or set(reports) != set(collected)
+        or any(phases != ["setup", "call", "teardown"] for phases in reports.values())):
+    raise SystemExit("Durable VK fixture did not run all required tests as ordinary passes")
+print("Durable VK ordinary pass census:", dict(sorted(counts.items())))
+PYTEST
+  exit 0
+fi
 img=$(podman --remote=false image inspect docker.io/library/postgres:16-alpine --format '{{.Id}}')
 test -n "$img"
 id=""

@@ -58,6 +58,7 @@ class Saved:
     ref: PhotoRef
     # Capability only. Even asdict() cannot recover a provider access key.
     handle: object | None = field(default=None, repr=False, compare=False)
+    requires_access_key: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +98,7 @@ class Intent:
     ordinal: int | None = None
     number: int = 1
     refs: tuple[PhotoRef, ...] = ()
+    prior: tuple["StageResult", ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
