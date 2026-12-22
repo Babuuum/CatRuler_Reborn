@@ -16,6 +16,17 @@ from uuid import uuid4
 
 import httpx
 
+from ..observation import (
+    Mode,
+    Reason,
+    Route,
+    Signal,
+    Stage,
+    bind,
+    emit,
+    model_for,
+    transport_mode,
+)
 from .text import (
     GIGACHAT_CHAT_URL,
     GIGACHAT_OAUTH_URL,
@@ -230,21 +241,53 @@ async def gigachat_pers(
     ca_path=None,
     transport_factory=None,
     clock=time.time,
+    _obs=None,
 ):
     """Selected PERS ID only. Trusted policy must hold the single-account lease."""
-    route = _route("gigachat", model, account, policy, audience, "oauth")
+    _obs = bind(_obs, route=Route.GIGACHAT_PERS, mode=None)
+    try:
+        route = _route("gigachat", model, account, policy, audience, "oauth")
+    except CredentialRouteError:
+        emit(
+            bind(_obs, mode=Mode.PRE_WIRE_DENIED),
+            Stage.OAUTH,
+            Signal.DENIED,
+            reason=Reason.AUTHORITY,
+        )
+        raise
+    _obs = bind(_obs, model=model_for(model))
     _text_input(prompt)
-    key = _credential(account.key, "invalid_authorization_key")
+    try:
+        key = _credential(account.key, "invalid_authorization_key")
+    except CredentialRouteError:
+        emit(
+            bind(_obs, mode=Mode.PRE_WIRE_DENIED),
+            Stage.OAUTH,
+            Signal.DENIED,
+            reason=Reason.AUTHORITY,
+        )
+        raise
     factory = transport_factory or (lambda: _ca_transport(ca_path))
+    stage = Stage.OAUTH
+    phase_obs = _obs
+    boundary = "prewire"
     try:
         with _one_account_stream(account.identity):
             async with asyncio.timeout(60):
+                oauth_headers = {"Authorization": f"Basic {key}", "RqUID": str(uuid4())}
+                oauth_form = {"scope": PERS}
+                transport = factory()
+                phase_obs = bind(_obs, mode=transport_mode(transport))
+                boundary = "request"
                 auth = await _post(
                     GIGACHAT_OAUTH_URL,
-                    headers={"Authorization": f"Basic {key}", "RqUID": str(uuid4())},
-                    form={"scope": PERS},
-                    transport=factory(),
+                    headers=oauth_headers,
+                    form=oauth_form,
+                    transport=transport,
+                    _obs=phase_obs,
+                    _stage=stage,
                 )
+                boundary = "oauth_validate"
                 token = _credential(auth.get("access_token"), "invalid_access_token")
                 expires = auth.get("expires_at")
                 if type(expires) not in (int,) or expires > 10**13:
@@ -253,11 +296,21 @@ async def gigachat_pers(
                 now = clock()
                 if not now < seconds <= now + 1860:
                     raise CredentialRouteError("invalid_token_expiry")
+                emit(phase_obs, Stage.OAUTH, Signal.PROOF_CHECKED)
+                stage = Stage.COMPLETION
+                phase_obs = _obs
+                boundary = "prewire"
                 policy.require(account, route, "completion", audience)
+                completion_headers = {"Authorization": f"Bearer {token}"}
+                transport = factory()
+                phase_obs = bind(_obs, mode=transport_mode(transport))
+                boundary = "request"
                 result = await _post(
                     GIGACHAT_CHAT_URL,
-                    headers={"Authorization": f"Bearer {token}"},
-                    transport=factory(),
+                    headers=completion_headers,
+                    transport=transport,
+                    _obs=phase_obs,
+                    _stage=stage,
                     payload={
                         "model": model,
                         "messages": [{"role": "user", "content": prompt}],
@@ -266,18 +319,42 @@ async def gigachat_pers(
                     },
                 )
     except TimeoutError:
+        emit(phase_obs, stage, Signal.UNKNOWN, reason=Reason.UNRESOLVED)
         raise CredentialRouteError("upstream_transport_error") from None
+    except CredentialRouteError:
+        if boundary == "prewire":
+            emit(
+                bind(_obs, mode=Mode.PRE_WIRE_DENIED),
+                stage,
+                Signal.DENIED,
+                reason=Reason.AUTHORITY,
+            )
+        elif boundary == "oauth_validate":
+            emit(phase_obs, stage, Signal.DEFINITIVE_REJECT, reason=Reason.INVALID)
+        else:
+            emit(phase_obs, stage, Signal.UNKNOWN, reason=Reason.UNRESOLVED)
+        raise
     try:
         choice = result["choices"][0]
         text = choice["message"]["content"]
         if choice["finish_reason"] == "stop" and isinstance(text, str) and text.strip():
+            emit(phase_obs, Stage.COMPLETION, Signal.PROOF_CHECKED)
             return text
     except (IndexError, KeyError, TypeError):
         pass
+    emit(phase_obs, Stage.COMPLETION, Signal.DEFINITIVE_REJECT, reason=Reason.INVALID)
     raise CredentialRouteError("no_complete_text")
 
 
-async def modelscope_submit(model, account, *, policy=None, audience="private"):
+async def modelscope_submit(
+    model, account, *, policy=None, audience="private", _obs=None
+):
     """Fail closed until the durable submit-intent/ACK store is approved."""
     _route("modelscope", model, account, policy, audience, "submit")
+    emit(
+        bind(_obs, route=Route.MODELSCOPE_LEGACY, mode=Mode.PRE_WIRE_DENIED),
+        Stage.ADMISSION,
+        Signal.DENIED,
+        reason=Reason.NO_WIRE,
+    )
     raise CredentialRouteError("durable_submit_unavailable")

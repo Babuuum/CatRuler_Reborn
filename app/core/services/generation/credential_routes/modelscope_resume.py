@@ -12,6 +12,17 @@ from urllib.parse import urlsplit
 import httpx
 from PIL import Image, ImageFile
 
+from ..observation import (
+    Method,
+    Reason,
+    Signal,
+    Stage,
+    bind,
+    emit,
+    model_for,
+    observed_transport,
+    transport_mode,
+)
 from .expansion import _route
 from .text import CredentialRouteError, _credential
 
@@ -59,12 +70,15 @@ async def _bounded_body(response, limit, *, exact_full_response=False):
     return bytes(body)
 
 
-async def _get(url, transport, headers, limit, *, exact_full_response=False):
+async def _get(
+    url, transport, headers, limit, *, exact_full_response=False, _obs=None, _stage=None
+):
+    _obs = bind(_obs, mode=transport_mode(transport))
     try:
         async with (
             httpx.AsyncClient(
                 timeout=httpx.Timeout(30, connect=5),
-                transport=transport,
+                transport=observed_transport(transport, _obs, _stage, Method.GET),
                 trust_env=False,
                 follow_redirects=False,
             ) as client,
@@ -84,13 +98,18 @@ async def _get(url, transport, headers, limit, *, exact_full_response=False):
             body = await _bounded_body(
                 response, limit, exact_full_response=exact_full_response
             )
+            emit(_obs, _stage, Signal.BODY_COMPLETE)
             return (
                 body,
                 response.headers.get("content-type", "").split(";", 1)[0].lower(),
             )
+    except asyncio.CancelledError:
+        emit(_obs, _stage, Signal.UNKNOWN, reason=Reason.UNRESOLVED)
+        raise
     except CredentialRouteError:
         raise
     except Exception:
+        emit(_obs, _stage, Signal.UNKNOWN, reason=Reason.UNRESOLVED)
         raise CredentialRouteError("upstream_transport_error") from None
 
 
@@ -179,6 +198,7 @@ async def resume_known_task(
     load_record=None,
     approved_hosts=frozenset(),
     transport_factory=None,
+    _obs=None,
 ):
     """One bounded status poll and optional credential-free fetch, no submission."""
     route = _route("modelscope", model, account, policy, audience, "poll")
@@ -193,8 +213,10 @@ async def resume_known_task(
             raise ValueError
     except Exception:
         raise CredentialRouteError("no_authoritative_task") from None
+    _obs = bind(_obs, model=model_for(model), mode=None)
     bearer = _credential(account.key, "invalid_api_token")
     new_transport = transport_factory or (lambda: None)
+    active_stage = Stage.POLL
     try:
         async with asyncio.timeout(60):
             raw, _ = await _get(
@@ -205,12 +227,15 @@ async def resume_known_task(
                     "X-ModelScope-Task-Type": "image_generation",
                 },
                 _MAX_JSON,
+                _obs=_obs,
+                _stage=Stage.POLL,
             )
             try:
                 payload = json.loads(raw, object_pairs_hook=_unique_pairs)
                 if "task_id" in payload and payload["task_id"] != record.task_id:
                     raise ValueError
                 state = payload["task_status"]
+                emit(_obs, Stage.POLL, Signal.PARSED)
                 if state in ("PENDING", "RUNNING", "QUEUED"):
                     return None
                 if state not in ("SUCCEED", "SUCCEEDED", "SUCCESS"):
@@ -224,11 +249,19 @@ async def resume_known_task(
                 raise CredentialRouteError("invalid_task_result") from None
             url = _download_url(urls[0], approved_hosts)
             policy.require(account, route, "download", audience)
+            active_stage = Stage.DOWNLOAD
             image, media = await _get(
-                url, new_transport(), {"Accept": "image/*"}, MAX_IMAGE
+                url,
+                new_transport(),
+                {"Accept": "image/*"},
+                MAX_IMAGE,
+                _obs=_obs,
+                _stage=Stage.DOWNLOAD,
             )
             if not _image_matches(image, media):
                 raise CredentialRouteError("invalid_image_result")
+            emit(_obs, Stage.FORMAT, Signal.PROOF_CHECKED)
             return image
     except TimeoutError:
+        emit(_obs, active_stage, Signal.UNKNOWN, reason=Reason.UNRESOLVED)
         raise CredentialRouteError("upstream_transport_error") from None

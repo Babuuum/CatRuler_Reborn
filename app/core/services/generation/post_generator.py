@@ -507,11 +507,14 @@ class PostGenerator:
         *,
         dispatch: Dispatch,
         provider: RankedModelScope,
+        _obs=None,
     ) -> RankedResult:
         """Internal queue-only alternative; never mutates the selected default image route."""
         if type(provider) is not RankedModelScope:
             raise credential_text.CredentialRouteError("generation_not_authorized")
-        return await provider.generate(prompt, dispatch, profile=RANKED_IMAGE_PROFILE)
+        return await provider.generate(
+            prompt, dispatch, profile=RANKED_IMAGE_PROFILE, _obs=_obs
+        )
 
     def registered_models(self):
         for image, registry in (

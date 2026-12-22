@@ -10,6 +10,21 @@ from uuid import UUID, uuid4
 import httpx
 from sqlalchemy import text
 
+from ..observation import (
+    Method,
+    Mode,
+    Observer,
+    Reason,
+    Route,
+    Signal,
+    Stage,
+    bind,
+    bind_scope,
+    emit,
+    model_for,
+    observed_transport,
+    transport_mode,
+)
 from .expansion import _route
 from .modelscope_resume import (
     _TASK_ID,
@@ -46,6 +61,18 @@ class Dispatch:
             and type(self.window_id) in (str,)
             and 0 < len(self.window_id) <= 128
         )
+
+
+def _bind_dispatch_observation(obs, dispatch, route):
+    """Project opaque identifiers only; never invoke domain validation or clocks."""
+    try:
+        if type(obs) is Observer and type(dispatch) is Dispatch:
+            return bind_scope(
+                bind(obs, mode=None), dispatch.operation, dispatch.epoch, route=route
+            )
+    except Exception:
+        pass
+    return None
 
 
 def bound_payload(model, prompt):
@@ -287,14 +314,16 @@ class DurableSubmitStore:
             ).scalar_one_or_none()
 
 
-async def _submit_wire(body, bearer, transport, *, fixture_ack=None):
+async def _submit_wire(body, bearer, transport, *, fixture_ack=None, _obs=None):
     if fixture_ack is not None and type(transport) is not httpx.MockTransport:
         return None
     try:
         async with asyncio.timeout(35):
             async with (
                 httpx.AsyncClient(
-                    transport=transport,
+                    transport=observed_transport(
+                        transport, _obs, Stage.SUBMIT, Method.POST
+                    ),
                     timeout=httpx.Timeout(30, connect=5),
                     trust_env=False,
                     follow_redirects=False,
@@ -320,6 +349,7 @@ async def _submit_wire(body, bearer, transport, *, fixture_ack=None):
                 raw = await _bounded_body(
                     response, MAX_RESPONSE, exact_full_response=fixture_ack is not None
                 )
+                emit(_obs, Stage.SUBMIT, Signal.BODY_COMPLETE)
                 ack = json.loads(raw, object_pairs_hook=_unique_pairs)
                 if fixture_ack is not None:
                     model, digest = fixture_ack
@@ -334,9 +364,10 @@ async def _submit_wire(body, bearer, transport, *, fixture_ack=None):
                     ):
                         return None
                 task = ack["task_id"]
-                return (
-                    task if type(task) in (str,) and _TASK_ID.fullmatch(task) else None
-                )
+                if type(task) in (str,) and _TASK_ID.fullmatch(task):
+                    emit(_obs, Stage.SUBMIT, Signal.PARSED)
+                    return task
+                return None
     except Exception:
         return None
 
@@ -354,20 +385,46 @@ async def submit_once(
     clock=lambda: datetime.now(UTC),
     _ranked=False,
     _fixture_ack_contract=False,
+    _obs=None,
 ):
     """No automatic POST retry on any unknown/denied phase, including DB ACK loss."""
     # No approved authoritative real ACK contract; do not make a ranked POST.
+    if _ranked is not True:
+        _obs = _bind_dispatch_observation(_obs, dispatch, Route.MODELSCOPE_LEGACY)
     if _ranked is True and (
         _fixture_ack_contract is not True or transport_factory is None
     ):
+        emit(
+            bind(_obs, mode=Mode.PRE_WIRE_DENIED),
+            Stage.ADMISSION,
+            Signal.DENIED,
+            reason=Reason.AUTHORITY,
+        )
         raise CredentialRouteError("generation_not_authorized")
-    route = _route("modelscope", model, account, policy, audience, "submit")
+    try:
+        route = _route("modelscope", model, account, policy, audience, "submit")
+    except CredentialRouteError:
+        emit(
+            bind(_obs, mode=Mode.PRE_WIRE_DENIED),
+            Stage.ADMISSION,
+            Signal.DENIED,
+            reason=Reason.AUTHORITY,
+        )
+        raise
+    _obs = bind(_obs, model=model_for(model))
     if type(store) is not DurableSubmitStore:
+        emit(
+            bind(_obs, mode=Mode.PRE_WIRE_DENIED),
+            Stage.ADMISSION,
+            Signal.DENIED,
+            reason=Reason.NO_WIRE,
+        )
         raise CredentialRouteError("durable_submit_unavailable")
     if type(dispatch) is not Dispatch or not dispatch.valid():
         raise CredentialRouteError("generation_not_authorized")
     body, digest = bound_payload(model, prompt)
     bearer = None if _ranked is True else _credential(account.key, "invalid_api_token")
+    stage = Stage.ADMISSION
     try:
         # Validate the selected transport before charging even a fixture budget.
         ranked_transport = transport_factory() if _ranked is True else None
@@ -375,7 +432,14 @@ async def submit_once(
             return "reconcile_only"
         if _ranked is True:
             bearer = _credential(account.key, "invalid_api_token")
+        stage = Stage.RESERVE
         if clock() >= dispatch.deadline:
+            emit(
+                bind(_obs, mode=Mode.PRE_WIRE_DENIED),
+                stage,
+                Signal.DENIED,
+                reason=Reason.DEADLINE,
+            )
             return "not_admitted"
         if _ranked is True:
             ticket = await store.reserve(
@@ -384,7 +448,15 @@ async def submit_once(
         else:
             ticket = await store.reserve(dispatch, account.identity, model, digest)
         if ticket is None:
+            emit(
+                bind(_obs, mode=Mode.PRE_WIRE_DENIED),
+                stage,
+                Signal.DENIED,
+                reason=Reason.NO_WIRE,
+            )
             return "not_admitted"
+        emit(_obs, stage, Signal.DURABLE_COMMIT_ACK)
+        stage = Stage.HANDOFF
         policy.require(account, route, "handoff", audience)
         handoff = (
             await store.handoff(
@@ -394,7 +466,9 @@ async def submit_once(
             else await store.handoff(dispatch, account.identity, model, digest, ticket)
         )
         if not handoff:
+            emit(_obs, stage, Signal.UNKNOWN, reason=Reason.UNRESOLVED)
             return "reconcile_only"
+        emit(_obs, stage, Signal.DURABLE_COMMIT_ACK)
         policy.require(account, route, "wire", audience)
         if clock() >= dispatch.deadline:
             return "reconcile_only"
@@ -407,22 +481,36 @@ async def submit_once(
                 else httpx.AsyncHTTPTransport(retries=0, trust_env=False, verify=True)
             )
         )
+        _obs = bind(_obs, mode=transport_mode(transport))
+        stage = Stage.SUBMIT
         task = await _submit_wire(
             body,
             bearer,
             transport,
             fixture_ack=(model, digest) if _ranked is True else None,
+            _obs=_obs,
         )
-        if task is None or not await store.receipt(
-            dispatch, account.identity, ticket, task
-        ):
+        if task is None:
+            emit(_obs, stage, Signal.UNKNOWN, reason=Reason.UNRESOLVED)
             return "reconcile_only"
+        stage = Stage.RECEIPT
+        if not await store.receipt(dispatch, account.identity, ticket, task):
+            emit(_obs, stage, Signal.UNKNOWN, reason=Reason.UNRESOLVED)
+            return "reconcile_only"
+        emit(_obs, stage, Signal.DURABLE_COMMIT_ACK)
         return "accepted"
     except _BudgetDeniedError:
+        emit(
+            bind(_obs, mode=Mode.PRE_WIRE_DENIED),
+            Stage.RESERVE,
+            Signal.DENIED,
+            reason=Reason.NO_WIRE,
+        )
         return "not_admitted"
     except Exception:
         # Even if the DB commit succeeded, an unacknowledged caller no longer
         # has authorization to dispatch. The immutable job prevents replay.
+        emit(_obs, stage, Signal.UNKNOWN, reason=Reason.UNRESOLVED)
         return "reconcile_only"
 
 
@@ -437,6 +525,7 @@ async def resume_persisted(
     audience="private",
     approved_hosts=frozenset(),
     transport_factory=None,
+    _obs=None,
 ):
     """Reuse only an acknowledged, exact durable receipt; never creates a job."""
     _route("modelscope", model, account, policy, audience, "poll")
@@ -446,13 +535,22 @@ async def resume_persisted(
         or not job.valid()
     ):
         raise CredentialRouteError("no_authoritative_task")
+    _obs = bind_scope(
+        bind(_obs, mode=None),
+        job.operation,
+        job.epoch,
+        route=Route.MODELSCOPE_LEGACY,
+        model=model_for(model),
+    )
     _, digest = bound_payload(model, prompt)
     try:
         task = await store.known(job, account.identity, model, digest)
     except Exception:
         raise CredentialRouteError("no_authoritative_task") from None
     if type(task) not in (str,) or not _TASK_ID.fullmatch(task):
+        emit(_obs, Stage.POLL, Signal.DENIED, reason=Reason.AUTHORITY)
         raise CredentialRouteError("no_authoritative_task")
+    emit(_obs, Stage.RECEIPT, Signal.KNOWN_DURABLE_RECEIPT)
     return await resume_known_task(
         model,
         account,
@@ -462,4 +560,5 @@ async def resume_persisted(
         load_record=lambda _: RecordedTask(account.identity, model, task),
         approved_hosts=approved_hosts,
         transport_factory=transport_factory,
+        _obs=_obs,
     )

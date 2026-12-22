@@ -86,6 +86,7 @@ if sys.argv[1] == "--modelscope-durable":
     minimum = {
         "f6_tests/test_modelscope_durable.py": 12,
         "f6_tests/test_modelscope_ranked_durable.py": 44,
+        "f6_tests/test_provider_observation_pg.py": 38,
     }
 collected, reports, problems = [], defaultdict(list), []
 

@@ -10,6 +10,18 @@ from enum import StrEnum
 import httpx
 from sqlalchemy import text
 
+from ..observation import (
+    Mode,
+    Reason,
+    Route,
+    Signal,
+    Stage,
+    bind,
+    bind_scope,
+    emit,
+    model_for,
+    transport_mode,
+)
 from .expansion import ExperimentPolicy, ProtectedAccount, _route
 from .modelscope_resume import (
     _MAX_JSON,
@@ -21,7 +33,13 @@ from .modelscope_resume import (
     _get,
     _unique_pairs,
 )
-from .modelscope_submit import Dispatch, DurableSubmitStore, bound_payload, submit_once
+from .modelscope_submit import (
+    Dispatch,
+    DurableSubmitStore,
+    _bind_dispatch_observation,
+    bound_payload,
+    submit_once,
+)
 from .text import CredentialRouteError, _credential, _text_input
 
 PROFILE = "modelscope_ai_ranked"
@@ -255,7 +273,7 @@ class RankedModelScope:
         _route("modelscope", RANKS[rank], self._account, self._policy, "private", phase)
         return True
 
-    async def _read(self, d, prompt_sha, frame, rank, task_id):
+    async def _read(self, d, prompt_sha, frame, rank, task_id, _obs=None):
         """Only a sealed, exact mock-only terminal contract can authorize FAILED fallback."""
         model = RANKS[rank]
         if (
@@ -267,15 +285,20 @@ class RankedModelScope:
         while await self._phase(d, prompt_sha, frame, rank, "poll"):
             # No await between fresh policy check and construction of this request.
             bearer = _credential(self._account.key, "invalid_api_token")
+            task_url = TASK_API + task_id
+            transport = self._transport()
+            poll_obs = bind(_obs, mode=transport_mode(transport))
             raw, _ = await _get(
-                TASK_API + task_id,
-                self._transport(),
+                task_url,
+                transport,
                 {
                     "Authorization": f"Bearer {bearer}",
                     "X-ModelScope-Task-Type": "image_generation",
                 },
                 _MAX_JSON,
                 exact_full_response=True,
+                _obs=poll_obs,
+                _stage=Stage.POLL,
             )
             if not await self._phase(d, prompt_sha, frame, rank, "poll"):
                 return "uncertain", None, None, "poll"
@@ -287,6 +310,7 @@ class RankedModelScope:
             ):
                 return "uncertain", None, None, "poll"
             state = payload.get("task_status")
+            emit(poll_obs, Stage.POLL, Signal.PARSED)
             identity_fields = {"task_id", "model", "task_status"}
             if state == "FAILED":
                 if (
@@ -316,18 +340,29 @@ class RankedModelScope:
                 url = _download_url(urls[0], frozenset({CDN}))
                 if not await self._phase(d, prompt_sha, frame, rank, "download"):
                     return "uncertain", None, None, phase
+                transport = self._transport()
+                download_obs = bind(_obs, mode=transport_mode(transport))
                 data, media = await _get(
                     url,
-                    self._transport(),
+                    transport,
                     {"Accept": "image/*"},
                     MAX_IMAGE,
                     exact_full_response=True,
+                    _obs=download_obs,
+                    _stage=Stage.DOWNLOAD,
                 )
                 if not await self._phase(d, prompt_sha, frame, rank, "download"):
                     return "uncertain", None, None, phase
                 pixel = _decoded_image(data, media, digest=True)
                 if pixel is None or pixel == self._fixture_placeholder_sha:
+                    emit(
+                        download_obs,
+                        Stage.FORMAT,
+                        Signal.DEFINITIVE_REJECT,
+                        reason=Reason.INVALID,
+                    )
                     return "invalid", None, None, phase
+                emit(download_obs, Stage.FORMAT, Signal.PROOF_CHECKED)
                 return "winner", pixel, data, phase
             except CredentialRouteError as exc:
                 if exc.args == ("generation_not_authorized",):
@@ -335,8 +370,9 @@ class RankedModelScope:
                 return "uncertain", None, None, phase
         return "uncertain", None, None, "poll"
 
-    async def generate(self, prompt, dispatch, *, profile=PROFILE):
+    async def generate(self, prompt, dispatch, *, profile=PROFILE, _obs=None):
         _text_input(prompt)
+        _obs = _bind_dispatch_observation(_obs, dispatch, Route.MODELSCOPE_RANKED)
         if (
             not self._enabled
             or not self._fixture_ack_contract
@@ -348,6 +384,12 @@ class RankedModelScope:
             or not dispatch.valid()
             or dispatch.item != 0
         ):
+            emit(
+                bind(_obs, mode=Mode.PRE_WIRE_DENIED),
+                Stage.ADMISSION,
+                Signal.DENIED,
+                reason=Reason.AUTHORITY,
+            )
             raise CredentialRouteError("generation_not_authorized")
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         remaining = (dispatch.deadline - self._clock()).total_seconds()
@@ -355,6 +397,7 @@ class RankedModelScope:
             raise CredentialRouteError("generation_not_authorized")
         images, reports = [], []
         frame = rank = 0
+        rank_obs = _obs
         phase = "admission"
         try:
             async with asyncio.timeout(remaining):
@@ -362,16 +405,32 @@ class RankedModelScope:
                     for rank, model in enumerate(RANKS):
                         phase = "admission"
                         d = replace(dispatch, item=frame * 3 + rank)
+                        rank_obs = bind_scope(
+                            _obs,
+                            d.operation,
+                            d.epoch,
+                            frame=frame,
+                            rank=rank,
+                            model=model_for(model),
+                        )
+                        emit(rank_obs, Stage.ADMISSION, Signal.STARTED)
                         _, digest = bound_payload(model, prompt)
                         state, pixel, artifact = await self._state(
                             d, prompt_sha, frame, rank, digest
                         )
                         if state == "winner":
+                            emit(rank_obs, Stage.WINNER, Signal.KNOWN_DURABLE_RECEIPT)
                             images.append(RankedImage(model, pixel, artifact))
                             break
                         if state in _NEXT:
                             continue
                         if state == "denied":
+                            emit(
+                                bind(rank_obs, mode=Mode.PRE_WIRE_DENIED),
+                                Stage.ADMISSION,
+                                Signal.DENIED,
+                                reason=Reason.AUTHORITY,
+                            )
                             reports.append(
                                 RankReport(
                                     frame, rank, phase, RankedReason.NOT_ADMITTED
@@ -392,12 +451,19 @@ class RankedModelScope:
                                 clock=self._clock,
                                 _ranked=True,
                                 _fixture_ack_contract=self._fixture_ack_contract,
+                                _obs=rank_obs,
                             )
                             if status == "not_admitted":
                                 written = await self._finish(
                                     d, prompt_sha, frame, rank, "no_wire"
                                 )
                                 if written == "no_wire":
+                                    emit(
+                                        rank_obs,
+                                        Stage.WINNER,
+                                        Signal.DURABLE_COMMIT_ACK,
+                                        reason=Reason.NO_WIRE,
+                                    )
                                     reports.append(
                                         RankReport(
                                             frame,
@@ -418,10 +484,22 @@ class RankedModelScope:
                         task = await self._store.known(
                             d, self._account.identity, model, digest
                         )
+                        if task is not None:
+                            emit(rank_obs, Stage.RECEIPT, Signal.KNOWN_DURABLE_RECEIPT)
                         result, pixel, artifact, phase = await self._read(
-                            d, prompt_sha, frame, rank, task
+                            d, prompt_sha, frame, rank, task, _obs=rank_obs
                         )
                         if result in {"uncertain", "authority_denied"}:
+                            emit(
+                                rank_obs,
+                                Stage(phase),
+                                Signal.UNKNOWN,
+                                reason=(
+                                    Reason.AUTHORITY
+                                    if result == "authority_denied"
+                                    else Reason.UNRESOLVED
+                                ),
+                            )
                             reports.append(
                                 RankReport(frame, rank, phase, RankedReason(result))
                             )
@@ -430,6 +508,12 @@ class RankedModelScope:
                             d, prompt_sha, frame, rank, result, pixel, artifact
                         )
                         if written is None:
+                            emit(
+                                rank_obs,
+                                Stage.WINNER,
+                                Signal.UNKNOWN,
+                                reason=Reason.UNRESOLVED,
+                            )
                             reports.append(
                                 RankReport(frame, rank, phase, RankedReason.UNCERTAIN)
                             )
@@ -437,12 +521,25 @@ class RankedModelScope:
                         reports.append(
                             RankReport(frame, rank, phase, RankedReason(written))
                         )
+                        emit(
+                            rank_obs,
+                            Stage.WINNER,
+                            Signal.DURABLE_COMMIT_ACK,
+                            reason={
+                                "failed": Reason.FAILED,
+                                "invalid": Reason.INVALID,
+                                "duplicate": Reason.DUPLICATE,
+                            }.get(written),
+                        )
                         if written == "winner":
                             images.append(RankedImage(model, pixel, artifact))
                             break
                     else:
                         return RankedResult((), tuple(reports))
         except TimeoutError:
+            # The overall deadline covers DB waits too. _get reports precise
+            # poll/download interruption when that I/O boundary was active.
+            emit(rank_obs, Stage.OPERATION, Signal.UNKNOWN, reason=Reason.DEADLINE)
             reports.append(RankReport(frame, rank, phase, RankedReason.DEADLINE))
             return RankedResult((), tuple(reports))
         except CredentialRouteError as exc:
@@ -451,9 +548,20 @@ class RankedModelScope:
                 if exc.args == ("generation_not_authorized",)
                 else RankedReason.UNCERTAIN
             )
+            emit(
+                rank_obs,
+                Stage(phase),
+                Signal.UNKNOWN,
+                reason=(
+                    Reason.AUTHORITY
+                    if reason is RankedReason.AUTHORITY_DENIED
+                    else Reason.UNRESOLVED
+                ),
+            )
             reports.append(RankReport(frame, rank, phase, reason))
             return RankedResult((), tuple(reports))
         except Exception:
+            emit(rank_obs, Stage(phase), Signal.UNKNOWN, reason=Reason.UNRESOLVED)
             reports.append(RankReport(frame, rank, phase, RankedReason.UNCERTAIN))
             return RankedResult((), tuple(reports))
         return RankedResult(tuple(images), tuple(reports))

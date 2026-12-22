@@ -111,7 +111,8 @@ def png(color, *, compress_level=1):
     return buffer.getvalue()
 
 
-def wire(outcomes=(), *, hook=None):
+def wire(outcomes=(), *, hook=None, task_offset=0):
+    """Reuse local outcome/image ordinal independently of synthetic provider IDs."""
     requests, models = [], []
 
     def reply(payload):
@@ -137,7 +138,7 @@ def wire(outcomes=(), *, hook=None):
                 raise httpx.ReadError("synthetic lost receipt", request=request)
             mode = outcomes[number - 1] if number <= len(outcomes) else "good"
             ack = {
-                "task_id": f"job_{number}",
+                "task_id": f"job_{number + task_offset}",
                 "model": body["model"],
                 "request_sha": hashlib.sha256(request.content).hexdigest(),
                 "ack_code": "fixture_accepted_exact_request",
@@ -147,7 +148,7 @@ def wire(outcomes=(), *, hook=None):
                 status = 206
                 extra.append(("content-range", "bytes 0-19/120"))
                 ack = {
-                    "task_id": f"job_{number}",
+                    "task_id": f"job_{number + task_offset}",
                     "success": False,
                     "error": "ambiguous",
                 }
@@ -156,7 +157,7 @@ def wire(outcomes=(), *, hook=None):
             elif mode == "ack_conflict":
                 ack.update(success=False, error="ambiguous")
             elif mode == "ack_bare":
-                ack = {"task_id": f"job_{number}"}
+                ack = {"task_id": f"job_{number + task_offset}"}
             elif mode == "ack_missing":
                 del ack["task_id"]
             elif mode == "ack_foreign_model":
@@ -183,11 +184,12 @@ def wire(outcomes=(), *, hook=None):
             )
             return httpx.Response(status, headers=extra, stream=httpx.ByteStream(raw))
 
-        index = int(request.url.path.split("_")[-1])
+        task_serial = int(request.url.path.split("_")[-1])
+        index = task_serial - task_offset
         mode = outcomes[index - 1] if index <= len(outcomes) else "good"
         if request.url.host == "api-inference.modelscope.ai":
             assert request.headers["authorization"] == "Bearer " + ACCOUNT.key
-            identity = {"task_id": f"job_{index}", "model": models[index - 1]}
+            identity = {"task_id": f"job_{task_serial}", "model": models[index - 1]}
             if mode == "failed":
                 return reply(
                     {
@@ -237,9 +239,9 @@ def wire(outcomes=(), *, hook=None):
                     "terminal_code": "fixture_job_failed_no_artifact",
                 },
                 "success_missing_model": {
-                    "task_id": f"job_{index}",
+                    "task_id": f"job_{task_serial}",
                     "task_status": "SUCCEED",
-                    "output_images": [f"https://{CDN}/job_{index}"],
+                    "output_images": [f"https://{CDN}/job_{task_serial}"],
                 },
             }
             if mode in hostile:
@@ -248,9 +250,9 @@ def wire(outcomes=(), *, hook=None):
             return reply(
                 {
                     "task_status": "SUCCEED",
-                    "task_id": f"job_{index}",
+                    "task_id": f"job_{task_serial}",
                     "model": models[index - 1],
-                    "output_images": [f"https://{host}/job_{index}"],
+                    "output_images": [f"https://{host}/job_{task_serial}"],
                 }
             )
         assert request.url.host == CDN

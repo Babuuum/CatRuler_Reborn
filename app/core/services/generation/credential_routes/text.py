@@ -10,6 +10,8 @@ from uuid import uuid4
 
 import httpx
 
+from ..observation import Method, Signal, emit, observed_transport
+
 GEMINI_MODEL = "gemini-3.1-flash-lite"
 GIGACHAT_MODEL = "GigaChat-2"
 GEMINI_URL = (
@@ -65,12 +67,14 @@ async def _post(
     transport: httpx.AsyncBaseTransport | None,
     payload: dict[str, Any] | None = None,
     form: dict[str, str] | None = None,
+    _obs=None,
+    _stage=None,
 ) -> dict[str, Any]:
     try:
         async with asyncio.timeout(35):
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(30, connect=5),
-                transport=transport,
+                transport=observed_transport(transport, _obs, _stage, Method.POST),
                 trust_env=False,
                 follow_redirects=False,
             ) as client:
@@ -97,8 +101,10 @@ async def _post(
                         if len(body) + len(chunk) > MAX_RESPONSE:
                             raise CredentialRouteError("response_too_large")
                         body.extend(chunk)
+                    emit(_obs, _stage, Signal.BODY_COMPLETE)
                     result = json.loads(body)
                     if isinstance(result, dict):
+                        emit(_obs, _stage, Signal.PARSED)
                         return result
     except CredentialRouteError:
         raise
