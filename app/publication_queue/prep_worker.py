@@ -657,13 +657,15 @@ class PreparationWorker:
                 return "free_cap_exhausted", None
         return "prep_unresolved", None
 
-    async def prep_once(self):
+    async def prep_once(self, *, acquired=None):
         active = None
         storage = False
         try:
             async with asyncio.timeout(120):
                 e = await self.evidence()
-                claim = await self.queue.claim_prep(e, lease=timedelta(seconds=150))
+                claim = acquired
+                if claim is None:
+                    claim = await self.queue.claim_prep(e, lease=timedelta(seconds=150))
                 if claim is None:
                     return "idle"
                 recipe = Recipe.from_due(

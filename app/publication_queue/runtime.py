@@ -16,7 +16,7 @@ from app.core.services.posters.poster import Platform, VKAdapter
 from app.services.catruler_workers_free import DailyWorkersFreePolicy
 
 from .caption_fallback import CaptionFallback
-from .domain import Evidence, Slot, digest, utc
+from .domain import Claim, Evidence, Slot, digest, utc
 from .generation_adapter import DailyGeneration
 from .prep_worker import DirectFreeAuthority, GenerationQueue, PreparationWorker
 from .repository import _PREDECESSOR
@@ -195,6 +195,8 @@ class Runtime:
         self._close = close
         self._bind_photo = bind_photo
         self._shared_photo = shared_photo
+        self._active_prep_ticket = None
+        self._used_prep_ticket = False
 
     async def aclose(self):
         if self._close is not None:
@@ -296,6 +298,14 @@ class Runtime:
 
     async def _check_prep_candidate(self):
         end = await self._prep_proof()
+        if self._active_prep_ticket is not None:
+            e = self._prep_evidence_at(end)
+            require(
+                await GenerationQueue(self.engine).current_pending_prep_claim(
+                    self.spec, e, self._active_prep_ticket, started=None
+                )
+            )
+            return min(end, self._active_prep_ticket.lease)
         async with self.engine.begin() as conn:
             await conn.execute(text("SET TRANSACTION READ ONLY"))
             eligible = (
@@ -336,16 +346,56 @@ class Runtime:
             return "not_admitted"
 
     async def _prep_evidence(self):
+        return self._prep_evidence_at(await self._prep_proof())
+
+    def _prep_evidence_at(self, expires):
         return Evidence(
             self.spec.target,
             self.spec.epoch,
             self.spec.generation_account,
             "cf_flux_klein",
-            await self._prep_proof(),
+            expires,
             True,
             True,
             self.spec.group,
         )
+
+    async def prepare_claim(self):
+        try:
+            async with asyncio.timeout(5):
+                e = await self._prep_evidence()
+                return await GenerationQueue(self.engine).claim_pending_prep(
+                    self.spec, e
+                )
+        except Exception:
+            return "prep_unresolved", None
+
+    async def verify_prepare_claim(self, ticket):
+        try:
+            async with asyncio.timeout(5):
+                e = await self._prep_evidence()
+                if await GenerationQueue(self.engine).current_pending_prep_claim(
+                    self.spec, e, ticket
+                ):
+                    return "prep_claim_current"
+        except Exception:
+            pass
+        return "prep_unresolved"
+
+    async def prepare_from_claim(self, ticket):
+        if self._used_prep_ticket:
+            return "prep_unresolved"
+        self._used_prep_ticket = True
+        if await self.verify_prepare_claim(ticket) != "prep_claim_current":
+            return "prep_unresolved"
+        self._active_prep_ticket = ticket
+        try:
+            return await self.once(preparation_only=True)
+        finally:
+            self._active_prep_ticket = None
+
+    async def publish_once(self):
+        return await self.once(publication_only=True)
 
     async def _status(self):
         spec = self.spec
@@ -404,20 +454,26 @@ class Runtime:
         except Exception:
             return "not_admitted"
 
-    async def once(self):
+    async def once(self, *, publication_only=False, preparation_only=False):
         try:
             async with asyncio.timeout(125):
-                return await self._once()
+                return await self._once(
+                    publication_only=publication_only, preparation_only=preparation_only
+                )
         except BillingEvidenceBlockedError:
             return "billing_blocked"
         except Exception:
             return "not_admitted"
 
-    async def _once(self):
+    async def _once(self, *, publication_only=False, preparation_only=False):
         spec = self.spec
         require(type(spec) is RuntimeSpec and spec.valid())
         now = utc(self.clock())
-        if now < spec.prepare_at:
+        if (
+            now < spec.prepare_at
+            or (publication_only and now < spec.due)
+            or (preparation_only and now >= spec.due)
+        ):
             return "standby"
         if now >= spec.deadline:
             return "closed"
@@ -425,7 +481,7 @@ class Runtime:
         queue = GenerationQueue(self.engine)
         queue.exact_prep_due = spec.due
         status = await self._status()
-        if now < spec.due and status is None:
+        if now < spec.due and status is None and not preparation_only:
             await queue.schedule(
                 (Slot(spec.target, spec.due, spec.prepare_at, spec.deadline),)
             )
@@ -438,11 +494,22 @@ class Runtime:
         if now < spec.due:
             if status.state not in ("pending", "preparing"):
                 return "standby"
+            acquired = None
+            if preparation_only:
+                await self._check_prep_candidate()
+                ticket = self._active_prep_ticket
+                require(ticket is not None)
+                acquired = Claim(
+                    spec.target, spec.due, ticket.owner, spec.epoch, spec.group
+                )
             role = await self.roles.provider()
             require(type(role) is ProviderRole and role.source == spec.entry_source)
 
             async def before_generation_wire():
-                await self._prep_proof()
+                if preparation_only:
+                    await self._check_prep_candidate()
+                else:
+                    await self._prep_proof()
                 if role.policy.uses_subscription_evidence:
                     fresh = await role.authority()
                     require(
@@ -475,7 +542,7 @@ class Runtime:
                 role.authority,
                 caption=fallback,
                 caption_version=2,
-            ).prep_once()
+            ).prep_once(acquired=acquired)
         if status.state not in ("ready", "accepted"):
             return "standby"
         candidate = None

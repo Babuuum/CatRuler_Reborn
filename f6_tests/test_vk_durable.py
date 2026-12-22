@@ -30,6 +30,7 @@ from app.publication_queue.vk_contract import (
 )
 from app.publication_queue.vk_queue import BlockedError, VKQueue
 from app.publication_queue.vk_worker import VKWorker
+from f6_tests.pg_fixture_admission import RECOVERY, RecoveryGate, admit_pair
 
 PACK = Material(tuple(b"\xff\xd8\xff" + bytes([n]) * 12 for n in range(4)), "offline")
 SECRET = "SYNTHETIC_opaque-7"
@@ -127,10 +128,12 @@ def cluster():
 
 async def scenario(cluster_config, check):
     url, marker = cluster_config
-    engine = create_async_engine(url, hide_parameters=True, connect_args={"timeout": 3})
-    observer = create_async_engine(
-        url, hide_parameters=True, connect_args={"timeout": 3}
-    )
+
+    def make_engine(timeout):
+        return create_async_engine(
+            url, hide_parameters=True, connect_args={"timeout": timeout}
+        )
+
     original_connect = socket.socket.connect
     original_connect_ex = socket.socket.connect_ex
     allowed = (
@@ -173,10 +176,14 @@ async def scenario(cluster_config, check):
     socket.socket.connect = guard(original_connect)
     socket.socket.connect_ex = guard(original_connect_ex)
     schema_ready = False
+    pair = None
     try:
-        async with engine.begin() as c, observer.connect() as second:
-            if await verify_connection(c) == await verify_connection(second):
-                raise RuntimeError("fixture requires independent PostgreSQL sessions")
+        # Only the owned loopback fixture can use the separate proof socket.
+        gate = RECOVERY if marker is not None else RecoveryGate()
+        pair = await admit_pair(make_engine, verify_connection, gate)
+        engine, observer = pair.engine, pair.observer
+        async with pair as c:
+            # Irreversible boundary: no retry handler encloses this write.
             raw = await c.get_raw_connection()
             await raw.driver_connection.execute(
                 (
@@ -204,8 +211,8 @@ async def scenario(cluster_config, check):
                     await c.execute(text("DROP SCHEMA publication_f6 CASCADE"))
         finally:
             try:
-                await engine.dispose()
-                await observer.dispose()
+                if pair is not None:
+                    await pair.dispose()
             finally:
                 socket.socket.connect = original_connect
                 socket.socket.connect_ex = original_connect_ex

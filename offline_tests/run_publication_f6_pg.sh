@@ -4,15 +4,26 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 py="${FR6_PYTHON:-python3.13}"
 if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable ]]; then
-  [[ $# == 1 ]]
+  reporter_args=()
+  if [[ "$1" == --runtime-durable && "${2:-}" == --safe-ci-report && $# == 2 ]]; then
+    [[ "${REVIEW_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
+    reporter_args=("$REVIEW_SHA")
+  else
+    [[ $# == 1 ]]
+  fi
   pod=(podman --remote=false)
   test "$("${pod[@]}" info --format '{{.Host.Security.Rootless}}')" = true
   image=$("${pod[@]}" image inspect docker.io/library/postgres:16-alpine --format '{{.Id}}')
   [[ "$image" =~ ^(sha256:)?[0-9a-f]{64}$ ]]
   work=$(mktemp -d)
+  proof_pid=
   cleanup_vk() {
     rc=$?
     trap - EXIT
+    if [[ -n "$proof_pid" ]]; then
+      exec 9>&- 8<&-
+      wait "$proof_pid" || true
+    fi
     cid=
     if [[ -s "$work/cid" ]]; then
       read -r cid < "$work/cid" || true
@@ -54,12 +65,39 @@ if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --run
   [[ "$binding" =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]]
   port=${BASH_REMATCH[1]}
   (( port >= 1024 && port <= 65535 ))
-  env -i HOME="$work" PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
+  proof_env=()
+  if [[ "$1" == --runtime-durable ]]; then
+    source offline_tests/f6_pg_owner_proof.sh
+    if anchor=$(f6_owner_snapshot "$cid" "$image") &&
+       boot=$(f6_owned_pg_stamp "$cid" "$marker") &&
+       [[ "$(f6_owner_snapshot "$cid" "$image")" == "$anchor" ]]; then
+      coproc F6_PROOF {
+        trap - EXIT
+        f6_serve_owner_proof "$cid" "$image" "$anchor" "$boot" "$marker"
+      }
+      proof_pid=$F6_PROOF_PID
+      proof_read=${F6_PROOF[0]}
+      proof_write=${F6_PROOF[1]}
+      if f6_open_proof_fds "$proof_read" "$proof_write"; then
+        proof_env=(F6_PG_PROOF_IN=8 F6_PG_PROOF_OUT=9
+          "F6_PG_PROOF_IN_LINK=$F6_OWNED_RX_LINK" "F6_PG_PROOF_OUT_LINK=$F6_OWNED_TX_LINK")
+      else
+        exec 8<&- 9>&-
+      fi
+      exec {proof_read}<&- {proof_write}>&-
+    fi
+  fi
+  env -i "${proof_env[@]}" HOME="$work" PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD" VK_FIXTURE_PORT="$port" \
-    VK_FIXTURE_PASSWORD="$pass" VK_FIXTURE_MARKER="$marker" "$py" -B - "$1" <<'PYTEST'
-from collections import Counter, defaultdict
+    VK_FIXTURE_PASSWORD="$pass" VK_FIXTURE_MARKER="$marker" "$py" -B - "$1" "${reporter_args[@]}" <<'PYTEST'
 import sys
-import pytest
+if len(sys.argv) == 3:
+    import os
+    with open(os.devnull, "wb") as sink:
+        receipt = os.fdopen(os.dup(1), "w", encoding="ascii", buffering=1)
+        os.dup2(sink.fileno(), 1)
+        os.dup2(sink.fileno(), 2)
+from collections import Counter, defaultdict
 
 minimum = {
     "f6_tests/test_vk_durable.py": 25,
@@ -79,6 +117,7 @@ if sys.argv[1] == "--gen-durable":
 if sys.argv[1] == "--runtime-durable":
     minimum = {
         "f6_tests/test_runtime_queue.py": 37,
+        "f6_tests/test_prepare_claim.py": 26,
         "f6_tests/test_shared_response_pg.py": 15,
         "f6_tests/test_deployment_resolver.py": 34,
         "f6_tests/test_queue_supervisor.py": 34,
@@ -89,7 +128,25 @@ if sys.argv[1] == "--runtime-durable":
         "f6_tests/test_generation_quarantine.py": 30,
         "f6_tests/test_photo_broker.py": 5,
         "f6_tests/test_photo_broker_integration.py": 6,
+        "f6_tests/test_pg_fixture_admission.py": 40,
     }
+args = [
+    "-q", "--tb=no", "-c", "/dev/null", "--rootdir=.",
+    "--noconftest", "-p", "no:cacheprovider", "-p", "pytest_asyncio.plugin",
+    "-o", "xfail_strict=true", *minimum,
+]
+if len(sys.argv) == 3:
+    try:
+        from pathlib import Path
+        from offline_tests.f6_ci_runtime_reporter import run
+        result = run(receipt, Path.cwd().resolve(), args, sys.argv[2])
+    except BaseException:
+        print("F6_RUNTIME_V1 final outcome=bootstrap_error", file=receipt, flush=True)
+        result = 3
+    raise SystemExit(result)
+
+import pytest
+
 collected, reports, problems = [], defaultdict(list), []
 
 
@@ -107,11 +164,10 @@ def pytest_runtest_logreport(report):
         problems.append(report.nodeid)
 
 
-status = pytest.main([
-    "-q", "--tb=no", "-c", "/dev/null", "--rootdir=.",
-    "--noconftest", "-p", "no:cacheprovider", "-p", "pytest_asyncio.plugin",
-    "-o", "xfail_strict=true", *minimum,
-], plugins=[sys.modules[__name__]])
+status = pytest.main(args, plugins=[sys.modules[__name__]])
+if sys.argv[1] == "--runtime-durable":
+    from f6_tests.pg_fixture_admission import RECOVERY
+    print(RECOVERY.summary())
 counts = Counter(node.partition("::")[0] for node in collected)
 if (status or problems or len(collected) != len(set(collected))
         or set(counts) != set(minimum)

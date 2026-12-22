@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import text
 
+from app.publication_queue.child_protocol import PrepTicket
 from app.publication_queue.deployment_resolver import RESOLVER, _provider_token
 from app.publication_queue.domain import Evidence, recurring
 from app.publication_queue.repository import Queue
@@ -389,7 +390,7 @@ def test_standalone_preflight_opens_only_queue_db_handle(monkeypatch):
     assert payload["provider"]["direct_workers_ai"] is False
 
 
-@pytest.mark.parametrize("verdict", ["not_admitted", "preflight_ok"])
+@pytest.mark.parametrize("verdict", ["not_admitted", "prep_claimed"])
 def test_billing_fd_only_after_child_preparation_gate(monkeypatch, verdict):
     plan, _ = plans(datetime.now(UTC))
     due = datetime.now(UTC) + timedelta(minutes=1)
@@ -405,27 +406,44 @@ def test_billing_fd_only_after_child_preparation_gate(monkeypatch, verdict):
         assert role_record is config
         events.append(("provision", preflight, billing_admitted))
         if billing_admitted:
-            assert verdict == "preflight_ok"
+            assert verdict == "prep_claimed"
             return {}, {41, 42}
         return {}, {41}
 
-    def child(spec, stack, payload, fds, mode):
-        events.append(("child", mode, fds))
-        return verdict if mode == "prepare-preflight" else "ready"
+    ticket = PrepTicket(spec.plan_hash(), datetime.now(UTC).date(), uuid4(), due)
 
+    def child(spec, stack, payload, fds, mode, *, ticket=None):
+        events.append(("child", mode, fds))
+        if mode == "prepare-claim":
+            return claim_ticket if verdict == "prep_claimed" else verdict
+        assert ticket is claim_ticket
+        return "prep_claim_current" if mode == "prepare-verify" else "ready"
+
+    claim_ticket = ticket
+    monkeypatch.setattr(supervisor, "_billing_marker_absent", lambda _: True)
     monkeypatch.setattr(supervisor, "_provision", provision)
     monkeypatch.setattr(supervisor, "_run_child", child)
-    monkeypatch.setattr(supervisor, "_claim_billing", lambda _: True)
+
+    def billing(_):
+        events.append(("billing_marker",))
+        return True
+
+    monkeypatch.setattr(supervisor, "_claim_billing", billing)
     assert supervisor.run_tick(spec) == (
-        "ready" if verdict == "preflight_ok" else verdict
+        "ready" if verdict == "prep_claimed" else verdict
     )
     assert events[:2] == [
         ("provision", True, False),
-        ("child", "prepare-preflight", {41}),
+        ("child", "prepare-claim", {41}),
     ]
     assert events[2:] == (
-        [("provision", False, True), ("child", "run-once", {41, 42})]
-        if verdict == "preflight_ok"
+        [
+            ("child", "prepare-verify", {41}),
+            ("billing_marker",),
+            ("provision", False, True),
+            ("child", "prepare-run", {41, 42}),
+        ]
+        if verdict == "prep_claimed"
         else []
     )
 

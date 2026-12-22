@@ -14,6 +14,7 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 
+from app.publication_queue.child_protocol import read_prep_ticket, send_prep_ticket
 from app.publication_queue.deployment_resolver import RESOLVER
 from app.publication_queue.runtime import RuntimeSpec
 from f6_tests.test_cloudflare_billing_evidence import BILLING_TOKEN, CANONICAL
@@ -619,6 +620,56 @@ def test_literal_cli_pg_and_mock_wire(
                 ]
             else:
                 preflight_args = args
+
+            async def prepare_child(mode, provision, ticket=None):
+                parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                with parent, child:
+                    if ticket is not None:
+                        send_prep_ticket(parent, ticket)
+                    # execute mirrors a standalone process owning its passed endpoint.
+                    scoped = os.dup(child.fileno())
+                    try:
+                        result = await execute(
+                            parse([mode, *provision, "--claim-fd", str(scoped)])
+                        )
+                    finally:
+                        try:
+                            os.close(scoped)
+                        except OSError:
+                            pass
+                    child.close()
+                    return result
+
+            async def prepared():
+                parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                with parent, child:
+                    scoped = os.dup(child.fileno())
+                    try:
+                        result = await execute(
+                            parse(
+                                [
+                                    "prepare-claim",
+                                    *preflight_args,
+                                    "--claim-fd",
+                                    str(scoped),
+                                ]
+                            )
+                        )
+                    finally:
+                        try:
+                            os.close(scoped)
+                        except OSError:
+                            pass
+                    child.close()
+                    if result != "prep_claimed":
+                        return result
+                    ticket = read_prep_ticket(parent)
+                assert (
+                    await prepare_child("prepare-verify", preflight_args, ticket)
+                    == "prep_claim_current"
+                )
+                return await prepare_child("prepare-run", args, ticket)
+
             preflight = await execute(parse(["preflight", *preflight_args]))
             assert calls == []
             if not live_billing:
@@ -633,13 +684,28 @@ def test_literal_cli_pg_and_mock_wire(
                 "billing_denied_scope",
             ):
                 assert preflight == "not_admitted"
-                assert await execute(parse(["run-once", *args])) == "not_admitted"
+                assert await prepare_child("prepare-claim", preflight_args) in (
+                    "not_admitted",
+                    "prep_unresolved",
+                )
                 assert calls == []
                 return
             assert preflight == "preflight_ok"
             if mode == "preflight_no_roles":
                 assert calls == []
                 return
+            assert await execute(parse(["run-once", *args])) == "standby"
+            assert not calls
+            if not live_billing:
+                await f.sql(
+                    """
+                    INSERT INTO publication_f6.appointment(target,due,prepare_at,deadline)
+                    VALUES('one',:due,:prep,:end)
+                    """,
+                    due=due,
+                    prep=spec.prepare_at,
+                    end=spec.deadline,
+                )
             if live_billing:
                 prep = await execute(parse(["prepare-preflight", *preflight_args]))
                 assert prep == (
@@ -650,14 +716,17 @@ def test_literal_cli_pg_and_mock_wire(
                 assert not calls
             if mode == "race":
                 results = await asyncio.gather(
-                    execute(parse(["run-once", *args])),
-                    execute(parse(["run-once", *args])),
+                    prepared(),
+                    prepared(),
                 )
                 assert results.count("ready") == 1
-                assert all(result in ("ready", "idle", "standby") for result in results)
+                assert all(
+                    result in ("ready", "prep_busy", "prep_unresolved", "standby")
+                    for result in results
+                )
                 status = "ready"
             else:
-                status = await execute(parse(["run-once", *args]))
+                status = await prepared()
             if mode in ("paid", "unknown_free", "billing_predecessor_unknown"):
                 assert status == "not_admitted" and calls == []
                 return
