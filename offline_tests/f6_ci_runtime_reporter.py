@@ -17,7 +17,7 @@ COHORTS = {"A": (0, 243), "B": (243, 284), "C": (284, 324)}
 CAP = 16
 # Manifest source: canonical 8d630cf424d36aed4e768e1b814ab9dc6d58ce71,
 # tree 44f426471005eacfa538b36bb28ad71c2753a24a (not a future HEAD constraint).
-MAP_HASH = "e08daa7f642ca5a287a05dd606d8e93cc321393187a90b6bab21cf48df64781e"
+MAP_HASH = "3aa5614857440d20d1cf75603c4a50df00821847a60f512c016e9de0174e92fe"
 M = "f6_tests/pg_fixture_admission.py"
 V = "f6_tests/test_vk_durable.py"
 G = "f6_tests/test_generation_pg.py"

@@ -70,11 +70,21 @@ async def test_fixed_contracts(route_key):
                 assert b"test prompt" in request.content
             else:
                 payload = json.loads(request.content)
-                assert payload == (
+                expected = (
                     {"messages": [{"role": "user", "content": "test prompt"}]}
                     if route.modality == "text"
                     else {"prompt": "test prompt"}
                 )
+                if route_key == "cf_glm_flash":
+                    expected.update(
+                        chat_template_kwargs={"enable_thinking": False},
+                        max_completion_tokens=160,
+                    )
+                assert payload == expected
+                if route_key == "cf_glm_flash":
+                    assert payload["chat_template_kwargs"]["enable_thinking"] is False
+                    integer_type = int
+                    assert type(payload["max_completion_tokens"]) is integer_type
             result = (
                 {"response": "hello"}
                 if route.modality == "text"

@@ -391,7 +391,7 @@ def test_supervisor_no_marker_credential_or_child_before_exact_claim(
             assert branch == "committed"
         return {}, set()
 
-    def child(*_, ticket=None):
+    def child(*_, ticket=None, fence=None):
         mode = _[-1]
         events.append(mode)
         if mode == "prepare-claim":
@@ -417,6 +417,7 @@ def test_supervisor_no_marker_credential_or_child_before_exact_claim(
 
     monkeypatch.setattr(supervisor, "_provision", provision)
     monkeypatch.setattr(supervisor, "_run_child", child)
+    monkeypatch.setattr(supervisor, "_check_effect_fence", lambda _: None)
     monkeypatch.setattr(supervisor, "_claim_billing", billing)
     expected = {
         "capped": cap,
@@ -509,8 +510,16 @@ raise SystemExit(int(sys.argv[5]))
 
     monkeypatch.setattr(supervisor, "_descriptor", descriptor)
     monkeypatch.setattr(supervisor, "BUNDLE", None)
+    monkeypatch.setattr(supervisor, "_check_effect_fence", lambda _: None)
+    fixture_fence = SimpleNamespace(
+        reserve=lambda raw: os.open("/dev/null", os.O_RDONLY),
+        clear=lambda fd, raw: None,
+        _record_matches=lambda fd, raw: None,
+    )
     with ExitStack() as stack:
-        actual = supervisor._run_child(spec, stack, {}, set(), "prepare-claim")
+        actual = supervisor._run_child(
+            spec, stack, {}, set(), "prepare-claim", fence=fixture_fence
+        )
     if mode in ("positive", "cap"):
         assert actual == expected
     else:

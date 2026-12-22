@@ -68,3 +68,75 @@ PG lane: offline_tests/run_publication_f6_pg.sh --admin-prep-durable. Standard
 mandatory CI selectors remain unchanged. Actual independent PG, exact ordinary
 CI, reviewed populated migration/ACL and verified host preflight are required
 before any separately authorized release.
+
+## Incident-only consumed-before-child retirement (disabled by default)
+
+`unstarted-retirement.sql` goes after admin v1 and its ACL, under the authorized
+existing DBA, on the separately staged/restored queue database. It adds no role
+or worker permissions. There is no generic unstarted classification: only the
+pinned affected e29 source, exact installed inert image and historical causal
+site can be admitted to this operator-only command.
+
+After separately reviewing the protected original plan, host invocation/source
+and exact historical receipts, and independently establishing current quiescence,
+an authorized separate DBA/object owner must first stage the matching digest
+and immutable tuple using its own approved database descriptor:
+
+`python -m tools.catruler_queue_retire_admin_unstarted stage-admin-retirement-admission --plan-fd N --admin-fd DBA_FD --attestation-fd N`
+
+Only then can the existing queue administrator invoke the retirement with its
+own distinct protected descriptor and the exact same attestation:
+
+`python -m tools.catruler_queue_retire_admin_unstarted retire-admin-unstarted --plan-fd N --admin-fd QUEUE_ADMIN_FD --attestation-fd N`
+
+The admission expires no later than five minutes after the corroborated fresh
+quiescence check by the database clock. Pending or expired admission is inert,
+never reissued or silently cleaned up; after a crash do not stage again. The
+read-only commit reconciliation still works for the one exact digest after
+expiry. No privilege is silently granted to an incompatible existing view
+owner; migration rejects instead.
+
+The last descriptor is a root-owned regular 0600 attestation with the closed
+schema in the command. Hashes refer to independently reviewed protected
+receipts, not cleartext. The DB stores only the exact retirement tuple, fixed
+causal provenance and canonical SHA-256. It cannot infer host history from its
+own ledger. The narrowly adjudicated statement is that the registered
+supervisor failed before starting the effectful preparation child. Historical
+syscall and full cgroup census were not available; present inactivity is not
+retrospective evidence. A Billing marker alone says nothing about network use.
+
+The command neither arms nor runs a new slot. It does not update the old
+appointment, owner/lease, consume row, event, expiry receipt, Billing marker or
+ordinary budget. It atomically inserts archive and attestation ledger then
+disables the exact old arm. Unknown commit allows only one exact read-only
+reconciliation, never another write. If the triad of verified retirement,
+no enabled arm and stopped matching supervisor is absent, do not archive the
+old envelope or activate another roster. Envelope archival is separately
+operator-approved after those checks; preserve original bytes and history.
+Empty-only rollback refuses any new ledger or reason row without deletion.
+
+### Optional existing DBA Unix-socket transport
+
+For the specific deployment with no approved DBA TCP credential, the existing
+DBA can use the standalone command after both gate runners have finished and
+fresh authority has been established:
+
+`python -m tools.catruler_queue_retirement_dba_local --plan-fd N --attestation-fd N --topology-fd N`
+
+All inputs are distinct root-owned regular 0600 read-only FDs. The protected
+topology is the verified existing container ID and image, expected existing
+DBA role and owner OID, reviewed database marker and SHA-256 of exactly one
+canonical lowercase daemon UUID plus its single LF; it is not a bearer
+credential. The command pins the approved local Docker Unix socket with an
+isolated empty root configuration directory, and the absolute in-container
+`/usr/local/bin/psql`. Each command is independently revalidated; if local
+child teardown or socket/daemon/container binding is unknown, no readback is
+attempted. A dead local Docker CLI does not prove that daemon-side psql is
+absent. The command permits only the known container name, immutable
+instance, internal local socket and primary queue database. No host port,
+credentials, new passwords, roles, grants, mounts or query freedom are added.
+The capsule stays in private stdin and only a fixed receipt may be emitted.
+If the stage outcome is ambiguous the same session gates apply to at most one
+separate read-only exact proof; no follow-up stage is attempted. Successful
+stage is not archive and changes no old slot. The existing separately authorized
+queue-admin consume step must still match the approved unexpired admission.

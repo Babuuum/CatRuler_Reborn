@@ -11,10 +11,12 @@ An available policy snapshot is synthetic, not evidence of live free budget.
 
 import asyncio
 import json
+import logging
 import os
 import socket
 import sys
 import time
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from urllib.parse import parse_qs
 from uuid import uuid4
@@ -22,6 +24,7 @@ from uuid import uuid4
 import httpx
 import pytest
 import pytest_asyncio
+import structlog
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -29,6 +32,7 @@ from app.core import settings as settings_module
 from app.core.db.models.models import Channel, PlatformEnum, User, VKChannelConfig
 from app.core.services.generation.free_only import FreeOnlyGuard, FreeStatus
 from app.core.services.generation.post_generator import PostGenerator, ProviderError
+from app.core.services.posters import vk_logging
 from app.core.services.posters.vk_auth import write_grant
 from app.services.catruler_daily import cat_prompt, slot_guid
 from app.services.model_availability_service import set_global_override
@@ -97,7 +101,7 @@ async def daily(db_engine, tmp_path, monkeypatch):
             return datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
 
     monkeypatch.setattr(vk_daily, "datetime", Clock)
-    monkeypatch.setattr(vk_daily, "setup_logging", lambda: None)
+
     monkeypatch.setattr(sys, "argv", ["tools.vk_daily"])
 
     # Fail closed for every socket except this fixture's disposable database.
@@ -195,11 +199,56 @@ async def daily(db_engine, tmp_path, monkeypatch):
     return channel, grant, state, events, requests, scenario, maker
 
 
+def _restore_root_handlers(root, prior):
+    prior_ids = {id(handler) for handler in prior}
+    added = {
+        id(handler): handler
+        for handler in root.handlers
+        if id(handler) not in prior_ids
+    }
+    root.handlers[:] = prior
+    # ExitStack closes all new handlers even if one of them raises.
+    with ExitStack() as cleanup:
+        for handler in added.values():
+            cleanup.callback(handler.close)
+
+
+@contextmanager
+def _fixture_cli_logging():
+    original = vk_daily.setup_logging
+    configured = structlog.is_configured()
+    prior = dict(structlog.get_config())
+    root = logging.getLogger()
+    clients = tuple(logging.getLogger(name) for name in ("httpx", "httpcore"))
+
+    def setup_fixture_logging(*, stream, json_output):
+        assert stream is sys.stderr
+        assert json_output is True
+        return original(stream=stream, json_output=json_output)
+
+    with ExitStack() as cleanup:
+        if configured:
+            cleanup.callback(structlog.configure, **prior)
+        else:
+            cleanup.callback(structlog.reset_defaults)
+        cleanup.callback(root.setLevel, root.level)
+        for logger in clients:
+            cleanup.callback(logger.setLevel, logger.level)
+        cleanup.callback(_restore_root_handlers, root, tuple(root.handlers))
+        patch = cleanup.enter_context(pytest.MonkeyPatch.context())
+        patch.setattr(vk_daily, "setup_logging", setup_fixture_logging)
+        # A previously bound proxy can retain the old stdout logger.
+        patch.setattr(vk_logging, "logger", structlog.get_logger(vk_logging.__name__))
+        yield
+
+
 def invoke(capsys, status, code):
-    assert vk_daily.main() == code
-    result = json.loads(capsys.readouterr().out)
-    assert result["status"] == status
-    return result
+    with _fixture_cli_logging():
+        assert vk_daily.main() == code
+        captured = capsys.readouterr()
+        result = json.loads(captured.out)
+        assert result["status"] == status
+        return result
 
 
 @pytest.mark.parametrize("outcome", ["published", "third_photo", "ambiguous"])

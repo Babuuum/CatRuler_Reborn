@@ -190,7 +190,7 @@ def test_admin_supervisor_blocks_billing_and_role_handles_before_exact_ack(
         assert preflight or case == "ok"
         return {}, ()
 
-    def child(*args, ticket=None, admin=None):
+    def child(*args, ticket=None, admin=None, fence=None):
         mode = args[-1]
         assert admin == env
         seen.append(mode)
@@ -224,6 +224,7 @@ def test_admin_supervisor_blocks_billing_and_role_handles_before_exact_ack(
     )
     monkeypatch.setattr(supervisor, "_provision", provision)
     monkeypatch.setattr(supervisor, "_run_child", child)
+    monkeypatch.setattr(supervisor, "_check_effect_fence", lambda _: None)
     monkeypatch.setattr(supervisor, "_claim_billing", billing)
     assert supervisor.run_tick(spec) == expected
     if case == "ok":

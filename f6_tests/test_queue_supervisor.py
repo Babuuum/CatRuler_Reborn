@@ -412,7 +412,7 @@ def test_billing_fd_only_after_child_preparation_gate(monkeypatch, verdict):
 
     ticket = PrepTicket(spec.plan_hash(), datetime.now(UTC).date(), uuid4(), due)
 
-    def child(spec, stack, payload, fds, mode, *, ticket=None):
+    def child(spec, stack, payload, fds, mode, *, ticket=None, fence=None):
         events.append(("child", mode, fds))
         if mode == "prepare-claim":
             return claim_ticket if verdict == "prep_claimed" else verdict
@@ -423,6 +423,7 @@ def test_billing_fd_only_after_child_preparation_gate(monkeypatch, verdict):
     monkeypatch.setattr(supervisor, "_billing_marker_absent", lambda _: True)
     monkeypatch.setattr(supervisor, "_provision", provision)
     monkeypatch.setattr(supervisor, "_run_child", child)
+    monkeypatch.setattr(supervisor, "_check_effect_fence", lambda _: None)
 
     def billing(_):
         events.append(("billing_marker",))
@@ -522,11 +523,12 @@ def test_publish_stage_never_checks_or_opens_billing_receipt(monkeypatch):
         assert not billing_admitted and role_record is conf
         return {}, {41} if not preflight else {43}
 
-    def child(spec, stack, payload, fds, mode):
+    def child(spec, stack, payload, fds, mode, *, fence=None):
         assert (mode, fds) in (("run-once", {41}), ("publication-proof", {43}))
         return "confirmed"
 
     monkeypatch.setattr(supervisor, "_claim_billing", prevent)
     monkeypatch.setattr(supervisor, "_provision", provision)
     monkeypatch.setattr(supervisor, "_run_child", child)
+    monkeypatch.setattr(supervisor, "_check_effect_fence", lambda _: None)
     assert supervisor.run_tick(plan.control) == "confirmed"

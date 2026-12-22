@@ -13,12 +13,13 @@ import stat
 import subprocess
 import tempfile
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from time import monotonic
+from uuid import UUID
 
 from app.publication_queue.admin_prep import AdminEnvelope, role_configuration_digest
 from app.publication_queue.admin_prep_ticket import (
@@ -49,7 +50,7 @@ from app.publication_queue.photo_broker import (
 from app.publication_queue.photo_broker import (
     serve as serve_photo,
 )
-from app.publication_queue.runtime import require
+from app.publication_queue.runtime import RuntimeSpec, require
 from app.services.cloudflare_billing_evidence import MODE
 from tools.catruler_queue_install import load_plan
 
@@ -70,6 +71,12 @@ _TERMINAL = frozenset(
     {
         "confirmed",
         "child_unresolved",
+        "prep_handoff_denied",
+        "child_provision_failed",
+        "photo_broker_failed",
+        "child_launch_failed",
+        "child_protocol_failed",
+        "cleanup_unresolved",
         "interrupted",
         "closed",
         "no_catchup",
@@ -97,6 +104,7 @@ _SAFE = _TERMINAL | {
     "prepared",
     "busy",
     "predecessor_unverified",
+    "prep_marker_present",
 }
 
 
@@ -498,6 +506,190 @@ def _state_identity(fd):
     )
 
 
+_EFFECT_MODES = frozenset({"prepare-claim", "prepare-run", "run-once"})
+_EFFECT_LOCK = "effect.lock"
+_INFLIGHT = "child-inflight.v1"
+_HALT = 78
+
+
+_INFLIGHT_MAX = 768
+_BYTES, _INTEGER, _STRING = bytes, int, str
+
+
+def _inflight_record(spec, mode):
+    require(type(spec) is RuntimeSpec and spec.valid() and mode in _EFFECT_MODES)
+    plan = spec.plan_hash()
+    require(re.fullmatch(r"[a-f0-9]{64}", plan))
+    record = {
+        "version": 1,
+        "mode": mode,
+        "occurrence": str(spec.occurrence),
+        "plan_hash": plan,
+        "due_utc": spec.due.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+        "release": spec.source,
+        "oci": spec.image,
+    }
+    raw = (
+        json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
+        + b"\n"
+    )
+    require(0 < len(raw) <= _INFLIGHT_MAX)
+    return raw
+
+
+def _parse_inflight(raw):
+    require(type(raw) is _BYTES and 0 < len(raw) <= _INFLIGHT_MAX)
+    record = _object(
+        json.loads(raw.decode("ascii"), object_pairs_hook=_pairs),
+        "version mode occurrence plan_hash due_utc release oci",
+    )
+    require(type(record["version"]) is _INTEGER and record["version"] == 1)
+    require(
+        all(type(value) is _STRING for key, value in record.items() if key != "version")
+    )
+    require(record["mode"] in _EFFECT_MODES)
+    occurrence = UUID(record["occurrence"])
+    require(occurrence.int and str(occurrence) == record["occurrence"])
+    due = _datetime(record["due_utc"])
+    require(
+        due.isoformat(timespec="microseconds").replace("+00:00", "Z")
+        == record["due_utc"]
+    )
+    for key, pattern in (
+        ("plan_hash", r"[a-f0-9]{64}"),
+        ("release", r"[a-f0-9]{40}"),
+        ("oci", r"sha256:[a-f0-9]{64}"),
+    ):
+        require(re.fullmatch(pattern, record[key]))
+    require(
+        json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
+        + b"\n"
+        == raw
+    )
+    return record
+
+
+class _EffectFence:
+    __slots__ = ("directory", "lock", "pid", "held", "shared")
+
+    def __init__(self, directory, lock, *, shared):
+        self.directory, self.lock = directory, lock
+        self.pid, self.held, self.shared = os.getpid(), True, shared
+
+    def valid(self):
+        require(os.geteuid() == 0 and self.held and self.pid == os.getpid())
+        _state_identity(self.directory)
+        self._leaf_identity(self.lock, _EFFECT_LOCK)
+
+    def _leaf_identity(self, fd, name):
+        info = os.fstat(fd)
+        named = os.stat(name, dir_fd=self.directory, follow_symlinks=False)
+        require(
+            info.st_uid == named.st_uid == 0
+            and info.st_mode == named.st_mode == (stat.S_IFREG | 0o600)
+            and info.st_nlink == named.st_nlink == 1
+            and info.st_dev == os.fstat(self.directory).st_dev
+            and (info.st_dev, info.st_ino) == (named.st_dev, named.st_ino)
+        )
+
+    def vacant(self):
+        self.valid()
+        try:
+            os.stat(_INFLIGHT, dir_fd=self.directory, follow_symlinks=False)
+        except FileNotFoundError:
+            self.valid()
+            return
+        raise RuntimeError("child ownership unresolved")
+
+    def _record_matches(self, fd, raw):
+        self.valid()
+        self._leaf_identity(fd, _INFLIGHT)
+        prior = os.fstat(fd)
+        require(prior.st_size == len(raw) and os.pread(fd, _INFLIGHT_MAX + 1, 0) == raw)
+        self._leaf_identity(fd, _INFLIGHT)
+        after = os.fstat(fd)
+        require(
+            (prior.st_size, prior.st_mtime_ns, prior.st_ctime_ns)
+            == (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+        )
+        self.valid()
+
+    def reserve(self, raw):
+        require(self.shared is False)
+        _parse_inflight(raw)
+        self.vacant()
+        fd = os.open(
+            _INFLIGHT,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=self.directory,
+        )
+        try:
+            self._leaf_identity(fd, _INFLIGHT)
+            require(os.write(fd, raw) == len(raw))
+            os.fsync(fd)
+            os.fsync(self.directory)
+            self._record_matches(fd, raw)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def clear(self, fd, raw):
+        require(self.shared is False)
+        self._record_matches(fd, raw)
+        os.unlink(_INFLIGHT, dir_fd=self.directory)
+        try:
+            os.fsync(self.directory)
+        except OSError:
+            # Same original identity only; durability may still be unproven.
+            # Do not let this process continue admission.
+            try:
+                replacement = self.reserve(raw)
+            except Exception:
+                pass
+            else:
+                os.close(replacement)
+            raise
+
+
+@contextmanager
+def _effect_fence(*, shared=False):
+    require(os.geteuid() == 0)
+    with ExitStack() as stack:
+        directory = os.open(
+            protected_path(BILLING_STATE), os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        )
+        stack.callback(os.close, directory)
+        _state_identity(directory)
+        lock = os.open(
+            _EFFECT_LOCK,
+            (os.O_RDONLY if shared else os.O_RDWR)
+            | os.O_NOFOLLOW
+            | os.O_CLOEXEC
+            | os.O_NONBLOCK,
+            dir_fd=directory,
+        )
+        stack.callback(os.close, lock)
+        fence = _EffectFence(directory, lock, shared=shared)
+        fence.valid()
+        fcntl.flock(lock, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        fence.vacant()
+        try:
+            yield fence
+        finally:
+            fence.held = False
+
+
+def _check_effect_fence(fence):
+    require(type(fence) is _EffectFence and fence.shared is False)
+    fence.vacant()
+
+
 def _claim_billing(spec):
     """Durably spend the local once-per-occurrence Billing operation."""
     digest = spec.plan_hash()
@@ -570,11 +762,35 @@ def _admin_scope(spec, role_record, stack):
     return envelope
 
 
-def run_tick(spec, *, preflight=False):
+def run_tick(spec, *, preflight=False, fence=None):
+    if preflight:
+        try:
+            with _effect_fence(shared=True) as owned:
+                result = _guarded_tick(spec, preflight=True, fence=owned)
+                owned.vacant()
+                return result
+        except Exception:
+            return "cleanup_unresolved"
+    try:
+        _check_effect_fence(fence)
+    except Exception:
+        return "cleanup_unresolved"
+    return _guarded_tick(spec, preflight=False, fence=fence)
+
+
+def _guarded_tick(spec, *, preflight, fence):
+    if preflight:
+        require(type(fence) is _EffectFence and fence.shared is True)
+        fence.vacant()
+    else:
+        _check_effect_fence(fence)
     with ExitStack() as stack:
-        role_record = read_json(CONFIG / "roles.json", stack)
-        now = datetime.now(UTC)
-        admin = None if preflight else _admin_scope(spec, role_record, stack)
+        try:
+            role_record = read_json(CONFIG / "roles.json", stack)
+            now = datetime.now(UTC)
+            admin = None if preflight else _admin_scope(spec, role_record, stack)
+        except Exception:
+            return "child_provision_failed"
 
         def spawn(*args, **kwargs):
             if admin is not None and args[-1] in (
@@ -585,6 +801,8 @@ def run_tick(spec, *, preflight=False):
                 "run-once",
             ):
                 kwargs["admin"] = admin
+            if args[-1] in _EFFECT_MODES:
+                kwargs["fence"] = fence
             return _run_child(*args, **kwargs)
 
         billing = not preflight and (
@@ -601,14 +819,19 @@ def run_tick(spec, *, preflight=False):
             except Exception:
                 return "prep_unresolved"
             with ExitStack() as queue_only:
-                payload, fds = _provision(
-                    spec, queue_only, now, preflight=True, role_record=role_record
-                )
+                try:
+                    payload, fds = _provision(
+                        spec, queue_only, now, preflight=True, role_record=role_record
+                    )
+                except Exception:
+                    return "child_provision_failed"
                 if not marker_absent:
                     # An existing marker never authorizes another claim, but a
                     # READY occurrence must still take its independent due path.
                     status = spawn(spec, queue_only, payload, fds, "prepare-preflight")
-                    return "standby" if status == "standby" else "billing_blocked"
+                    if status in ("standby", "cleanup_unresolved"):
+                        return status
+                    return "prep_marker_present"
                 status = spawn(spec, queue_only, payload, fds, "prepare-claim")
                 expected_ticket = PrepTicket if admin is None else AdminPrepTicket
                 if type(status) is not expected_ticket:
@@ -624,13 +847,11 @@ def run_tick(spec, *, preflight=False):
                     ticket.owner is None
                 ):  # Claim child proved exhaustion on this PG UTC day.
                     return ticket
-                if (
-                    spawn(
-                        spec, queue_only, payload, fds, "prepare-verify", ticket=ticket
-                    )
-                    != "prep_claim_current"
-                ):
-                    return "prep_unresolved"
+                checked = spawn(
+                    spec, queue_only, payload, fds, "prepare-verify", ticket=ticket
+                )
+                if checked != "prep_claim_current":
+                    return checked if checked in _PARENT_FAILURES else "prep_unresolved"
             now = datetime.now(UTC)
             if not spec.prepare_at <= now < min(spec.due, ticket.lease):
                 return "prep_unresolved"
@@ -641,15 +862,18 @@ def run_tick(spec, *, preflight=False):
             ):
                 return "prep_unresolved"
             if billing and not _claim_billing(spec):
-                return "billing_blocked"
-        payload, fds = _provision(
-            spec,
-            stack,
-            now,
-            preflight=preflight,
-            role_record=role_record,
-            billing_admitted=billing,
-        )
+                return "prep_marker_present"
+        try:
+            payload, fds = _provision(
+                spec,
+                stack,
+                now,
+                preflight=preflight,
+                role_record=role_record,
+                billing_admitted=billing,
+            )
+        except Exception:
+            return "child_provision_failed"
         if ticket is not None:
             return spawn(spec, stack, payload, fds, "prepare-run", ticket=ticket)
         status = spawn(
@@ -658,14 +882,19 @@ def run_tick(spec, *, preflight=False):
         if status != "confirmed" or preflight:
             return status
         with ExitStack() as queue_only:
-            payload, fds = _provision(
-                spec,
-                queue_only,
-                datetime.now(UTC),
-                preflight=True,
-                role_record=role_record,
-            )
+            try:
+                payload, fds = _provision(
+                    spec,
+                    queue_only,
+                    datetime.now(UTC),
+                    preflight=True,
+                    role_record=role_record,
+                )
+            except Exception:
+                return "child_provision_failed"
             proof = spawn(spec, queue_only, payload, fds, "publication-proof")
+        if proof in _PARENT_FAILURES:
+            return proof
         return "confirmed" if proof == "confirmed" else "child_unresolved"
 
 
@@ -694,35 +923,95 @@ def run_expired(spec):
         )
 
 
-def _run_child(spec, stack, payload, fds, mode, *, ticket=None, admin=None):
+def _run_child(spec, stack, payload, fds, mode, *, ticket=None, admin=None, fence=None):
+    if mode in _EFFECT_MODES:
+        try:
+            _check_effect_fence(fence)
+        except Exception:
+            return "cleanup_unresolved"
+    try:
+        if admin is not None:
+            require(type(admin) is AdminEnvelope and admin.matches(spec))
+        if mode in ("prepare-verify", "prepare-run"):
+            _verify_handoff(spec, ticket, admin)
+    except Exception:
+        return "prep_handoff_denied"
+    return _launch_child(spec, stack, payload, fds, mode, ticket, admin, fence)
+
+
+def _verify_handoff(spec, prep_ticket, admin):
+    expected = PrepTicket if admin is None else AdminPrepTicket
+    require(type(prep_ticket) is expected and prep_ticket.owner is not None)
+    if admin is None:
+        prep_ticket.encode()
+        require(
+            prep_ticket.plan == spec.plan_hash()
+            and spec.prepare_at.date() <= prep_ticket.day <= spec.due.date()
+            and spec.prepare_at < prep_ticket.lease <= spec.due
+        )
+    else:
+        require(
+            prep_ticket.matches_spec(spec)
+            and (prep_ticket.approval, prep_ticket.settings, prep_ticket.expires)
+            == (admin.approval, admin.configuration, admin.expires)
+        )
+
+
+_PARENT_FAILURES = frozenset(
+    {
+        "cleanup_unresolved",
+        "prep_handoff_denied",
+        "child_provision_failed",
+        "photo_broker_failed",
+        "child_launch_failed",
+        "child_protocol_failed",
+    }
+)
+
+
+def _launch_child(spec, stack, payload, fds, mode, prep_ticket, admin, fence):
+    try:
+        return _launch_prepared_child(
+            spec, stack, payload, fds, mode, prep_ticket, admin, fence
+        )
+    except Exception:
+        return "child_provision_failed"
+
+
+def _launch_prepared_child(spec, stack, payload, fds, mode, prep_ticket, admin, fence):
     spec_fd = _descriptor(vars(spec), stack)
     role = pwd.getpwnam(USER)
     require(role.pw_uid != 0 and role.pw_gid != 0)
-    photo_parent = photo_child = None
+    photo_parent = photo_child = photo_nonce = directory = None
     if mode in ("run-once", "prepare-run"):
-        cfg = _object(payload["photo"], "path uid dev ino initial")
-        require(cfg["initial"] is True)
-        owner = pwd.getpwnam("babuuum")
-        require(
-            cfg["path"] == "/home/babuuum/.config/catruler-private"
-            and cfg["uid"] == owner.pw_uid
-            and owner.pw_uid not in (0, role.pw_uid)
-        )
-        directory = _photo_directory(cfg)
-        # No directory or token is opened until the exact child asks after readiness.
-        ticket = secrets.token_hex(16)
-        photo_parent, photo_child = socket.socketpair(
-            socket.AF_UNIX, socket.SOCK_SEQPACKET
-        )
-        stack.callback(photo_parent.close)
-        stack.callback(photo_child.close)
-        photo_parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        photo_parent.settimeout(0.5)
-        payload = dict(
-            payload,
-            photo=dict(broker_fd=photo_child.fileno(), ticket=ticket, initial=True),
-        )
-        fds = (*fds, photo_child.fileno())
+        try:
+            cfg = _object(payload["photo"], "path uid dev ino initial")
+            require(cfg["initial"] is True)
+            owner = pwd.getpwnam("babuuum")
+            require(
+                cfg["path"] == "/home/babuuum/.config/catruler-private"
+                and cfg["uid"] == owner.pw_uid
+                and owner.pw_uid not in (0, role.pw_uid)
+            )
+            directory = _photo_directory(cfg)
+            # No directory or token is opened until the exact child asks after readiness.
+            photo_nonce = secrets.token_hex(16)
+            photo_parent, photo_child = socket.socketpair(
+                socket.AF_UNIX, socket.SOCK_SEQPACKET
+            )
+            stack.callback(photo_parent.close)
+            stack.callback(photo_child.close)
+            photo_parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            photo_parent.settimeout(0.5)
+            payload = dict(
+                payload,
+                photo=dict(
+                    broker_fd=photo_child.fileno(), ticket=photo_nonce, initial=True
+                ),
+            )
+            fds = (*fds, photo_child.fileno())
+        except Exception:
+            return "photo_broker_failed"
     provision_fd = _descriptor(payload, stack)
     argv = [
         str(PYTHON),
@@ -749,121 +1038,230 @@ def _run_child(spec, stack, payload, fds, mode, *, ticket=None, admin=None):
         stack.callback(receipt_parent.close)
         stack.callback(receipt_child.close)
         if mode != "prepare-claim":
-            expected = PrepTicket if admin is None else AdminPrepTicket
-            require(type(ticket) is expected and ticket.owner is not None)
-            (send_prep_ticket if admin is None else send_admin_prep_ticket)(
-                receipt_parent, ticket
-            )
+            try:
+                (send_prep_ticket if admin is None else send_admin_prep_ticket)(
+                    receipt_parent, prep_ticket
+                )
+            except Exception:
+                return "prep_handoff_denied"
         argv.extend(("--claim-fd", str(receipt_child.fileno())))
         fds = (*fds, receipt_child.fileno())
-    with subprocess.Popen(
-        argv,
-        cwd=BUNDLE,
-        env=_ENV,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        user=role.pw_uid,
-        group=role.pw_gid,
-        extra_groups=[],
-        pass_fds=(spec_fd, provision_fd, *fds),
-        start_new_session=True,
-        text=False,
-    ) as proc:
+    inflight = raw = None
+    if mode in _EFFECT_MODES:
+        try:
+            raw = _inflight_record(spec, mode)
+            inflight = fence.reserve(raw)
+            fence._record_matches(inflight, raw)
+        except Exception:
+            if inflight is not None:
+                os.close(inflight)
+            return "cleanup_unresolved"
+    try:
+        # After entering Popen even an exception is not evidence that no
+        # child existed. Keep the durable fence closed in that case.
+        return _launch_owned(
+            spec,
+            photo_parent,
+            photo_child,
+            photo_nonce,
+            directory,
+            receipt_parent,
+            receipt_child,
+            role,
+            mode,
+            admin,
+            argv,
+            (spec_fd, provision_fd, *fds),
+            fence,
+            inflight,
+            raw,
+        )
+    except Exception:
+        return "cleanup_unresolved" if inflight is not None else "child_protocol_failed"
+    finally:
+        if inflight is not None:
+            os.close(inflight)
+
+
+def _launch_owned(
+    spec,
+    photo_parent,
+    photo_child,
+    photo_nonce,
+    directory,
+    receipt_parent,
+    receipt_child,
+    role,
+    mode,
+    admin,
+    argv,
+    fds,
+    fence,
+    inflight,
+    raw,
+):
+    proc = server = None
+    status = "cleanup_unresolved" if inflight is not None else "child_launch_failed"
+    clean = False
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=BUNDLE,
+            env=_ENV,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            user=role.pw_uid,
+            group=role.pw_gid,
+            extra_groups=[],
+            pass_fds=fds,
+            start_new_session=True,
+            text=False,
+        )
+        status = "child_protocol_failed"
         if receipt_child is not None:
             receipt_child.close()
-        if photo_parent is None:
-            status = child_status(proc, mode=mode)
-            if mode != "prepare-claim" or status not in (
-                "prep_claimed",
-                "prep_budget_exhausted",
-            ):
-                return status
+        if photo_parent is not None:
+            status = "photo_broker_failed"
+            photo_child.close()
+            server = threading.Thread(
+                target=serve_photo,
+                args=(
+                    photo_parent,
+                    (proc.pid, role.pw_uid, role.pw_gid),
+                    photo_binding(spec, photo_nonce),
+                    spec.deadline.timestamp(),
+                    directory,
+                ),
+                daemon=True,
+            )
+            server.start()
+        status = "child_protocol_failed"
+        status = _read_child_status(proc, mode=mode)
+        if mode == "prepare-claim" and status in (
+            "prep_claimed",
+            "prep_budget_exhausted",
+        ):
             try:
                 if admin is not None:
                     received = read_admin_prep_ticket(receipt_parent)
                     require(status == "prep_claimed" and received.matches_spec(spec))
-                    return received
-                received = read_prep_ticket(receipt_parent)
-                require(
-                    received.plan == spec.plan_hash()
-                    and spec.prepare_at.date() <= received.day <= spec.due.date()
-                    and (
-                        (received.owner is None) == (status == "prep_budget_exhausted")
+                else:
+                    received = read_prep_ticket(receipt_parent)
+                    require(
+                        received.plan == spec.plan_hash()
+                        and spec.prepare_at.date() <= received.day <= spec.due.date()
+                        and (
+                            (received.owner is None)
+                            == (status == "prep_budget_exhausted")
+                        )
+                        and (
+                            received.lease is None
+                            or spec.prepare_at < received.lease <= spec.due
+                        )
                     )
-                    and (
-                        received.lease is None
-                        or spec.prepare_at < received.lease <= spec.due
-                    )
-                )
+                status = received
             except Exception:
-                return "prep_unresolved"
-            return received
-        photo_child.close()
-        server = threading.Thread(
-            target=serve_photo,
-            args=(
-                photo_parent,
-                (proc.pid, role.pw_uid, role.pw_gid),
-                photo_binding(spec, ticket),
-                spec.deadline.timestamp(),
-                directory,
-            ),
-            daemon=True,
-        )
-        server.start()
+                status = "prep_unresolved"
+    except Exception:
+        pass
+    finally:
+        if proc is not None:
+            clean = _owned_cleanup(proc, photo_parent, server)
+    if proc is None:
+        return status
+    if not clean:
+        return "cleanup_unresolved"
+    if inflight is not None:
         try:
-            return child_status(proc, mode=mode)
-        finally:
-            try:
-                photo_parent.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            server.join(timeout=2)
+            fence.clear(inflight, raw)
+        except Exception:
+            return "cleanup_unresolved"
+    return status
 
 
 def _stop_child(proc):
-    if proc.poll() is not None:
-        return
-    proc.terminate()
     try:
-        proc.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=3)
+        if proc.poll() is not None:
+            return True
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+        return True
+    except Exception:
+        try:
+            return proc.poll() is not None
+        except Exception:
+            return False
+
+
+def _owned_cleanup(proc, photo, server):
+    broker_stopped = process_reaped = pipe_closed = False
+    try:
+        if photo is not None:
+            try:
+                photo.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        try:
+            if server is not None and server.ident is not None:
+                server.join(timeout=2)
+                broker_stopped = not server.is_alive()
+            else:
+                broker_stopped = True
+        except Exception:
+            pass
+    finally:
+        try:
+            process_reaped = _stop_child(proc)
+        finally:
+            try:
+                proc.stdout.close()
+                pipe_closed = True
+            except Exception:
+                pass
+    return broker_stopped and process_reaped and pipe_closed
 
 
 def child_status(proc, *, mode="run-once", stop=_STOP, budget=135):
+    """Standalone probe owns its process; supervisor uses the read-only parser."""
+    try:
+        return _read_child_status(proc, mode=mode, stop=stop, budget=budget)
+    finally:
+        _stop_child(proc)
+
+
+def _read_child_status(proc, *, mode="run-once", stop=_STOP, budget=135):
     deadline = monotonic() + budget
     output = bytearray()
     fd = proc.stdout.fileno()
     os.set_blocking(fd, False)
-    try:
-        with selectors.DefaultSelector() as selector:
-            selector.register(fd, selectors.EVENT_READ)
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while not stop.is_set() and monotonic() < deadline:
+            if not selector.select(max(0, min(0.25, deadline - monotonic()))):
+                continue
+            try:
+                chunk = os.read(fd, _MAX_TOKEN_BYTES + 1 - len(output))
+            except BlockingIOError:
+                continue
+            if chunk:
+                output.extend(chunk)
+                if len(output) > _MAX_TOKEN_BYTES:
+                    return "child_unresolved"
+                continue
+            # EOF is not proof of normal exit. Require exact exit status
+            # after the single complete record and within total budget.
             while not stop.is_set() and monotonic() < deadline:
-                if not selector.select(max(0, min(0.25, deadline - monotonic()))):
-                    continue
-                try:
-                    chunk = os.read(fd, _MAX_TOKEN_BYTES + 1 - len(output))
-                except BlockingIOError:
-                    continue
-                if chunk:
-                    output.extend(chunk)
-                    if len(output) > _MAX_TOKEN_BYTES:
-                        return "child_unresolved"
-                    continue
-                # EOF is not proof of normal exit. Require exact exit status
-                # after the single complete record and within total budget.
-                while not stop.is_set() and monotonic() < deadline:
-                    code = proc.poll()
-                    if code is not None:
-                        return decode_status(mode, output, code)
-                    stop.wait(max(0, min(0.05, deadline - monotonic())))
-                break
-        return "interrupted"
-    finally:
-        _stop_child(proc)
+                code = proc.poll()
+                if code is not None:
+                    return decode_status(mode, output, code)
+                stop.wait(max(0, min(0.05, deadline - monotonic())))
+            break
+    return "interrupted"
 
 
 def active(plan, now):
@@ -874,6 +1272,14 @@ def active(plan, now):
 
 
 def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
+    if preflight:
+        # The standalone advisory check must not create even a runtime lock.
+        with ExitStack() as plan_stack:
+            plan = load_plan(open_fd(CONFIG / "plan.json", plan_stack))
+            spec = (plan.run or (plan.control,))[0]
+            status = run_tick(spec, preflight=True)
+            print(status, flush=True)
+            return int(status != "preflight_ok")
     # Held for process lifetime, not reacquired for a child or from an assertion.
     with ExitStack() as stack:
         lock = os.open(
@@ -894,19 +1300,27 @@ def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
         last = None
         settled, cursor = set(), None
         exhausted_days = set()
-        if preflight:
-            spec = (plan.run or (plan.control,))[0]
-            status = run_tick(spec, preflight=True)
-            print(status, flush=True)
-            return int(status != "preflight_ok")
+        try:
+            with _effect_fence():
+                pass
+        except Exception:
+            print("cleanup_unresolved", flush=True)
+            return _HALT
         while not _STOP.is_set():
             at = clock()
             spec = active(plan, at)
             if spec is not None and spec.occurrence not in done:
                 try:
-                    status = run_tick(spec)
+                    with _effect_fence() as fence:
+                        try:
+                            status = run_tick(spec, fence=fence)
+                        except Exception:
+                            status = "not_admitted"
                 except Exception:
-                    status = "not_admitted"
+                    status = "cleanup_unresolved"
+                if status == "cleanup_unresolved":
+                    print("cleanup_unresolved", flush=True)
+                    return _HALT
                 if type(status) is PrepTicket and status.owner is None:
                     budget_key = (spec.occurrence, status.day)
                     if budget_key not in exhausted_days:
@@ -946,6 +1360,9 @@ def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
                         status = run_expired(chosen)
                     except Exception:
                         status = "expiry_unresolved"
+                    if status == "cleanup_unresolved":
+                        print("cleanup_unresolved", flush=True)
+                        return _HALT
                     if status in EXPIRY_OK:
                         settled.add(chosen.occurrence)
                     observation = (chosen.occurrence, status)

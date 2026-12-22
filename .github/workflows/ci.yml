@@ -111,6 +111,8 @@ jobs:
                   raise SystemExit(status)
 
               count = len(collected)
+              if module == "offline_tests/test_retirement_dba_local.py" and count != 36:
+                  raise SystemExit("Local DBA offline fixture must collect exactly 36 cases")
               if (problems or not count or len(set(collected)) != count
                       or any(node.partition("::")[0] != module or not node.partition("::")[2]
                              for node in collected)
@@ -139,6 +141,12 @@ jobs:
           run_fixture f6_tests/test_fixture_upload.py
           run_fixture f6_tests/test_fixture_wall.py
           run_fixture f6_tests/test_photo_grant_candidate.py
+          run_fixture offline_tests/test_admin_unstarted_attestation.py
+          run_fixture offline_tests/test_retirement_dba_local.py
+      - name: Verify the isolated private child handoff and persistent ownership
+        run: |
+          export FR6_PYTHON="$(poetry env info --executable)"
+          bash offline_tests/run_prep_handoff_subprocess.sh
       - name: Require both F6 tests including PostgreSQL 16 and VK fixture cases
         run: |
           podman --remote=false pull docker.io/library/postgres:16-alpine
@@ -149,6 +157,8 @@ jobs:
           bash offline_tests/run_publication_f6_pg.sh --gen-durable
           bash offline_tests/f6_runtime_cohorts.sh
           bash offline_tests/run_publication_f6_pg.sh --admin-prep-durable
+          bash offline_tests/run_publication_f6_pg.sh --admin-unstarted-durable
+          bash offline_tests/run_publication_f6_pg.sh --dba-retirement-local-durable
 
   candidate:
     needs: checks

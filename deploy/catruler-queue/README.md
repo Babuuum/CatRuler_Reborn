@@ -373,3 +373,74 @@ Kandinsky contracts, with separate fixed diagnostics for confirmed framing,
 parsing, image validation and binding failures. An unknown transport or
 storage outcome is not reclassified or retried. Existing historical
 diagnostics and appointments retain their values.
+
+### Staged launch fence initialization
+
+While the service is **stopped** and its cgroup has no surviving old worker,
+verify the protected existing `/var/lib/catruler-queue` directory. Only on a
+fresh fence installation, create the permanent lock exclusively; never
+truncate, replace, chmod, or unlink an existing lock as part of this step:
+
+```bash
+cd /opt/catruler-queue/release
+sudo venv/bin/python -s -B - <<'PY_INIT'
+import os
+from tools.catruler_queue_supervisor import BILLING_STATE, _state_identity, protected_path
+root = os.open(protected_path(BILLING_STATE), os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    _state_identity(root)
+    try:
+        os.stat("child-inflight.v1", dir_fd=root, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        raise SystemExit("unresolved child ownership; do not initialize")
+    lock = os.open("effect.lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                   0o600, dir_fd=root)
+    try:
+        os.fsync(lock)
+        os.fsync(root)
+        _state_identity(root)
+    finally:
+        os.close(lock)
+finally:
+    os.close(root)
+PY_INIT
+```
+
+An installed lock is a prerequisite, not a preflight side effect. Standalone
+preflight holds a read-only nonblocking shared lock across the queue-only
+check and rechecks the exact directory, inode and absence of an in-flight
+record before reporting readiness. Missing/contended/changed locks or any
+pending entry block the check before provisioning. A positive preflight is
+only point-in-time, not dispatch authority.
+
+### Child ownership unresolved
+
+The supervisor takes the permanent root-only `effect.lock` inside the existing
+persistent StateDirectory before admitting a preparation or publication child.
+It records and syncs `child-inflight.v1` before invoking the child process. The
+lock file is not a receipt and must never be renamed or removed. A pending
+record blocks work even when it is malformed. The supervisor clears it only
+after positively establishing that its exact process was reaped and the broker
+thread stopped. The bounded private record identifies the original occurrence,
+UTC due, sealed release/OCI, launch mode and plan digest, not credentials or
+child descriptors. A plan or release replacement does not authorize removal.
+Exit 78 means the supervisor intentionally stopped admitting
+effects; the unit will not automatically restart for that status.
+
+Do not remove the record just to retry or schedule another occurrence. A
+trusted operator must first establish that the exact service is stopped, that
+its cgroup has no surviving effect-capable process, and reconcile the existing
+queue claims, Billing receipts and publication effects independently using the
+original occurrence and exact known wall evidence. Absence of stdout or a
+timed-out process is not proof no external effect occurred. If any result or
+process ownership cannot be established, leave the record in place. If recovery
+is separately authorized after this reconciliation, archive the record and
+sync the archive and directory before removing the exact pending entry and
+syncing the directory, under the same exclusive permanent lock and verified
+root-owned directory descriptor. If removal or safe same-record restoration
+cannot be synced, do not restart: independently verify storage, the fence,
+the cgroup and the original DB/wall effects. No hardware-failure durability
+guarantee is implied. Never replay the original uncertain effect.
+The DB-only expiry tool is not a way to bypass this launch fence.

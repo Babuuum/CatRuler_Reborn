@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -206,7 +207,20 @@ async def test_real_cron_and_runner_e2e(
     )
     python_shim.chmod(0o700)
     log = tmp_path / "events"
+    root = tmp_path.lstat()
+    assert tmp_path.resolve(strict=True) == tmp_path
+    assert stat.S_ISDIR(root.st_mode) and root.st_uid == os.geteuid()
+    child_home = tmp_path / "home"
+    child_home.mkdir(mode=0o700)
+    current_root = tmp_path.lstat()
+    assert (current_root.st_dev, current_root.st_ino) == (root.st_dev, root.st_ino)
+    info = child_home.lstat()
+    assert stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+    assert stat.S_IMODE(info.st_mode) == 0o700
+    assert os.access(child_home, os.R_OK | os.X_OK)
+    assert not any(child_home.iterdir())
     env = {
+        "HOME": str(child_home),
         "PATH": f"{shim}:/usr/bin:/bin",
         "PYTHONPATH": f"{REPO}:" + os.environ.get("PYTHONPATH", ""),
         "PYTHONDONTWRITEBYTECODE": "1",
