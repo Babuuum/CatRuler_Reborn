@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from sqlalchemy import URL, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.publication_queue.lifecycle_observation import for_spec, occurrence_observer
 from app.repositories.provider_account_billing_repo import (
     ProviderAccountBillingRepository,
 )
@@ -287,7 +288,7 @@ def _identity(spec, provision, now):
     return expires
 
 
-async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
+async def resolve_runtime(spec, provisioning_fd, *, preflight=False, _observation=None):
     """Only trusted explicit local provisioning. DB preflight is read-only."""
     require(spec.valid() and spec.entry_source == RESOLVER)
     raw = json.loads(
@@ -447,6 +448,7 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             spec.plan_hash(),
             admit_billing,
             lambda: _secret(provider["billing_fd"]),
+            _observer=occurrence_observer(for_spec(_observation, spec)),
         )
     policy = DailyWorkersFreePolicy(
         spec.generation_account,
@@ -612,5 +614,6 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
         close=close,
         bind_photo=bind_photo if brokered else None,
         shared_photo=shared_photo,
+        _observation=_observation,
     )
     return runtime

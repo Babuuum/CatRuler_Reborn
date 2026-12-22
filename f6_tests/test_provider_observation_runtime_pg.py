@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from app.core.services.generation.observation import PhysicalSource
 from app.publication_queue.lifecycle_observation import for_spec
 from app.publication_queue.observation_lane import Binding, Lane, Store
 from app.publication_queue.repository import Queue
@@ -54,6 +55,7 @@ def test_real_preparation_commit_and_wire_parity_with_detached_sink(
             return response(len(calls) - 1)
 
         runtime = await provision(f, physical, seconds=30)
+        runtime._generation_source = PhysicalSource.FIXTURE
         _, trace = context(runtime.spec, capacity=1 if sink == "full" else 256)
         task = writer = None
         try:
@@ -145,7 +147,32 @@ def test_real_preparation_commit_and_wire_parity_with_detached_sink(
                 assert drops == 0 and ("winner", "durable_commit_ack") in {
                     (item["stage"], item["signal"]) for item in items
                 }
-                assert all(item["mode"] is None for item in items)
+                physical_rows = [
+                    item for item in items if item["signal"] == "handler_entered"
+                ]
+                assert [
+                    (item["stage"], item["frame"], item["mode"])
+                    for item in physical_rows
+                ] == [
+                    ("cf_caption" if n is None else "cf_image", n, "synthetic_fixture")
+                    for n in (None, 0, 1, 2, 3)
+                ]
+                actual_pg = {
+                    (item["stage"], item["frame"])
+                    for item in items
+                    if item["signal"] == "durable_commit_ack"
+                    and item["stage"] in {"cf_caption", "cf_image"}
+                }
+                assert actual_pg == {("cf_caption", None)} | {
+                    ("cf_image", n) for n in range(4)
+                }
+                assert {item["attempt"] for item in physical_rows} == {
+                    item["attempt"]
+                    for item in items
+                    if item["signal"] == "durable_commit_ack"
+                    and (item["stage"], item["frame"]) in actual_pg
+                }
+                assert all(item["mode"] != "runtime_real" for item in items)
         finally:
             if task is not None:
                 task.cancel()

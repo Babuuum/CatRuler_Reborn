@@ -6,13 +6,18 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import text
 
-from app.core.services.generation.observation import Reason, Signal, Stage
+from app.core.services.generation.cloudflare_observation import (
+    capture,
+    current_capture,
+    selected_observer,
+)
+from app.core.services.generation.observation import Reason, Signal, Stage, emit
 from app.core.services.generation.quota_denial import DefinitiveQuotaDeniedError
 from app.services.catruler_workers_free import DAILY_PAIR
 
 from .domain import Material, digest, utc
 from .generation_adapter import Recipe, image_fingerprint, item_bytes
-from .lifecycle_observation import lifecycle
+from .lifecycle_observation import cloudflare_item, lifecycle
 from .repository import _MATCH, _PREDECESSOR, Queue
 
 
@@ -283,8 +288,11 @@ class PreparationWorker:
 
                 completed = await self.queue.load_generation(*(await context()))
                 for n in range(len(completed), 5):
+                    item_observer = cloudflare_item(_observation, claim, n)
+                    stage = Stage.CF_IMAGE if n else Stage.CF_CAPTION
 
                     async def admit():
+                        selected = selected_observer(current_capture())
                         reserved = await self.queue.reserve_generation(
                             *(await context()), n
                         )
@@ -292,10 +300,20 @@ class PreparationWorker:
                             lifecycle(
                                 _observation, Stage.RESERVE, Signal.DURABLE_COMMIT_ACK
                             )
+                            emit(selected, Stage.HANDOFF, Signal.DURABLE_COMMIT_ACK)
+                        else:
+                            emit(
+                                selected,
+                                Stage.HANDOFF,
+                                Signal.DENIED,
+                                reason=Reason.NO_WIRE,
+                            )
                         return reserved
 
+                    trace = None
                     try:
-                        data = await self.generator.generate(recipe, n, admit)
+                        with capture(item_observer) as trace:
+                            data = await self.generator.generate(recipe, n, admit)
                     except DefinitiveQuotaDeniedError as exc:
                         if (exc.provider, exc.scope, exc.pool) != (
                             "cloudflare",
@@ -310,8 +328,32 @@ class PreparationWorker:
                             Signal.DURABLE_COMMIT_ACK,
                             Reason.FREE_CAP,
                         )
+                        emit(
+                            selected_observer(trace),
+                            stage,
+                            Signal.DURABLE_COMMIT_ACK,
+                            reason=Reason.FREE_CAP,
+                        )
                         return "free_cap_exhausted"
-                    await self.queue.store_generation(*(await context()), n, data)
+                    except Exception:
+                        emit(
+                            selected_observer(trace),
+                            stage,
+                            Signal.UNKNOWN,
+                            reason=Reason.UNRESOLVED,
+                        )
+                        raise
+                    try:
+                        await self.queue.store_generation(*(await context()), n, data)
+                    except Exception:
+                        emit(
+                            selected_observer(trace),
+                            stage,
+                            Signal.UNKNOWN,
+                            reason=Reason.UNRESOLVED,
+                        )
+                        raise
+                    emit(selected_observer(trace), stage, Signal.DURABLE_COMMIT_ACK)
                     lifecycle(_observation, Stage.GENERATION, Signal.DURABLE_COMMIT_ACK)
                     completed.append(data)
                 ready = await self.queue.finish_generation(

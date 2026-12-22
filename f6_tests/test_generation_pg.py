@@ -1,13 +1,17 @@
 """Disposable PostgreSQL, actual generation adapter, fake physical provider."""
 
 import asyncio
+import json
 from base64 import b64encode
 from dataclasses import replace
+from uuid import uuid4
 
 import httpx
 import pytest
 
+from app.core.services.generation.observation import Channel, Observer, Route, Scope
 from app.publication_queue import generation_adapter as adapter_module
+from app.publication_queue.lifecycle_observation import _Occurrence
 from app.publication_queue.prep_worker import (
     DirectFreeAuthority,
     GenerationQueue,
@@ -183,7 +187,40 @@ def test_real_preparation(cluster, fault, caplog, capsys, monkeypatch):  # noqa:
             return ok
 
         queue.reserve_generation = wrapped
-        status = await worker.prep_once()
+        trace = None
+        if fault in {"pass", "stale", "cap"}:
+            channel = Channel("a" * 40)
+            occurrence = uuid4()
+            trace = _Occurrence(
+                Observer(
+                    channel, Scope(occurrence, f.e.epoch, occurrence), Route.QUEUE
+                ),
+                f.e.target,
+                f.due,
+            )
+        status = await worker.prep_once(_observation=trace)
+        if trace is not None:
+            data, losses = trace.observer.channel.drain()
+            assert not losses
+            rows = [json.loads(row) for row in data]
+            items = {
+                (row["stage"], row["frame"], row["reason"])
+                for row in rows
+                if row["signal"] == "durable_commit_ack"
+                and row["stage"] in {"cf_caption", "cf_image"}
+            }
+            if fault == "pass":
+                assert items == {("cf_caption", None, None)} | {
+                    ("cf_image", n, None) for n in range(4)
+                }
+            elif fault == "cap":
+                assert items == {("cf_caption", None, "free_cap")}
+            else:
+                assert items == {("cf_caption", None, None)}
+                assert ("cf_image", 0, "unknown") in {
+                    (row["stage"], row["frame"], row["signal"]) for row in rows
+                }
+
         outcome = {"pass": "ready", "cap": "free_cap_exhausted"}.get(
             fault, "prep_unresolved"
         )

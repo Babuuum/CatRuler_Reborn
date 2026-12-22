@@ -37,12 +37,13 @@ if prog == "fixture-python":
         write()
         print(f'{s["token"]:048x}')
         sys.exit(0)
-    assert a[:3] == ["-B","-","--provider-observation-durable"]
-    assert a[3] in ("persistence","runtime")
+    assert a[:2] == ["-B","-"]
+    assert a[3] in {"--provider-observation-durable": ("persistence","runtime"),
+                    "--provider-observation-cf-migration": ("cf_migration",)}[a[2]]
     value = os.environ["VK_FIXTURE_MARKER"]
     assert value != os.environ["VK_FIXTURE_PASSWORD"]
     event("cohort",a[3],value,os.environ["VK_FIXTURE_PORT"])
-    if case in ("first-rc","first-rc-cleanup-unknown") and a[3] == "persistence":
+    if case in ("first-rc","first-rc-cleanup-unknown") and a[3] in ("persistence","cf_migration"):
         sys.exit(37)
     if case == "interrupt" and a[3] == "persistence":
         os.kill(os.getppid(),signal.SIGTERM)
@@ -185,6 +186,7 @@ def test_failure_never_starts_second_or_claims_full_success(
         (_UMBRELLA, "runtime"),
         ("--provider-observation-runtime",),
         ("--provider-observation-persistence",),
+        ("--provider-observation-cf-migration", "cf_migration"),
     ],
 )
 def test_private_cohorts_not_publicly_addressable(tmp_path, args):
@@ -279,3 +281,22 @@ def test_embedded_existing_modes_preserve_prior_failure_receipt():
     ):
         with pytest.raises(SystemExit, match="ordinary passes"):
             exec(py, {})
+
+
+@pytest.mark.parametrize(
+    "case,rc", [("ok", 0), ("first-rc", 37), ("cleanup-unknown", 1)]
+)
+def test_cf_migration_uses_one_owned_fixture_and_preserves_receipt(tmp_path, case, rc):
+    p, s = run(tmp_path, case, "--provider-observation-cf-migration")
+    assert p.returncode == rc and s["starts"] == 1
+    assert [item[0] for item in s["trace"]] == [
+        "info",
+        "pin",
+        "run",
+        "cohort",
+        "remove",
+        "confirm-gone",
+    ]
+    assert [item[1] for item in s["trace"] if item[0] == "cohort"] == ["cf_migration"]
+    assert ("owned fixture removed" in p.stdout) is (rc == 0)
+    assert ("incomplete" in p.stderr) is (rc != 0)

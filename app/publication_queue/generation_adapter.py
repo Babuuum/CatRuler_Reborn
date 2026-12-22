@@ -9,6 +9,11 @@ from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageFile
 
+from app.core.services.generation.cloudflare_observation import (
+    current_capture,
+    item_selection,
+)
+from app.core.services.generation.observation import Reason, Signal, Stage
 from app.core.services.generation.post_generator import APIConfig, PostGenerator
 from app.core.services.generation.provider_foundation.adapters import ProviderError
 from app.core.services.generation.provider_foundation.routes import (
@@ -185,7 +190,8 @@ class DailyGeneration:
         called = False
         try:
             await self.preflight(recipe)
-            kind, route, _, seed = recipe.item(ordinal)
+            kind, route, model, seed = recipe.item(ordinal)
+            item_selection(kind, route, model)
             if await admit() is not True:
                 raise ProviderError("Generation dispatch not confirmed")
             # Constructor and both HTTP client layers are downstream of commit ACK.
@@ -212,6 +218,15 @@ class DailyGeneration:
                 )
             if not called or provider != "cloudflare":
                 raise ProviderError("Generation result not bound to dispatch")
-            return item_bytes(ordinal, result)
+            trace = current_capture()
+            try:
+                value = item_bytes(ordinal, result)
+            except Exception:
+                if trace is not None and trace.entered:
+                    trace.event(Stage.FORMAT, Signal.UNKNOWN, Reason.INVALID)
+                raise
+            if trace is not None and trace.entered:
+                trace.event(Stage.FORMAT, Signal.PARSED)
+            return value
         finally:
             self._busy = False

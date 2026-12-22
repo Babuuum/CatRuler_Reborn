@@ -18,7 +18,8 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 
-from app.core.services.generation.observation import Reason, Signal, Stage
+from app.core.services.generation.cloudflare_observation import billing_observer
+from app.core.services.generation.observation import Reason, Signal, Stage, emit
 from app.publication_queue.deployment_resolver import (
     _datetime,
     _object,
@@ -26,7 +27,11 @@ from app.publication_queue.deployment_resolver import (
     _photo_directory,
     read_protected_fd,
 )
-from app.publication_queue.lifecycle_observation import for_spec, lifecycle
+from app.publication_queue.lifecycle_observation import (
+    for_spec,
+    lifecycle,
+    occurrence_observer,
+)
 from app.publication_queue.photo_broker import (
     binding as photo_binding,
 )
@@ -523,8 +528,16 @@ def run_tick(spec, *, preflight=False, _observation=None):
             now = datetime.now(UTC)
             if not spec.prepare_at <= now < spec.due:
                 return "standby"
+            marker_obs = billing_observer(occurrence_observer(obs))
             if not _claim_billing(spec):
+                emit(
+                    marker_obs,
+                    Stage.BILLING_MARKER,
+                    Signal.DENIED,
+                    reason=Reason.CONFLICT,
+                )
                 return "billing_blocked"
+            emit(marker_obs, Stage.BILLING_MARKER, Signal.DURABLE_COMMIT_ACK)
         payload, fds = _provision(
             spec,
             stack,

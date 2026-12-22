@@ -82,3 +82,35 @@ Run the paired `runtime-projection-revert.sql` first when removing this layer.
 It refuses to remove a dependent object or narrow checks over exclusively
 new-stage history; retain evidence and let normal authorized pruning occur
 before retrying a downgrade. Never delete domain data to make a revert pass.
+
+### Optional Cloudflare stages
+
+Apply `cloudflare-stages.sql` after the runtime projection; it widens only the closed route, model and
+telemetry stage allowlists. Its inverse is fail-closed when rows with these stages
+exist and never deletes evidence. This change adds no grants and enables no sink.
+
+The queue's existing claim owner correlates each caption/image intent and durable
+item result; zero-based observation frames map to the four planned images.
+Cloudflare middleware logs handler entry only below the current gate on the
+selected transport, not network delivery. Headers, completed bounded stream,
+provider parse, local item validation and acknowledged DB write are separate
+facts. A recognised quota response is the existing 429/3036 classification,
+not proof of spend or an independently inspected quota. A malformed response,
+interrupted stream, missing evidence or a transport with unknown composition
+cannot supply successful provider or billing confirmation.
+
+The supervisor's local Billing once marker is not a request, nor a Free proof.
+Subscriptions GET is below the existing admission and credential boundary; cache
+decisions issue no new request. An accepted empty canonical envelope and a usable
+time-bound proof are distinct. These events do not turn preflight into billing
+access and do not relax current plan/lease checks. Optional scope remains
+process-local; the parent and child do not pass an observer or its data through
+the strict status output. No live provider, billing or public release check is
+implied by synthetic evidence.
+
+The explicitly invoked `--provider-observation-cf-migration` fixture uses one
+isolated owned PostgreSQL container and does not change the default CI trigger.
+Its populated synthetic controls check both compatible rollback and refusal to
+downgrade while incompatible new evidence exists. CF caption and image routes
+require their exact paired models, and Billing requires a null model. Earlier
+route/model combinations are unchanged.

@@ -17,6 +17,8 @@ import httpx
 
 from app.core.services.generation.quota_denial import DefinitiveQuotaDeniedError
 
+from ..cloudflare_observation import current_capture, scope_stage
+from ..observation import Reason, Signal
 from .routes import MAX_IMAGE_SEED, ROUTES, Route
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -190,9 +192,16 @@ class ProviderRegistry:
                     data.extend(chunk)
                     if len(data) > MAX_RESPONSE_BYTES:
                         raise ProviderError("Provider response exceeds size limit")
-            return httpx.Response(
+            result = httpx.Response(
                 response.status_code, headers=response.headers, content=bytes(data)
             )
+            if (
+                cloudflare_quota
+                and (trace := current_capture()) is not None
+                and trace.entered
+            ):
+                trace.event(scope_stage(trace), Signal.BODY_COMPLETE)
+            return result
 
     @staticmethod
     def _json(response):
@@ -218,9 +227,27 @@ class ProviderRegistry:
             if seed is not None:
                 payload["seed"] = seed
             kwargs = {"json": payload}
+        trace = current_capture()
         response = await self._request(
             client, "POST", url, cloudflare_quota=True, **kwargs
         )
+        try:
+            result = self._parse_cloudflare(response, route)
+        except DefinitiveQuotaDeniedError:
+            if trace is not None and trace.entered:
+                trace.event(
+                    scope_stage(trace), Signal.DEFINITIVE_REJECT, Reason.FREE_CAP
+                )
+            raise
+        except (ProviderError, ValueError, KeyError, TypeError, IndexError):
+            if trace is not None and trace.entered:
+                trace.event(scope_stage(trace), Signal.UNKNOWN, Reason.INVALID)
+            raise
+        if trace is not None and trace.entered:
+            trace.event(scope_stage(trace), Signal.PARSED)
+        return result
+
+    def _parse_cloudflare(self, response, route):
         envelope = self._json(response)
         if response.status_code == 429:
             errors = envelope.get("errors")

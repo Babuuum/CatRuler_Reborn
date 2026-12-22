@@ -12,6 +12,7 @@ from app.core.services.generation.observation import (
     Signal,
     Stage,
     StorageScope,
+    bind,
     emit,
 )
 
@@ -107,3 +108,40 @@ def record_sweep(item, slot, rows):
                 lifecycle(item, Stage.SWEEP, Signal.DURABLE_COMMIT_ACK, reason)
     except Exception:
         pass
+
+
+def cloudflare_item(item, claim, ordinal):
+    try:
+        if (
+            type(item) is not _Occurrence
+            or type(claim.owner) is not UUID
+            or type(claim.epoch) is not _I
+            or claim.epoch != item.observer.scope.epoch
+            or type(claim.target) is not _S
+            or claim.target != item.target
+            or claim.due != item.due
+            or type(ordinal) is not _I
+            or not 0 <= ordinal <= 4
+        ):
+            return None
+        scope = item.observer.scope
+        return bind(
+            item.observer,
+            scope=Scope(
+                scope.operation,
+                scope.epoch,
+                scope.occurrence,
+                claim.owner,
+                ordinal - 1 if ordinal else None,
+                0 if ordinal else None,
+            ),
+            mode=None,
+        )
+    except Exception:
+        return None
+
+
+def occurrence_observer(item):
+    if type(item) is _Occurrence:
+        return item.observer
+    return None

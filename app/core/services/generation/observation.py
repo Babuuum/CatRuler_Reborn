@@ -30,6 +30,9 @@ class Route(StrEnum):
     MODELSCOPE_LEGACY = "modelscope_single"
     GIGACHAT_PERS = "gigachat_pers"
     QUEUE = "queue"
+    CF_CAPTION = "cf_glm_flash"
+    CF_IMAGE = "cf_flux_klein"
+    CF_BILLING = "cf_billing_subscriptions"
 
 
 class Model(StrEnum):
@@ -41,6 +44,8 @@ class Model(StrEnum):
     GIGA_PRO = "GigaChat-2-Pro"
     GIGA_MAX = "GigaChat-2-Max"
     GIGA_ULTRA = "GigaChat-3-Ultra"
+    CF_GLM = "@cf/zai-org/glm-4.7-flash"
+    CF_KLEIN = "@cf/black-forest-labs/flux-2-klein-4b"
 
 
 class Stage(StrEnum):
@@ -67,6 +72,11 @@ class Stage(StrEnum):
     SWEEP = "sweep"
     SEQUENCE = "sequence"
     CHILD = "child"
+    BILLING_MARKER = "billing_marker"
+    BILLING_CACHE = "billing_cache"
+    BILLING_SUBSCRIPTION = "billing_subscription"
+    CF_CAPTION = "cf_caption"
+    CF_IMAGE = "cf_image"
 
 
 class Signal(StrEnum):

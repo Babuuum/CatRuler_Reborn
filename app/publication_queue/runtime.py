@@ -12,7 +12,19 @@ from uuid import UUID
 import httpx
 from sqlalchemy import text
 
-from app.core.services.generation.observation import Reason, Signal, Stage
+from app.core.services.generation.cloudflare_observation import (
+    POST,
+    current_capture,
+    scope_stage,
+    selected_observer,
+    selected_request,
+)
+from app.core.services.generation.observation import (
+    PhysicalSource,
+    Reason,
+    Signal,
+    Stage,
+)
 from app.core.services.posters.poster import Platform, VKAdapter
 from app.services.catruler_workers_free import DailyWorkersFreePolicy
 
@@ -157,14 +169,35 @@ class RoleBindings:
 
 
 class _GatedTransport(httpx.AsyncBaseTransport):
-    def __init__(self, check, factory):
+    def __init__(
+        self, check, factory, *, _generation=False, _source=None, _release=False
+    ):
         self._check, self._factory = check, factory
         self._inner = None
+        self._generation, self._source, self._release = _generation, _source, _release
 
     async def handle_async_request(self, request):
-        await self._check()
-        if self._inner is None:
-            self._inner = self._factory()
+        trace = current_capture() if self._generation else None
+        if selected_observer(trace) is None:
+            trace = None
+        try:
+            await self._check()
+            if self._inner is None:
+                self._inner = self._factory()
+        except BaseException:
+            if trace is not None:
+                trace.event(scope_stage(trace), Signal.DENIED, Reason.NO_WIRE)
+            raise
+        if trace is not None:
+            return await selected_request(
+                self._inner,
+                request,
+                trace,
+                scope_stage(trace),
+                POST,
+                self._source,
+                self._release,
+            )
         return await self._inner.handle_async_request(request)
 
     async def aclose(self):
@@ -190,6 +223,7 @@ class Runtime:
         bind_photo=None,
         shared_photo=False,
         _observation=None,
+        _generation_source=None,
     ):
         self.spec, self.engine, self.prove, self.roles = spec, engine, prove, roles
         self.transport_factory, self.clock = transport_factory, clock
@@ -197,6 +231,7 @@ class Runtime:
         self._bind_photo = bind_photo
         self._shared_photo = shared_photo
         self._observation = _observation
+        self._generation_source = _generation_source
 
     async def aclose(self):
         if self._close is not None:
@@ -439,7 +474,15 @@ class Runtime:
                 role.settings,
                 role.policy,
                 transport_factory=lambda: _GatedTransport(
-                    before_generation_wire, self.transport_factory
+                    before_generation_wire,
+                    self.transport_factory,
+                    _generation=obs is not None,
+                    _source=(
+                        PhysicalSource.VERIFIED_DIRECT_TLS
+                        if self.transport_factory is direct_transport
+                        else self._generation_source
+                    ),
+                    _release=obs is not None,
                 ),
             )
             worker = PreparationWorker(

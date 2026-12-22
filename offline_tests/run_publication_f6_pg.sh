@@ -3,24 +3,27 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 py="${FR6_PYTHON:-python3.13}"
-if [[ "${1:-}" == --provider-observation-* && "${1:-}" != --provider-observation-durable ]]; then
-  echo "Provider observation supports only its public umbrella runner" >&2
+if [[ "${1:-}" == --provider-observation-* && "${1:-}" != --provider-observation-durable && "${1:-}" != --provider-observation-cf-migration ]]; then
+  echo "Provider observation supports only its named public runners" >&2
   exit 2
 fi
-if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable || "${1:-}" == --modelscope-durable || "${1:-}" == --provider-observation-durable ]]; then
+if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable || "${1:-}" == --modelscope-durable || "${1:-}" == --provider-observation-durable || "${1:-}" == --provider-observation-cf-migration ]]; then
   [[ $# == 1 ]]
-  if [[ "$1" == --provider-observation-durable ]]; then
+  if [[ "$1" == --provider-observation-durable || "$1" == --provider-observation-cf-migration ]]; then
     receipts=
     active_pid=
     provider_phase=startup
+    provider_mode="$1"
     provider_exit() {
       local status=$?
       trap - EXIT
       if [[ -n "$receipts" ]]; then
-        rm -f -- "$receipts/persistence" "$receipts/runtime" || { if [[ "$status" == 0 ]]; then status=1; fi; }
+        rm -f -- "$receipts/persistence" "$receipts/runtime" "$receipts/cf_migration" || { if [[ "$status" == 0 ]]; then status=1; fi; }
         rmdir -- "$receipts" || { if [[ "$status" == 0 ]]; then status=1; fi; }
       fi
-      if [[ "$status" != 0 ]]; then
+      if [[ "$status" != 0 && "$provider_mode" == --provider-observation-cf-migration ]]; then
+        printf 'Provider Cloudflare migration: incomplete (rc=%s)\n' "$status" >&2
+      elif [[ "$status" != 0 ]]; then
         if [[ "$provider_phase" == startup ]]; then
           printf 'Provider observation persistence: NOT_RUN (preflight failed; rc=%s)\n' "$status" >&2
         fi
@@ -223,6 +226,12 @@ if sys.argv[1] == "--provider-observation-durable":
     path, identities = cohorts[cohort]
     expected = [f"{path}::{test}" for test in identities]
     minimum = {path: len(expected)}
+elif sys.argv[1] == "--provider-observation-cf-migration":
+    if cohort != "cf_migration":
+        raise SystemExit("Cloudflare migration requires its private selected cohort")
+    path = "f6_tests/test_provider_observation_cf_migration_pg.py"
+    expected = [f"{path}::test_cf_telemetry_constraint_forward_and_revert"]
+    minimum = {path: 1}
 elif cohort:
     raise SystemExit("Unexpected private fixture cohort")
 collected, reports, problems = [], defaultdict(list), []
@@ -264,7 +273,7 @@ else:
     print("Provider observation cohort ordinary pass census:", cohort, len(collected))
 PYTEST
   }
-  if [[ "$1" == --provider-observation-durable ]]; then
+  if [[ "$1" == --provider-observation-durable || "$1" == --provider-observation-cf-migration ]]; then
     receipts=$(mktemp -d)
     run_cohort() {
       owned_pg "$@" &
@@ -273,12 +282,25 @@ PYTEST
       active_pid=
     }
     tokens=()
-    for _ in {1..4}; do
+    count=4
+    if [[ "$1" == --provider-observation-cf-migration ]]; then count=2; fi
+    for ((i=0; i<count; i++)); do
       token=$("$py" -B -c 'import secrets; print(secrets.token_hex(24))')
       [[ "$token" =~ ^[a-f0-9]{48}$ ]]
       for prior in "${tokens[@]}"; do [[ "$prior" != "$token" ]]; done
       tokens+=("$token")
     done
+    if [[ "$1" == --provider-observation-cf-migration ]]; then
+      provider_phase=cf_migration
+      run_cohort "$1" cf_migration "" "$receipts/cf_migration" "${tokens[0]}" "${tokens[1]}"
+      read -r final < "$receipts/cf_migration"
+      [[ "$final" =~ ^[0-9a-f]{64}$ ]]
+      rm -f -- "$receipts/cf_migration"
+      rmdir -- "$receipts"
+      trap - EXIT INT TERM
+      printf 'Provider Cloudflare migration ordinary pass: 1; owned fixture removed\n'
+      exit 0
+    fi
     provider_phase=persistence
     run_cohort "$1" persistence "" "$receipts/persistence" "${tokens[0]}" "${tokens[1]}"
     read -r previous < "$receipts/persistence"
