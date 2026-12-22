@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 py="${FR6_PYTHON:-python3.13}"
-if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable || "${1:-}" == --modelscope-durable ]]; then
+if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable || "${1:-}" == --modelscope-durable || "${1:-}" == --provider-observation-durable ]]; then
   [[ $# == 1 ]]
   pod=(podman --remote=false)
   test "$("${pod[@]}" info --format '{{.Host.Security.Rootless}}')" = true
@@ -88,6 +88,8 @@ if sys.argv[1] == "--modelscope-durable":
         "f6_tests/test_modelscope_ranked_durable.py": 44,
         "f6_tests/test_provider_observation_pg.py": 38,
     }
+if sys.argv[1] == "--provider-observation-durable":
+    minimum = {"f6_tests/test_provider_observation_persistence_pg.py": 5}
 collected, reports, problems = [], defaultdict(list), []
 
 

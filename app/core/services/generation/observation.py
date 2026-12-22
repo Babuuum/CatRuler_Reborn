@@ -125,6 +125,21 @@ def _safe_num(value, low, high):
     return type(value) is _INT and low <= value <= high
 
 
+@dataclass(frozen=True, slots=True)
+class StorageScope:
+    """Opaque exact target placement from trusted sidecar composition."""
+
+    target: UUID
+    epoch: int
+
+    def valid(self):
+        return (
+            type(self.target) is UUID
+            and bool(self.target.int)
+            and _safe_num(self.epoch, 1, 2**31 - 1)
+        )
+
+
 class Channel:
     """Drain from the owning event loop outside dispatch; bounded drop accounting.
 
@@ -142,9 +157,12 @@ class Channel:
         "_drop",
         "_rows",
         "_cap",
+        "_storage_scope",
     )
 
-    def __init__(self, release_sha, *, installed_oci=None, capacity=256):
+    def __init__(
+        self, release_sha, *, installed_oci=None, capacity=256, storage_scope=None
+    ):
         if (
             type(release_sha) is not _STR
             or not _RELEASE.fullmatch(release_sha)
@@ -155,6 +173,12 @@ class Channel:
                     or not _IMAGE.fullmatch(installed_oci)
                 )
             )
+            or (
+                storage_scope is not None
+                and (
+                    type(storage_scope) is not StorageScope or not storage_scope.valid()
+                )
+            )
             or not _safe_num(capacity, 1, 4096)
         ):
             raise ValueError("invalid_observation_configuration")
@@ -162,12 +186,25 @@ class Channel:
         self._session, self._origin = uuid4(), time.monotonic_ns()
         self._seq, self._drop = 0, 0
         self._rows, self._cap = deque(), capacity
+        self._storage_scope = storage_scope
+
+    @property
+    def storage_scope(self):
+        return self._storage_scope
+
+    @property
+    def storage_fingerprint(self):
+        return self._sha, self._oci
 
     def _emit(self, scope, route, model, stage, signal, mode, reason, method, status):
         try:
             if not (
                 type(scope) is Scope
                 and scope.valid()
+                and (
+                    self._storage_scope is None
+                    or scope.epoch == self._storage_scope.epoch
+                )
                 and type(route) is Route
                 and (model is None or type(model) is Model)
                 and type(stage) is Stage
@@ -391,3 +428,27 @@ def observed_transport(transport, obs, stage, method):
         )
     except Exception:
         return transport
+
+
+class PhysicalSource(StrEnum):
+    """Selected by the trusted transport composition, never by request metadata."""
+
+    FIXTURE = "fixture"
+    VERIFIED_DIRECT_TLS = "verified_direct_tls"
+
+
+def physical_mode(source, transport, *, release_verified=False):
+    """Unknown wrappers cannot attest real or fixture dispatch.
+
+    Use the actual delegate below the authorized boundary and an explicit
+    composition source. No inspection, transport construction or wire work.
+    """
+    if source is PhysicalSource.FIXTURE and type(transport) is httpx.MockTransport:
+        return Mode.SYNTHETIC_FIXTURE
+    if (
+        source is PhysicalSource.VERIFIED_DIRECT_TLS
+        and release_verified is True
+        and type(transport) is httpx.AsyncHTTPTransport
+    ):
+        return Mode.RUNTIME_REAL
+    return None

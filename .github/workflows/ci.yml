@@ -144,6 +144,7 @@ jobs:
           run_fixture offline_tests/additional_generation_routes/test_expansion.py
           run_fixture offline_tests/additional_generation_routes/test_modelscope_ranked_registry.py
           run_fixture offline_tests/additional_generation_routes/test_provider_observation.py
+          run_fixture offline_tests/additional_generation_routes/test_observation_lane.py
       - name: Require both F6 tests including PostgreSQL 16 and VK fixture cases
         run: |
           podman --remote=false pull docker.io/library/postgres:16-alpine
@@ -154,6 +155,7 @@ jobs:
           bash offline_tests/run_publication_f6_pg.sh --gen-durable
           bash offline_tests/run_publication_f6_pg.sh --runtime-durable
           bash offline_tests/run_publication_f6_pg.sh --modelscope-durable
+          bash offline_tests/run_publication_f6_pg.sh --provider-observation-durable
 
   candidate:
     needs: checks
