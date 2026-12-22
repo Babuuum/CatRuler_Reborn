@@ -3,13 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 py="${FR6_PYTHON:-python3.13}"
-if [[ "${1:-}" == --provider-observation-* && "${1:-}" != --provider-observation-durable && "${1:-}" != --provider-observation-cf-migration ]]; then
+if [[ "${1:-}" == --provider-observation-* && "${1:-}" != --provider-observation-durable && "${1:-}" != --provider-observation-cf-migration && "${1:-}" != --provider-observation-vk-migration ]]; then
   echo "Provider observation supports only its named public runners" >&2
   exit 2
 fi
-if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable || "${1:-}" == --modelscope-durable || "${1:-}" == --provider-observation-durable || "${1:-}" == --provider-observation-cf-migration ]]; then
+if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable || "${1:-}" == --modelscope-durable || "${1:-}" == --provider-observation-durable || "${1:-}" == --provider-observation-cf-migration || "${1:-}" == --provider-observation-vk-migration ]]; then
   [[ $# == 1 ]]
-  if [[ "$1" == --provider-observation-durable || "$1" == --provider-observation-cf-migration ]]; then
+  if [[ "$1" == --provider-observation-durable || "$1" == --provider-observation-cf-migration || "$1" == --provider-observation-vk-migration ]]; then
     receipts=
     active_pid=
     provider_phase=startup
@@ -18,10 +18,12 @@ if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --run
       local status=$?
       trap - EXIT
       if [[ -n "$receipts" ]]; then
-        rm -f -- "$receipts/persistence" "$receipts/runtime" "$receipts/cf_migration" || { if [[ "$status" == 0 ]]; then status=1; fi; }
+        rm -f -- "$receipts/persistence" "$receipts/runtime" "$receipts/cf_migration" "$receipts/vk_migration" || { if [[ "$status" == 0 ]]; then status=1; fi; }
         rmdir -- "$receipts" || { if [[ "$status" == 0 ]]; then status=1; fi; }
       fi
-      if [[ "$status" != 0 && "$provider_mode" == --provider-observation-cf-migration ]]; then
+      if [[ "$status" != 0 && "$provider_mode" == --provider-observation-vk-migration ]]; then
+        printf 'Provider VK migration: incomplete (rc=%s)\n' "$status" >&2
+      elif [[ "$status" != 0 && "$provider_mode" == --provider-observation-cf-migration ]]; then
         printf 'Provider Cloudflare migration: incomplete (rc=%s)\n' "$status" >&2
       elif [[ "$status" != 0 ]]; then
         if [[ "$provider_phase" == startup ]]; then
@@ -232,6 +234,12 @@ elif sys.argv[1] == "--provider-observation-cf-migration":
     path = "f6_tests/test_provider_observation_cf_migration_pg.py"
     expected = [f"{path}::test_cf_telemetry_constraint_forward_and_revert"]
     minimum = {path: 1}
+elif sys.argv[1] == "--provider-observation-vk-migration":
+    if cohort != "vk_migration":
+        raise SystemExit("VK migration requires its private selected cohort")
+    path = "f6_tests/test_provider_observation_vk_migration_pg.py"
+    expected = [f"{path}::test_vk_telemetry_constraint_forward_and_revert"]
+    minimum = {path: 1}
 elif cohort:
     raise SystemExit("Unexpected private fixture cohort")
 collected, reports, problems = [], defaultdict(list), []
@@ -273,7 +281,7 @@ else:
     print("Provider observation cohort ordinary pass census:", cohort, len(collected))
 PYTEST
   }
-  if [[ "$1" == --provider-observation-durable || "$1" == --provider-observation-cf-migration ]]; then
+  if [[ "$1" == --provider-observation-durable || "$1" == --provider-observation-cf-migration || "$1" == --provider-observation-vk-migration ]]; then
     receipts=$(mktemp -d)
     run_cohort() {
       owned_pg "$@" &
@@ -283,7 +291,7 @@ PYTEST
     }
     tokens=()
     count=4
-    if [[ "$1" == --provider-observation-cf-migration ]]; then count=2; fi
+    if [[ "$1" != --provider-observation-durable ]]; then count=2; fi
     for ((i=0; i<count; i++)); do
       token=$("$py" -B -c 'import secrets; print(secrets.token_hex(24))')
       [[ "$token" =~ ^[a-f0-9]{48}$ ]]
@@ -299,6 +307,17 @@ PYTEST
       rmdir -- "$receipts"
       trap - EXIT INT TERM
       printf 'Provider Cloudflare migration ordinary pass: 1; owned fixture removed\n'
+      exit 0
+    fi
+    if [[ "$1" == --provider-observation-vk-migration ]]; then
+      provider_phase=vk_migration
+      run_cohort "$1" vk_migration "" "$receipts/vk_migration" "${tokens[0]}" "${tokens[1]}"
+      read -r final < "$receipts/vk_migration"
+      [[ "$final" =~ ^[0-9a-f]{64}$ ]]
+      rm -f -- "$receipts/vk_migration"
+      rmdir -- "$receipts"
+      trap - EXIT INT TERM
+      printf 'Provider VK migration ordinary pass: 1; owned fixture removed\n'
       exit 0
     fi
     provider_phase=persistence

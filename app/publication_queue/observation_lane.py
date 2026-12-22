@@ -20,6 +20,7 @@ from app.core.services.generation.observation import (
     Signal,
     Stage,
     StorageScope,
+    valid_vk_observation_labels,
 )
 
 _RELEASE = re.compile(r"[0-9a-f]{40}")
@@ -216,6 +217,11 @@ def _decode(raw, source, binding):
             return None
         if mode is Mode.RUNTIME_REAL and binding.oci is None:
             return None
+        route = _enum(row["route"], Route)
+        model = _nullable(row["model"], lambda value: _enum(value, Model))
+        stage = _enum(row["stage"], Stage)
+        if not valid_vk_observation_labels(route, model, stage):
+            return None
         return _Record(
             source,
             binding.release,
@@ -229,9 +235,9 @@ def _decode(raw, source, binding):
             _nullable(row["attempt"], _identifier),
             frame,
             rank,
-            _enum(row["route"], Route),
-            _nullable(row["model"], lambda value: _enum(value, Model)),
-            _enum(row["stage"], Stage),
+            route,
+            model,
+            stage,
             signal,
             mode,
             _nullable(row["reason"], lambda value: _enum(value, Reason)),

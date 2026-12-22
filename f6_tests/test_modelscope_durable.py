@@ -82,9 +82,11 @@ async def seed(engine, capacity=2, count=1, model_capacity=None):
     result = []
     async with engine.begin() as conn:
         await conn.execute(
-            text("""
+            text(
+                """
             INSERT INTO modelscope_durable.account_budget VALUES (:account,'window',:start,:end,:cap,0)
-        """),
+        """
+            ),
             dict(
                 account=ACCOUNT.identity,
                 start=now - timedelta(seconds=10),
@@ -93,9 +95,11 @@ async def seed(engine, capacity=2, count=1, model_capacity=None):
             ),
         )
         await conn.execute(
-            text("""
+            text(
+                """
             INSERT INTO modelscope_durable.budget VALUES(:account,:model,'window',:start,:end,:cap,0)
-        """),
+        """
+            ),
             dict(
                 account=ACCOUNT.identity,
                 model=MODEL,
@@ -107,12 +111,14 @@ async def seed(engine, capacity=2, count=1, model_capacity=None):
         for _ in range(count):
             d = Dispatch(uuid4(), 0, uuid4(), 1, now + timedelta(minutes=2), "window")
             await conn.execute(
-                text("""
+                text(
+                    """
                 INSERT INTO modelscope_durable.assignment VALUES(
                     :operation,0,:account,:model,'image_generation',:sha,'private',
                     :owner,1,:deadline,'window',true
                 )
-            """),
+            """
+                ),
                 dict(
                     operation=d.operation,
                     account=ACCOUNT.identity,
@@ -370,11 +376,13 @@ async def test_real_pg_wrong_account_or_overlap_and_no_early_read(cluster):
         assert await census(engine) == (0, [])
         async with engine.begin() as conn:
             await conn.execute(
-                text("""
+                text(
+                    """
                 INSERT INTO modelscope_durable.account_budget
                 SELECT account,'overlap',starts_at,ends_at,capacity,0
                 FROM modelscope_durable.account_budget
-            """)
+            """
+                )
             )
         assert (
             await submit_once(
@@ -404,20 +412,24 @@ async def test_real_pg_different_models_race_for_one_shared_account_allowance(cl
         d2 = replace(d1, operation=uuid4(), owner=uuid4())
         async with one.begin() as conn:
             await conn.execute(
-                text("""
+                text(
+                    """
                 INSERT INTO modelscope_durable.budget
                 SELECT account,:second_model,window_id,starts_at,ends_at,2,0
                 FROM modelscope_durable.budget
-            """),
+            """
+                ),
                 dict(second_model=second_model),
             )
             await conn.execute(
-                text("""
+                text(
+                    """
                 INSERT INTO modelscope_durable.assignment
                 SELECT :operation,item,account,:second_model,action,:digest,audience,
                        :owner,epoch,deadline,window_id,egress_approved
                 FROM modelscope_durable.assignment
-            """),
+            """
+                ),
                 dict(
                     operation=d2.operation,
                     second_model=second_model,

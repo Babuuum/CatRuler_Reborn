@@ -33,6 +33,7 @@ class Route(StrEnum):
     CF_CAPTION = "cf_glm_flash"
     CF_IMAGE = "cf_flux_klein"
     CF_BILLING = "cf_billing_subscriptions"
+    VK_QUEUE = "vk_queue"
 
 
 class Model(StrEnum):
@@ -77,6 +78,37 @@ class Stage(StrEnum):
     BILLING_SUBSCRIPTION = "billing_subscription"
     CF_CAPTION = "cf_caption"
     CF_IMAGE = "cf_image"
+    VK_BROKER = "vk_broker"
+    VK_USER = "vk_user"
+    VK_CAPABILITY = "vk_capability"
+    VK_GRANT = "vk_grant"
+    VK_TEMP = "vk_temp"
+    VK_SAVE = "vk_save"
+    VK_WALL = "vk_wall"
+    VK_READ = "vk_read"
+    VK_RECONCILE = "vk_reconcile"
+
+
+VK_ONLY_STAGES = frozenset(
+    {
+        Stage.VK_BROKER,
+        Stage.VK_USER,
+        Stage.VK_CAPABILITY,
+        Stage.VK_GRANT,
+        Stage.VK_TEMP,
+        Stage.VK_SAVE,
+        Stage.VK_WALL,
+        Stage.VK_READ,
+        Stage.VK_RECONCILE,
+    }
+)
+
+
+def valid_vk_observation_labels(route, model, stage):
+    """Call only on exact closed enums; legacy routes keep their labels."""
+    return (route is Route.VK_QUEUE or stage not in VK_ONLY_STAGES) and (
+        route is not Route.VK_QUEUE or model is None
+    )
 
 
 class Signal(StrEnum):
@@ -241,6 +273,7 @@ class Channel:
                 and type(route) is Route
                 and (model is None or type(model) is Model)
                 and type(stage) is Stage
+                and valid_vk_observation_labels(route, model, stage)
                 and type(signal) is Signal
                 and (mode is None or type(mode) is Mode)
                 and (reason is None or type(reason) is Reason)

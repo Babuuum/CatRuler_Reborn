@@ -12,6 +12,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from app.core.services.generation.observation import PhysicalSource
 from app.publication_queue.photo_grant_candidate import Active, Directory, Scope
 from app.publication_queue.prep_worker import DirectFreeAuthority
 from app.publication_queue.runtime import (
@@ -30,6 +31,10 @@ from app.publication_queue.runtime_vk import (
 from app.services.catruler_workers_free import DailyWorkersFreePolicy
 from f6_tests.test_generation_adapter import ACCOUNT, TOKEN, response
 from f6_tests.test_vk_durable import cluster, scenario  # noqa: F401
+from offline_tests.additional_generation_routes.test_lifecycle_observation import (
+    context,
+    rows,
+)
 from tools.catruler_queue_run import execute, parse, read_spec
 
 PHOTO = "vk1.a.synthetic-photo-role"
@@ -369,6 +374,9 @@ def test_real_cli_actual_routes(cluster, mode, monkeypatch):  # noqa: F811
         assert not calls
         assert await cli(runtime, "run-once") == "ready"
         assert len(calls) == 5
+        _, trace = context(runtime.spec)
+        runtime._observation = trace
+        runtime._vk_source = PhysicalSource.FIXTURE
         wait = (runtime.spec.due - datetime.now(UTC)).total_seconds()
         if wait > 0:
             await asyncio.sleep(wait + 0.01)
@@ -418,6 +426,40 @@ def test_real_cli_actual_routes(cluster, mode, monkeypatch):  # noqa: F811
             mode in ("happy", "bad_read", "bool_id")
         )
         assert calls.count("photos.saveWallPhoto") == (0 if mode == "bad_roles" else 4)
+        observed, drops = rows(trace)
+        assert not drops
+        safe = [e for e in observed if e["route"] == "vk_queue"]
+        wire = [e for e in safe if e["signal"] == "handler_entered"]
+        assert all(
+            e["method"] == "POST" and e["mode"] == "synthetic_fixture" for e in wire
+        )
+        if mode == "bad_roles":
+            assert not wire
+        else:
+            assert [(e["stage"], e["frame"]) for e in wire[:12]] == [
+                (stage, frame)
+                for frame in range(4)
+                for stage in ("vk_grant", "vk_temp", "vk_save")
+            ]
+        assert sum(e["stage"] == "vk_wall" for e in wire) == calls.count("wall.post")
+        assert sum(e["stage"] == "vk_read" for e in wire) == calls.count("wall.getById")
+        confirmed = [
+            e
+            for e in safe
+            if e["stage"] == "vk_reconcile" and e["signal"] == "durable_commit_ack"
+        ]
+        assert len(confirmed) == int(mode == "happy")
+        if mode in {"ack", "lost_handle"}:
+            stage = "vk_wall" if mode == "ack" else "vk_save"
+            assert any(
+                e["stage"] == stage and e["reason"] == "ack_unknown" for e in safe
+            )
+            assert not any(
+                e["stage"] == stage
+                and e["signal"] == "durable_commit_ack"
+                and e["frame"] == (None if mode == "ack" else 3)
+                for e in safe
+            )
         assert await cli(runtime, "run-once") in (
             "standby",
             "accepted_unverified",

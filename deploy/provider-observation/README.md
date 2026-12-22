@@ -114,3 +114,26 @@ Its populated synthetic controls check both compatible rollback and refusal to
 downgrade while incompatible new evidence exists. CF caption and image routes
 require their exact paired models, and Billing requires a null model. Earlier
 route/model combinations are unchanged.
+
+### Optional VK stages
+
+Apply `vk-stages.sql` after the Cloudflare extension. Only telemetry route/stage
+checks and the null-model rule for the VK route change. Reverting while new
+records are incompatible fails without deletion. Existing credentials, role
+checks, temporary destinations and publication/confirmation rules are unchanged.
+
+`handler_entered` is scoped to the selected positively attributed delegate, not
+an adapter wrapper or delivery. Photo pre-verification drains a bounded typed
+thread-local receipt only when the existing await returns; a cancelled/no-return
+probe does not become an effect or proof. Grant, temporary upload, save, wall
+mutation and semantic reconciliation read are distinct (all HTTP POST).
+A confirmed local intent, returned upload, bounded body, qualified provider
+result, matched independent read, and acknowledged PG transaction are separate.
+No credentials, capability URLs, external IDs, hashes, refs, text or error
+messages are copied to these observations. Missing observations do not prove
+absence of wire. Neither sample-based QA nor optional forwarding grants access.
+
+The separate owned fixture `--provider-observation-vk-migration` verifies this
+extension to the optional sidecar. VK-exclusive stages require the VK route;
+VK's shared claim and handoff remain valid. VK stores no model label. This
+mode does not change automatic CI triggers or existing fixture selectors.

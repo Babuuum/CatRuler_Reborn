@@ -12,6 +12,21 @@ from cryptography.fernet import Fernet
 from sqlalchemy import select, text
 
 from app.core.db.models.models import Channel, PlatformEnum, VKChannelConfig
+from app.core.services.generation.cloudflare_observation import (
+    POST,
+    capture,
+    selected_request,
+)
+from app.core.services.generation.observation import (
+    Method,
+    Mode,
+    Observer,
+    Reason,
+    Signal,
+    Stage,
+    bind,
+    emit,
+)
 from app.core.services.posters.vk_auth import (
     TOKEN_PATTERN,
     trusted_upload_url,
@@ -21,6 +36,7 @@ from app.core.services.posters.vk_auth import (
 from .photo_broker import BrokerPhotoSource
 from .photo_grant_candidate import Active, Directory, Scope, _read
 from .vk_contract import Observation, PhotoRef, positive
+from .vk_observation import bounded_body, current_observer, event, wire_stage
 
 _PHOTO_HOST = "api.vk.ru"
 _WALL_HOST = "api.vk.com"
@@ -145,7 +161,9 @@ class ScopedCommunity:
 class CandidatePhoto:
     """Designated file remains read-only. Only a scoped verified snapshot is pinned."""
 
-    def __init__(self, directory, scope, source, verify, clock=time):
+    def __init__(
+        self, directory, scope, source, verify, clock=time, *, _observation=None
+    ):
         check(
             type(directory) in (Directory, BrokerPhotoSource) and type(scope) is Scope
         )
@@ -154,6 +172,7 @@ class CandidatePhoto:
         self._lock = asyncio.Lock()
         self._active = None
         self._operation_deadline = None
+        self._observation = _observation
 
     def _still_current(self, snapshot, expires):
         try:
@@ -182,6 +201,7 @@ class CandidatePhoto:
                     and self._active.still_current()
                     and state in (Active.GOOD, Active.ABSENT)
                 ):
+                    event(self._observation, Stage.VK_BROKER, Signal.PROOF_CHECKED)
                     if self._operation_deadline == operation_deadline:
                         return self._active
                     old = self._active
@@ -207,6 +227,7 @@ class CandidatePhoto:
                     snapshot is not None
                     and self._still_current(snapshot, operation_deadline)
                 )
+                event(self._observation, Stage.VK_BROKER, Signal.PARSED)
                 token = (
                     snapshot if brokered else snapshot.secret._for_scoped_verification()
                 )
@@ -225,34 +246,154 @@ class CandidatePhoto:
                     lambda: self._still_current(snapshot, until),
                     self.scope,
                 )
+                event(self._observation, Stage.VK_BROKER, Signal.PROOF_CHECKED)
                 return self._active
             except Exception:
+                event(
+                    self._observation,
+                    Stage.VK_BROKER,
+                    Signal.UNKNOWN,
+                    Reason.UNRESOLVED,
+                )
                 return None
+
+
+class _PhotoProbeTransport(httpx.BaseTransport):
+    def __init__(self, inner, add, mode):
+        self._inner, self._add, self._mode = inner, add, mode
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return self._inner.__exit__(exc_type, exc_value, traceback)
+
+    def close(self):
+        self._inner.close()
+
+    def handle_request(self, request):
+        stage = (
+            Stage.VK_USER
+            if request.url == _endpoint(_PHOTO_HOST, "users.get")
+            else (
+                Stage.VK_CAPABILITY
+                if request.url == _endpoint(_PHOTO_HOST, "photos.getWallUploadServer")
+                else None
+            )
+        )
+        if stage is None or request.method != "POST":
+            return self._inner.handle_request(request)
+        if self._mode is None:
+            return self._inner.handle_request(request)
+        self._add(stage, Signal.HANDLER_ENTERED, method=Method.POST, mode=self._mode)
+        try:
+            response = self._inner.handle_request(request)
+        except Exception:
+            self._add(
+                stage, Signal.TRANSPORT_INTERRUPTED, Reason.UNRESOLVED, mode=self._mode
+            )
+            raise
+        self._add(
+            stage,
+            Signal.HEADERS_RECEIVED,
+            method=Method.POST,
+            status=response.status_code,
+            mode=self._mode,
+        )
+        return response
 
 
 class VKPhotoVerifier:
     """Uses the established identity + photo-capability check, never photo upload."""
 
-    def __init__(self, transport_factory=None):
+    def __init__(self, transport_factory=None, *, _observation=None, _fixture=False):
         self._transport_factory = transport_factory
+        self._observation = _observation
+        self._fixture = _fixture
 
-    def _verify(self, scope, token):
+    def _verify(self, scope, token, *, _add=None, _release=False):
         factory = self._transport_factory or (
             lambda: httpx.HTTPTransport(retries=0, verify=True, trust_env=False)
         )
+        transport = factory()
+        if _add is not None:
+            if self._fixture is True and type(transport) is httpx.MockTransport:
+                mode = Mode.SYNTHETIC_FIXTURE
+            elif (
+                self._transport_factory is None
+                and type(transport) is httpx.HTTPTransport
+                and _release is True
+            ):
+                mode = Mode.RUNTIME_REAL
+            else:
+                mode = None
+            transport = _PhotoProbeTransport(transport, _add, mode)
         with httpx.Client(
-            transport=factory(),
+            transport=transport,
             trust_env=False,
             follow_redirects=False,
             timeout=httpx.Timeout(10, connect=5),
         ) as client:
+            kwargs = {"_observed": _add} if _add is not None else {}
             verify_photo_rights(
-                client, token, scope.account, str(scope.group), api_domain=_PHOTO_HOST
+                client,
+                token,
+                scope.account,
+                str(scope.group),
+                api_domain=_PHOTO_HOST,
+                **kwargs,
             )
         return scope
 
+    def _observed_verify(self, scope, token, release):
+        evidence = []
+        active = Stage.VK_USER
+        terminal = set()
+
+        def add(stage, signal, reason=None, *, method=None, status=None, mode=None):
+            nonlocal active
+            if signal is Signal.STARTED:
+                active = stage
+            if signal in (
+                Signal.DEFINITIVE_REJECT,
+                Signal.DENIED,
+                Signal.UNKNOWN,
+                Signal.PROOF_CHECKED,
+            ):
+                if stage in terminal:
+                    return
+                terminal.add(stage)
+            if len(evidence) < 12:
+                evidence.append((stage, signal, reason, method, status, mode))
+
+        try:
+            value = self._verify(scope, token, _add=add, _release=release)
+        except Exception as error:
+            if active not in terminal:
+                add(active, Signal.UNKNOWN, Reason.UNRESOLVED)
+            return None, tuple(evidence), error
+        return value, tuple(evidence), None
+
     async def __call__(self, scope, token):
-        return await asyncio.to_thread(self._verify, scope, token)
+        if type(self._observation) is not Observer:
+            return await asyncio.to_thread(self._verify, scope, token)
+        release = self._observation.channel.storage_fingerprint[1] is not None
+        value, records, error = await asyncio.to_thread(
+            self._observed_verify, scope, token, release
+        )
+        for stage, signal, reason, method, status, mode in records:
+            emit(
+                bind(self._observation, mode=mode),
+                stage,
+                signal,
+                reason=reason,
+                method=method,
+                status=status,
+            )
+        if error is not None:
+            raise error
+        return value
 
 
 async def _bounded_response(response):
@@ -352,9 +493,16 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
         request.headers["accept-encoding"] = "identity"
         if self._transport is None:
             self._transport = self._transport_factory()
-        response = await _bounded_response(
-            await self._transport.handle_async_request(request)
+        stage = (
+            Stage.VK_GRANT
+            if grant
+            else Stage.VK_SAVE if save else Stage.VK_WALL if wall else Stage.VK_TEMP
         )
+        with wire_stage(stage) as trace:
+            response = await _bounded_response(
+                await self._transport.handle_async_request(request)
+            )
+            bounded_body(trace)
         if grant and response.status_code == 200:
             try:
                 url = response.json()["response"]["upload_url"]
@@ -367,6 +515,7 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
                         and not parsed.path.startswith("/method/")
                     ):
                         self._upload = parsed
+                        event(current_observer(), Stage.VK_GRANT, Signal.PARSED)
             except (KeyError, ValueError, TypeError):
                 pass
         return response
@@ -379,10 +528,21 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
 class WallRead:
     """Separate exact-ID role, no wall search, no mutation."""
 
-    def __init__(self, group, secret, transport_factory, clock, current=None):
+    def __init__(
+        self,
+        group,
+        secret,
+        transport_factory,
+        clock,
+        current=None,
+        *,
+        _observation=None,
+        _direct_source=None,
+    ):
         self._group, self._secret = group, secret
         self._transport_factory, self._clock = transport_factory, clock
         self._current = current
+        self._observation, self._direct_source = _observation, _direct_source
 
     async def _record(self, owner, post):
         check(type(owner) in (int,) and owner == -self._group and positive(post))
@@ -391,7 +551,22 @@ class WallRead:
 
         async def bounded(req):
             check(self._current is None or self._current() is True)
-            return await _bounded_response(await transport.handle_async_request(req))
+            with wire_stage(Stage.VK_READ) as trace:
+                if self._direct_source is None or trace is None:
+                    reply = await transport.handle_async_request(req)
+                else:
+                    reply = await selected_request(
+                        transport,
+                        req,
+                        trace,
+                        Stage.VK_READ,
+                        POST,
+                        self._direct_source,
+                        True,
+                    )
+                result = await _bounded_response(reply)
+                bounded_body(trace)
+                return result
 
         try:
             async with httpx.AsyncClient(
@@ -429,14 +604,17 @@ class WallRead:
                 and item.get("is_archived", 0) in (False, 0)
                 and type(item.get("text")) in (str,)
             )
+            event(current_observer(), Stage.VK_READ, Signal.PARSED)
             return item
         except Exception:
+            event(current_observer(), Stage.VK_READ, Signal.UNKNOWN, Reason.UNRESOLVED)
             raise VKRoleError("independent_wall_read_unverified") from None
         finally:
             await transport.aclose()
 
     async def probe(self, post):
-        await self._record(-self._group, post)
+        with capture(self._observation):
+            await self._record(-self._group, post)
 
     async def __call__(self, owner, post):
         try:

@@ -30,7 +30,7 @@ from app.services.catruler_workers_free import DailyWorkersFreePolicy
 
 from .domain import Evidence, Slot, digest, utc
 from .generation_adapter import DailyGeneration
-from .lifecycle_observation import for_spec, lifecycle
+from .lifecycle_observation import for_spec, lifecycle, occurrence_observer
 from .prep_worker import DirectFreeAuthority, GenerationQueue, PreparationWorker
 from .repository import _PREDECESSOR
 from .runtime_vk import (
@@ -40,6 +40,7 @@ from .runtime_vk import (
     WallRead,
     role_secret,
 )
+from .vk_observation import current_wire, scoped
 from .vk_queue import VKQueue
 from .vk_worker import VKWorker
 
@@ -170,16 +171,26 @@ class RoleBindings:
 
 class _GatedTransport(httpx.AsyncBaseTransport):
     def __init__(
-        self, check, factory, *, _generation=False, _source=None, _release=False
+        self,
+        check,
+        factory,
+        *,
+        _generation=False,
+        _vk=False,
+        _source=None,
+        _release=False,
     ):
         self._check, self._factory = check, factory
         self._inner = None
         self._generation, self._source, self._release = _generation, _source, _release
+        self._vk = _vk
 
     async def handle_async_request(self, request):
         trace = current_capture() if self._generation else None
         if selected_observer(trace) is None:
             trace = None
+        if self._vk:
+            trace = current_wire()
         try:
             await self._check()
             if self._inner is None:
@@ -224,6 +235,7 @@ class Runtime:
         shared_photo=False,
         _observation=None,
         _generation_source=None,
+        _vk_source=None,
     ):
         self.spec, self.engine, self.prove, self.roles = spec, engine, prove, roles
         self.transport_factory, self.clock = transport_factory, clock
@@ -232,6 +244,7 @@ class Runtime:
         self._shared_photo = shared_photo
         self._observation = _observation
         self._generation_source = _generation_source
+        self._vk_source = _vk_source
 
     async def aclose(self):
         if self._close is not None:
@@ -518,17 +531,30 @@ class Runtime:
 
         require(reader_current())
 
+        vk_obs = scoped(occurrence_observer(obs))
+        vk_source = (
+            PhysicalSource.VERIFIED_DIRECT_TLS
+            if self.transport_factory is direct_transport
+            else self._vk_source
+        )
+
         def gate():
-            return _GatedTransport(self._preflight, self.transport_factory)
+            return _GatedTransport(
+                self._preflight,
+                self.transport_factory,
+                _vk=vk_obs is not None,
+                _source=vk_source,
+                _release=vk_obs is not None,
+            )
 
         read = WallRead(
             spec.group, reader, gate, clock=lambda: int(time()), current=reader_current
         )
         vk_queue = VKQueue(self.engine, self._evidence)
         if status.state == "accepted":
-            return await VKWorker(vk_queue, None, None, read).verify_known(
-                spec.due, spec.target
-            )
+            return await VKWorker(
+                vk_queue, None, None, read, _observation=vk_obs
+            ).verify_known(spec.due, spec.target)
         wall = role_secret(await self.roles.community(), spec.wall_source)
         if candidate is None:
             candidate = await self.roles.photo()
@@ -563,7 +589,13 @@ class Runtime:
             require(candidate.still_current() is True and reader_current())
 
         def send_transport():
-            return _GatedTransport(send_admitted, self.transport_factory)
+            return _GatedTransport(
+                send_admitted,
+                self.transport_factory,
+                _vk=vk_obs is not None,
+                _source=vk_source,
+                _release=vk_obs is not None,
+            )
 
         transport = BoundVKTransport(
             spec.group,
@@ -575,7 +607,7 @@ class Runtime:
         )
         wire = VKAdapter(Platform("vk", str(spec.group), wall, photo, True), 30)
         try:
-            worker = VKWorker(vk_queue, wire, transport, read)
+            worker = VKWorker(vk_queue, wire, transport, read, _observation=vk_obs)
             if self._bind_photo is None:
                 return await worker.send_once(spec.due)
             return await worker.send_once(spec.due, bind_photo=self._bind_photo)

@@ -14,6 +14,7 @@ from uuid import UUID
 import httpx
 from cryptography.fernet import InvalidToken
 
+from app.core.services.generation.observation import Reason, Signal, Stage
 from app.core.utils.crypto import decrypt, encrypt
 
 OAUTH_HOSTS = {"oauth.vk.com", "oauth.vk.ru"}
@@ -100,6 +101,69 @@ def trusted_upload_url(value: object) -> bool:
         return False
 
 
+_OBS_ERROR_MESSAGE_LIMIT = 256
+_INT = int
+_DICT = dict
+_STR = str
+
+
+def _explicit_probe_denial(data, error, code):
+    """Only vetted exact VK denial envelopes; not a new domain validator."""
+    return (
+        type(data) is _DICT
+        and data.keys() == {"error"}
+        and type(error) is _DICT
+        and error.keys() in ({"error_code"}, {"error_code", "error_msg"})
+        and type(code) is _INT
+        and code == 5
+        and (
+            "error_msg" not in error
+            or (
+                type(error["error_msg"]) is _STR
+                and len(error["error_msg"]) <= _OBS_ERROR_MESSAGE_LIMIT
+            )
+        )
+    )
+
+
+def _unique_evidence_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError
+        result[key] = value
+    return result
+
+
+def _reject_evidence_constant(_value):
+    raise ValueError
+
+
+_BYTES = bytes
+
+
+def _corroborate_probe_denial(response, domain_error):
+    """Corroborate only already-buffered bounded bytes; never read the stream."""
+    try:
+        if response.headers.get_list("content-encoding") not in ([], ["identity"]):
+            return False
+        body = response.content
+        if type(body) is not _BYTES or not 1 <= len(body) <= 4096:
+            return False
+        if body.startswith(b"\xef\xbb\xbf"):
+            return False
+        parsed = json.loads(
+            body.decode("utf-8", errors="strict"),
+            object_pairs_hook=_unique_evidence_pairs,
+            parse_constant=_reject_evidence_constant,
+        )
+        exact = parsed.get("error") if type(parsed) is _DICT else None
+        code = exact.get("error_code") if type(exact) is _DICT else None
+        return _explicit_probe_denial(parsed, exact, code) and exact == domain_error
+    except (ValueError, RecursionError, httpx.ResponseNotRead):
+        return False
+
+
 def verify_photo_rights(
     client: httpx.Client,
     token: str,
@@ -107,21 +171,36 @@ def verify_photo_rights(
     group_id: str,
     *,
     api_domain: str = "api.vk.com",
+    _observed=None,
 ) -> None:
     if api_domain not in {"api.vk.com", "api.vk.ru"}:
         raise VKAuthError("Unsupported VK API domain")
 
     def call(method: str, **params: str):
+        stage = Stage.VK_USER if method == "users.get" else Stage.VK_CAPABILITY
+        if _observed is not None:
+            _observed(stage, Signal.STARTED)
         response = client.post(
             f"https://{api_domain}/method/{method}",
             data={"v": VERSION, "access_token": token, **params},
         )
+        if _observed is not None:
+            _observed(stage, Signal.BODY_COMPLETE)
         if response.status_code != 200:
+            if _observed is not None:
+                _observed(stage, Signal.UNKNOWN, Reason.UNRESOLVED)
             raise VKAuthError(f"{method}: HTTP {response.status_code}")
         data = response.json()
         error = data.get("error")
         if isinstance(error, dict):
             code = error.get("error_code")
+            if _observed is not None:
+                if _explicit_probe_denial(
+                    data, error, code
+                ) and _corroborate_probe_denial(response, error):
+                    _observed(stage, Signal.DEFINITIVE_REJECT)
+                else:
+                    _observed(stage, Signal.UNKNOWN, Reason.UNRESOLVED)
             raise VKAuthError(
                 f"{method}: VK error {code if isinstance(code, int) and not isinstance(code, bool) else 'unknown'}"
             )
@@ -134,10 +213,18 @@ def verify_photo_rights(
             or len(people) != 1
             or str(people[0]["id"]) != user_id
         ):
+            if _observed is not None:
+                _observed(Stage.VK_USER, Signal.DENIED, Reason.AUTHORITY)
             raise VKAuthError("VK user does not match the authorized account")
+        if _observed is not None:
+            _observed(Stage.VK_USER, Signal.PROOF_CHECKED)
         response = call("photos.getWallUploadServer", group_id=group_id)
         if not trusted_upload_url(response["upload_url"]):
+            if _observed is not None:
+                _observed(Stage.VK_CAPABILITY, Signal.DENIED, Reason.AUTHORITY)
             raise VKAuthError("VK did not provide a trusted photo upload address")
+        if _observed is not None:
+            _observed(Stage.VK_CAPABILITY, Signal.PROOF_CHECKED)
     except (httpx.HTTPError, AttributeError, KeyError, TypeError, json.JSONDecodeError):
         raise VKAuthError("Could not verify VK photo authorization") from None
 

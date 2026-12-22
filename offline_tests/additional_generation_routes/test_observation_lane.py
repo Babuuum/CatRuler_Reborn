@@ -147,3 +147,41 @@ async def test_cross_scope_or_fingerprint_never_drains_or_relabels_channel():
         Stage.ADMISSION, Signal.STARTED
     )
     assert Lane(None, original).capture(unbound) == 0 and len(unbound.drain()[0]) == 1
+
+
+def test_vk_exclusive_label_codec_and_ingress_agree():
+    from app.core.services.generation.observation import VK_ONLY_STAGES, Model
+
+    binding = Binding(uuid4(), 1, _RELEASE)
+    source = StorageScope(binding.scope, binding.epoch)
+    kinds = (
+        (Route.QUEUE, None, Stage.OPERATION),
+        (Route.CF_CAPTION, Model.CF_GLM, Stage.CF_CAPTION),
+        (Route.CF_IMAGE, Model.CF_KLEIN, Stage.CF_IMAGE),
+        (Route.CF_BILLING, None, Stage.BILLING_MARKER),
+        (Route.MODELSCOPE_RANKED, Model.QWEN, Stage.OPERATION),
+        (Route.MODELSCOPE_LEGACY, Model.QWEN, Stage.OPERATION),
+        (Route.GIGACHAT_PERS, Model.GIGA_LITE, Stage.OPERATION),
+    )
+    for route, model, prior in kinds:
+        channel = Channel(binding.release, storage_scope=source)
+        obs = Observer(channel, Scope(uuid4(), binding.epoch), route, model)
+        obs.emit(prior, Signal.STARTED)
+        (old,), dropped = channel.drain()
+        assert _decode(old, source, binding) is not None and not dropped
+        for prohibited in VK_ONLY_STAGES:
+            obs.emit(prohibited, Signal.STARTED)
+            assert channel.drain() == ((), 0)
+            twisted = json.loads(old) | {"stage": prohibited.value}
+            assert _decode(json.dumps(twisted), source, binding) is None
+    for permitted in (*VK_ONLY_STAGES, Stage.CLAIM, Stage.HANDOFF):
+        channel = Channel(binding.release, storage_scope=source)
+        good = Observer(channel, Scope(uuid4(), binding.epoch), Route.VK_QUEUE)
+        good.emit(permitted, Signal.STARTED)
+        (raw,), dropped = channel.drain()
+        assert _decode(raw, source, binding) is not None and not dropped
+        bad = Observer(channel, good.scope, Route.VK_QUEUE, Model.GIGA_LITE)
+        bad.emit(permitted, Signal.STARTED)
+        assert channel.drain() == ((), 0)
+        twisted = json.loads(raw) | {"model": Model.GIGA_LITE.value}
+        assert _decode(json.dumps(twisted), source, binding) is None

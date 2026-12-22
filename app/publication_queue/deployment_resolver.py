@@ -14,7 +14,9 @@ from types import SimpleNamespace
 from sqlalchemy import URL, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.core.services.generation.observation import PhysicalSource
 from app.publication_queue.lifecycle_observation import for_spec, occurrence_observer
+from app.publication_queue.vk_observation import scoped
 from app.repositories.provider_account_billing_repo import (
     ProviderAccountBillingRepository,
 )
@@ -31,6 +33,7 @@ from .runtime import (
     ProviderRole,
     RoleBindings,
     Runtime,
+    direct_transport,
     require,
 )
 from .runtime_vk import (
@@ -549,7 +552,12 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False, _observatio
                 broker if brokered else _photo_directory(photo),
                 scope,
                 spec.photo_source,
-                VKPhotoVerifier(),
+                VKPhotoVerifier(
+                    _observation=scoped(
+                        occurrence_observer(for_spec(_observation, spec))
+                    )
+                ),
+                _observation=scoped(occurrence_observer(for_spec(_observation, spec))),
             )
         return await tracker.resolve(
             Active.ABSENT,
@@ -575,6 +583,12 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False, _observatio
             runtime.transport_factory,
             clock=lambda: int(datetime.now(UTC).timestamp()),
             current=current,
+            _observation=scoped(occurrence_observer(for_spec(_observation, spec))),
+            _direct_source=(
+                PhysicalSource.VERIFIED_DIRECT_TLS
+                if runtime.transport_factory is direct_transport
+                else runtime._vk_source
+            ),
         )
         await proof.probe(reader["anchor"])
         await fresh()
