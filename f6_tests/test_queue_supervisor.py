@@ -301,59 +301,44 @@ def test_provider_parser_exact_account_and_no_shell():
 
 
 @pytest.mark.parametrize(
-    "reason", ["timeout", "stop", "typed_result", "unexpected_output", "preflight"]
+    ("mode", "program", "expected"),
+    [
+        ("run-once", "import sys; print('unknown'); sys.exit(1)", "unknown"),
+        ("preflight", "print('preflight_ok')", "preflight_ok"),
+        ("run-once", "import sys; print('confirmed'); sys.exit(7)", "child_unresolved"),
+        (
+            "run-once",
+            "import os,signal; print('confirmed',flush=True); os.kill(os.getpid(),signal.SIGKILL)",
+            "child_unresolved",
+        ),
+        ("run-once", "print('confirmed\n')", "child_unresolved"),
+        ("run-once", "print('confirmed ' )", "child_unresolved"),
+        ("run-once", "print('x'*4000)", "child_unresolved"),
+        ("run-once", "print('preflight_ok')", "child_unresolved"),
+        (
+            "run-once",
+            "import time; print('confirmed',flush=True); time.sleep(20)",
+            "interrupted",
+        ),
+        ("prepare-preflight", "print('standby')", "standby"),
+    ],
 )
-def test_bounded_child_and_safe_observation(reason):
+def test_bounded_child_and_safe_observation(mode, program, expected):
     import subprocess
+    import sys
     import threading
 
-    stopped = threading.Event()
-    calls = []
-
-    class Child:
-        def communicate(self, timeout):
-            assert timeout == 1
-            if reason == "typed_result":
-                return "unknown\n", ""
-            if reason == "preflight":
-                return "preflight_ok\n", ""
-            if reason == "unexpected_output":
-                return "hypothetical sensitive diagnostic", ""
-            calls.append("poll")
-            if reason == "stop":
-                stopped.set()
-            raise subprocess.TimeoutExpired("synthetic", timeout)
-
-        def terminate(self):
-            calls.append("terminate")
-
-        def wait(self, timeout):
-            assert timeout == 3
-            if calls[-1] == "terminate":
-                raise subprocess.TimeoutExpired("synthetic", timeout)
-
-        def kill(self):
-            calls.append("kill")
-
-    result = supervisor.child_status(
-        Child(), budget=2, stop=stopped, preflight=reason == "preflight"
-    )
-    if reason in ("timeout", "stop"):
-        assert result == "interrupted"
-        assert calls == ["poll"] * (2 if reason == "timeout" else 1) + [
-            "terminate",
-            "kill",
-        ]
-    else:
+    with subprocess.Popen(
+        [sys.executable, "-I", "-B", "-c", program],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+    ) as proc:
         assert (
-            result
-            == {
-                "typed_result": "unknown",
-                "preflight": "preflight_ok",
-                "unexpected_output": "not_admitted",
-            }[reason]
+            supervisor.child_status(proc, budget=0.8, stop=threading.Event(), mode=mode)
+            == expected
         )
-        assert not calls
+        assert proc.poll() is not None
 
 
 def test_standalone_preflight_opens_only_queue_db_handle(monkeypatch):
@@ -516,11 +501,11 @@ def test_publish_stage_never_checks_or_opens_billing_receipt(monkeypatch):
     def provision(
         spec, stack, now, *, preflight=False, role_record=None, billing_admitted=False
     ):
-        assert not preflight and not billing_admitted and role_record is conf
-        return {}, {41}
+        assert not billing_admitted and role_record is conf
+        return {}, {41} if not preflight else {43}
 
     def child(spec, stack, payload, fds, mode):
-        assert fds == {41} and mode == "run-once"
+        assert (mode, fds) in (("run-once", {41}), ("publication-proof", {43}))
         return "confirmed"
 
     monkeypatch.setattr(supervisor, "_claim_billing", prevent)

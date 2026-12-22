@@ -1,9 +1,11 @@
 """Inert VK port; only exact fixture or role-bound runtime transport."""
 
 import asyncio
+import math
 from collections.abc import Awaitable, Callable
 from copy import copy
 from dataclasses import replace
+from time import monotonic
 
 import httpx
 
@@ -35,23 +37,32 @@ from .vk_contract import (
 
 async def verify(
     known: KnownPost,
-    read: Callable[[int, int], Awaitable[Observation]],
+    read: Callable[[int, int, object], Awaitable[Observation]],
     clock: Callable[[], int],
+    *,
+    monotonic_clock=monotonic,
 ) -> bool:
     """Independent signed owner/ID lookup. Observation must be from this read."""
     if type(known) is not KnownPost:
         return False
     owner = -known.attempt.group
     try:
+        invocation = object()
         start = clock()
-        item = await read(owner, known.post)
+        started = monotonic_clock()
+        item = await read(owner, known.post, invocation)
+        elapsed = monotonic_clock() - started
         end = clock()
         return (
             type(item) is Observation
             and positive(start)
             and positive(end)
             and positive(item.observed)
-            and start <= item.observed == end
+            and item.invocation is invocation
+            and math.isfinite(elapsed)
+            and 0 <= elapsed <= 30
+            and abs((end - start) - elapsed) <= 1
+            and start <= item.observed <= end
             and item.visible is True
             and type(item.owner) in (int,)
             and item.owner == owner
@@ -60,7 +71,9 @@ async def verify(
             and type(item.caption) in (str,)
             and item.caption == known.attempt.material.caption
             and type(item.refs) is tuple
+            and len(item.refs) == 4
             and all(type(ref) is PhotoRef for ref in item.refs)
+            and len(set(item.refs)) == 4
             and item.refs == known.refs
         )
     except (Exception, asyncio.CancelledError):

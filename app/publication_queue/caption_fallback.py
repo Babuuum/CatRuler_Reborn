@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from enum import StrEnum
 from hmac import compare_digest
 
 import httpx
@@ -40,6 +41,23 @@ RANK_BUDGET_SECONDS = 18
 
 class CaptionDeniedError(Exception):
     """Fixed fail-closed classification."""
+
+
+class AdmissionReason(StrEnum):
+    UNVERIFIED = "authority_unverified"
+    ROLE_MISSING = "caption_role_missing"
+    ROLE_EXPIRED = "caption_role_expired"
+    RIGHTS_DENIED = "caption_public_rights_denied"
+    FREE_POLICY_DENIED = "caption_free_policy_denied"
+    FREE_QUOTA_EMPTY = "caption_free_quota_empty"
+    METADATA_UNVERIFIED = "caption_metadata_unverified"
+    PROOF_FAILED = "caption_proof_failed"
+
+
+@dataclass(frozen=True)
+class CaptionAdmission:
+    authorization: tuple | None = field(repr=False)
+    reason: AdmissionReason | None = None
 
 
 @dataclass(frozen=True)
@@ -162,10 +180,11 @@ async def _open_metadata(factory, token, role):
                 for k in ("limit", "limit_remaining")
             )
             or any(type(v) not in (int,) or v < 0 for v in (remaining, used, limit))
-            or remaining <= 0
             or remaining != max(0, limit - used)
         ):
             raise CaptionDeniedError("openrouter_zero_cap_unverified")
+        if remaining == 0:
+            raise CaptionDeniedError(AdmissionReason.FREE_QUOTA_EMPTY)
         model = await read(MODEL_URL)
         if model.get("id") != OPEN_MODEL or not _zero_pricing(model.get("pricing")):
             raise CaptionDeniedError("openrouter_exact_free_model_unverified")
@@ -235,26 +254,51 @@ class CaptionFallback:
         return min(self._clock() + CAPTION_BUDGET, claim.due - IMAGE_RESERVE)
 
     async def authorize(self, rank):
+        return (await self.admission(rank)).authorization
+
+    async def admission(self, rank):
         role = self._roles[rank]
-        if role is None or not role.usable(rank, self._clock()):
-            return None
+        if role is None:
+            return CaptionAdmission(None, AdmissionReason.ROLE_MISSING)
         try:
+            now = self._clock()
+            if now >= role.expires_at:
+                return CaptionAdmission(None, AdmissionReason.ROLE_EXPIRED)
+            if role.public_use is False:
+                return CaptionAdmission(None, AdmissionReason.RIGHTS_DENIED)
+            if role.hard_zero is False:
+                return CaptionAdmission(None, AdmissionReason.FREE_POLICY_DENIED)
+            if not role.usable(rank, now):
+                return CaptionAdmission(None, AdmissionReason.UNVERIFIED)
             await self._before_wire()
             token = role.secret()
             checked = self._clock()
-            if rank == 2:
+        except Exception:
+            return CaptionAdmission(None, AdmissionReason.PROOF_FAILED)
+        if rank == 2:
+            try:
                 async with asyncio.timeout(7):
                     await _open_metadata(self._factory, token, role)
-            end = (
-                min(role.expires_at, checked + timedelta(seconds=10))
-                if rank == 2
-                else role.expires_at
-            )
-            if self._clock() >= end:
-                return None
-            return token, end
-        except Exception:
-            return None
+            except CaptionDeniedError as exc:
+                reason = (
+                    AdmissionReason.FREE_QUOTA_EMPTY
+                    if exc.args == (AdmissionReason.FREE_QUOTA_EMPTY,)
+                    else AdmissionReason.METADATA_UNVERIFIED
+                )
+                return CaptionAdmission(None, reason)
+            except Exception:
+                return CaptionAdmission(None, AdmissionReason.METADATA_UNVERIFIED)
+        end = (
+            min(role.expires_at, checked + timedelta(seconds=10))
+            if rank == 2
+            else role.expires_at
+        )
+        observed = self._clock()
+        if observed >= role.expires_at:
+            return CaptionAdmission(None, AdmissionReason.ROLE_EXPIRED)
+        if observed >= end:
+            return CaptionAdmission(None, AdmissionReason.PROOF_FAILED)
+        return CaptionAdmission((token, end))
 
     async def infer(
         self, choice, prompt, auth, deadline, observation, *, caption_version=1

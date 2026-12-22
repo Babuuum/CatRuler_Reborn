@@ -438,7 +438,7 @@ class WallRead:
     async def probe(self, post):
         await self._record(-self._group, post)
 
-    async def __call__(self, owner, post):
+    async def __call__(self, owner, post, invocation=None):
         try:
             item = await self._record(owner, post)
             attachments = item["attachments"]
@@ -451,6 +451,8 @@ class WallRead:
                 PhotoRef(a["photo"]["owner_id"], a["photo"]["id"]) for a in attachments
             )
             check(len(set(refs)) == 4)
-            return Observation(owner, post, self._clock(), True, refs, item["text"])
+            return Observation(
+                owner, post, self._clock(), True, refs, item["text"], invocation
+            )
         except Exception:
             raise VKRoleError("independent_wall_read_unverified") from None

@@ -16,7 +16,13 @@ from app.publication_queue.runtime import RuntimeDeniedError
 from f6_tests.test_generation_adapter import TOKEN, response
 from f6_tests.test_generation_pg import setup
 from f6_tests.test_queue_supervisor import ACCOUNT
-from f6_tests.test_retired_control import cleanup, confirm, replacement, seed
+from f6_tests.test_retired_control import (
+    cleanup,
+    confirm,
+    migrate_tail,
+    replacement,
+    seed,
+)
 from f6_tests.test_vk_durable import cluster, scenario  # noqa: F401
 from tools.catruler_queue_install import (
     GENERATION_UNRESOLVED,
@@ -143,6 +149,8 @@ def test_quarantine_exact_expired_failure(cluster, case, tmp_path):  # noqa: F81
                 async with f.engine.connect() as conn:
                     raw = await conn.get_raw_connection()
                     await raw.driver_connection.execute(MIGRATION.read_text())
+                assert await snapshots(f) == before
+                await migrate_tail(f, after_quarantine=True)
                 assert await snapshots(f) == before
             new, pilot = replacement(spec, now)
             with pytest.raises(RuntimeDeniedError):

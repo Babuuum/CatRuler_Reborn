@@ -22,7 +22,10 @@ from app.publication_queue.caption_fallback import (
 from app.publication_queue.domain import digest
 from f6_tests.test_generation_adapter import ACCOUNT, TOKEN, response
 from f6_tests.test_generation_pg import setup
-from f6_tests.test_vk_durable import cluster, scenario  # noqa: F401
+from f6_tests.test_vk_durable import cluster as _pg16_fixture
+from f6_tests.test_vk_durable import scenario
+
+cluster = _pg16_fixture
 
 GIGA_KEY = "SYNTHETIC-only-gigachat"
 OR_KEY = "SYNTHETIC-only-openrouter"
@@ -72,6 +75,14 @@ def test_caption_migration_matches_fresh_schema():
         "zero_counter",
         "cloudflare_pool_exhausted",
         "lost_rank_ack",
+        "rank0_tx_rollback",
+        "rank0_stale_owner",
+        "rank0_prior_day_valid",
+        "rank0_prior_day_stale",
+        "rank0_cross_midnight_before_wire",
+        "rank0_expiry_closure",
+        "legacy_expiry_unchanged",
+        "rank0_concurrent_tx",
         "old_migration",
         "vk_drift",
         "late_value",
@@ -93,8 +104,12 @@ def test_caption_migration_matches_fresh_schema():
     ],
 )
 def test_ordered_durable_caption_routes(
-    cluster, case, caplog, capsys, monkeypatch  # noqa: F811
-):  # noqa: F811
+    cluster,
+    case,
+    caplog,
+    capsys,
+    monkeypatch,
+):
     original_dns = socket.getaddrinfo
 
     def fixture_dns(host, *args, **kwargs):
@@ -143,6 +158,22 @@ def test_ordered_durable_caption_routes(
                             )
                         )
                     ).all()
+                    if url.endswith("/@cf/zai-org/glm-4.7-flash"):
+                        rank0 = (
+                            await conn.execute(
+                                text(
+                                    """
+                            SELECT c.atomic_rank0,c.owner,g.status,g.reserved_owner,
+                                   g.utc_day=(c.reserved_at AT TIME ZONE 'UTC')::date
+                            FROM publication_f6.caption_attempt c
+                            JOIN publication_f6.generation_item g USING(target,due,ordinal)
+                            WHERE c.rank=0
+                        """
+                                )
+                            )
+                        ).one()
+                        assert rank0[0] is True and rank0[1] == rank0[3]
+                        assert rank0[2] == "reserved" and rank0[4] is True
                 if (
                     url.endswith("/@cf/zai-org/glm-4.7-flash")
                     or url == GIGACHAT_CHAT_URL
@@ -191,7 +222,12 @@ def test_ordered_durable_caption_routes(
                     if case == "v2_conflicting_response":
                         result["response"] = "Другая подпись."
                     return json_reply(envelope)
-                if case in ("first_wins", "old_migration"):
+                if case in (
+                    "first_wins",
+                    "old_migration",
+                    "rank0_concurrent_tx",
+                    "rank0_prior_day_valid",
+                ):
                     return response(0)
                 if case == "late_value":
                     try:
@@ -313,6 +349,11 @@ def test_ordered_durable_caption_routes(
             from sqlalchemy import text
 
             async with f.engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "DROP FUNCTION publication_f6.close_expired_atomic_caption(text,timestamptz,uuid)"
+                    )
+                )
                 await conn.execute(text("DROP TABLE publication_f6.caption_attempt"))
                 await conn.execute(
                     text("DROP FUNCTION publication_f6.seal_caption_attempt()")
@@ -322,6 +363,14 @@ def test_ordered_durable_caption_routes(
                 await raw.driver_connection.execute(
                     Path("deploy/catruler-queue/caption-fallback.sql").read_text()
                 )
+                for migration in (
+                    "caption-projection-v2.sql",
+                    "caption-body-v3.sql",
+                    "caption-admission-diagnostics.sql",
+                ):
+                    await raw.driver_connection.execute(
+                        Path("deploy/catruler-queue", migration).read_text()
+                    )
 
         if case.startswith("v2_"):
             worker.caption_version = 2
@@ -401,10 +450,86 @@ def test_ordered_durable_caption_routes(
         worker.caption = CaptionFallback(
             ACCOUNT, giga, router, lambda: httpx.MockTransport(physical), gate
         )
-        if case == "lost_rank_ack":
+        if case == "rank0_tx_rollback":
+
+            async def fail(*args, **kwargs):
+                raise TimeoutError("synthetic rollback before intent")
+
+            q._caption_context = fail
+        if case == "rank0_stale_owner":
+            from dataclasses import replace
+            from uuid import uuid4
+
+            original_begin = q.begin_caption
+
+            async def stale(claim, *args, **kwargs):
+                return await original_begin(
+                    replace(claim, owner=uuid4()), *args, **kwargs
+                )
+
+            q.begin_caption = stale
+        if case in {
+            "rank0_prior_day_valid",
+            "rank0_prior_day_stale",
+            "rank0_cross_midnight_before_wire",
+        }:
+            from dataclasses import replace
+
+            from app.publication_queue import prep_worker as prep
+
+            real_begin = q.begin_caption
+
+            class FollowingMidnight(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    next_day = datetime.now(UTC).date() + timedelta(days=1)
+                    instant = datetime.combine(
+                        next_day, datetime.min.time(), tzinfo=UTC
+                    )
+                    return (
+                        instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+                    )
+
+            async def simulated_midnight(claim, evidence, recipe, authority, **kwargs):
+                if kwargs["choice"].rank != 0:
+                    return await real_begin(
+                        claim, evidence, recipe, authority, **kwargs
+                    )
+                if case.startswith("rank0_prior_day"):
+                    # Reconstruct the prior-day admission ledger from a real claim
+                    # in this disposable DB, without changing PostgreSQL clocks.
+                    await f.sql(
+                        "UPDATE publication_f6.prep_budget SET utc_day=utc_day-1"
+                    )
+                    await f.sql(
+                        "UPDATE publication_f6.event SET at=at-interval '1 day' WHERE kind='preparing'"
+                    )
+                if case == "rank0_prior_day_stale":
+                    authority = replace(
+                        authority, valid_until=datetime.now(UTC) - timedelta(seconds=1)
+                    )
+                admitted = await real_begin(
+                    claim, evidence, recipe, authority, **kwargs
+                )
+                if case == "rank0_cross_midnight_before_wire":
+                    monkeypatch.setattr(prep, "datetime", FollowingMidnight)
+                return admitted
+
+            q.begin_caption = simulated_midnight
+            if case == "rank0_cross_midnight_before_wire":
+                worker.caption = CaptionFallback(
+                    ACCOUNT, None, None, lambda: httpx.MockTransport(physical), gate
+                )
+        if case in ("rank0_expiry_closure", "legacy_expiry_unchanged"):
+            worker.caption.deadline = lambda _: datetime.now(UTC) + timedelta(seconds=1)
+        if case in ("lost_rank_ack", "rank0_expiry_closure", "legacy_expiry_unchanged"):
             begin = q.begin_caption
 
             async def lost(*args, **kwargs):
+                if case == "legacy_expiry_unchanged":
+                    # Preserve the old two-commit seam and old marker for comparison.
+                    await q.reserve_generation(*args, 0)
+                    kwargs["rank0_atomic"] = False
                 await begin(*args, **kwargs)
                 raise TimeoutError(TOKEN)
 
@@ -457,6 +582,18 @@ def test_ordered_durable_caption_routes(
                 ["pool_exhausted"],
             ),
             "lost_rank_ack": ("prep_unresolved", [], ["reserved"]),
+            "rank0_tx_rollback": ("prep_unresolved", [], []),
+            "rank0_stale_owner": ("prep_unresolved", [], []),
+            "rank0_prior_day_valid": ("ready", ["cf"], ["winner"]),
+            "rank0_prior_day_stale": ("prep_unresolved", [], []),
+            "rank0_cross_midnight_before_wire": (
+                "prep_unresolved",
+                [],
+                ["unknown", "skipped", "skipped"],
+            ),
+            "rank0_expiry_closure": ("prep_unresolved", [], ["reserved"]),
+            "legacy_expiry_unchanged": ("prep_unresolved", [], ["reserved"]),
+            "rank0_concurrent_tx": ("ready", ["cf"], ["winner"]),
         }
         rejections = {
             "v2_121": "caption_too_long",
@@ -486,8 +623,57 @@ def test_ordered_durable_caption_routes(
         if case == "v2_legacy_no_replay":
             expected[case] = ("prep_unresolved", [], [])
         status, prefix, states = expected[case]
-        assert await worker.prep_once() == status
+        if case == "rank0_concurrent_tx":
+            from copy import copy
+
+            rival = copy(worker)
+            rival.queue = type(q)(f.observer)
+            assert sorted(
+                await asyncio.gather(worker.prep_once(), rival.prep_once())
+            ) == ["idle", "ready"]
+        else:
+            assert await worker.prep_once() == status
         assert calls == prefix + (["image"] * 4 if status == "ready" else [])
+        if case in {
+            "rank0_concurrent_tx",
+            "rank0_prior_day_valid",
+            "rank0_prior_day_stale",
+            "rank0_cross_midnight_before_wire",
+        }:
+            used = (
+                await f.sql(
+                    "SELECT used FROM publication_f6.prep_budget WHERE account=:account",
+                    account=ACCOUNT,
+                )
+            ).scalar_one()
+            assert used == 1
+        if case in {
+            "rank0_prior_day_valid",
+            "rank0_prior_day_stale",
+            "rank0_cross_midnight_before_wire",
+        }:
+            budget = (
+                await f.sql(
+                    "SELECT utc_day FROM publication_f6.prep_budget WHERE account=:account",
+                    account=ACCOUNT,
+                )
+            ).scalar_one()
+            generation = (
+                await f.sql(
+                    "SELECT status,utc_day FROM publication_f6.generation_item WHERE ordinal=0"
+                )
+            ).one()
+            today = (
+                await f.sql("SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date")
+            ).scalar_one()
+            if case.startswith("rank0_prior_day"):
+                assert budget == today - timedelta(days=1)
+            if case == "rank0_prior_day_stale":
+                assert tuple(generation) == ("planned", None)
+            elif case == "rank0_prior_day_valid":
+                assert tuple(generation) == ("ready", today)
+            else:
+                assert budget == today and tuple(generation) == ("reserved", today)
         if case in rejections:
             diag = (
                 await f.sql(
@@ -503,6 +689,72 @@ def test_ordered_durable_caption_routes(
                 "SELECT state FROM publication_f6.caption_attempt ORDER BY rank"
             )
         ).scalars().all() == states
+        if case in {
+            "lost_rank_ack",
+            "rank0_tx_rollback",
+            "rank0_stale_owner",
+            "rank0_expiry_closure",
+            "legacy_expiry_unchanged",
+        }:
+            generation = (
+                await f.sql(
+                    "SELECT status FROM publication_f6.generation_item WHERE ordinal=0"
+                )
+            ).scalar_one()
+            assert generation == (
+                "planned"
+                if case in {"rank0_tx_rollback", "rank0_stale_owner"}
+                else "reserved"
+            )
+        if case in {"rank0_expiry_closure", "legacy_expiry_unchanged"}:
+            from sqlalchemy import text
+
+            from app.publication_queue.prep_worker import close_expired_atomic_caption
+
+            assert not (
+                await f.sql(
+                    "SELECT publication_f6.close_expired_atomic_caption('one',:due,owner) FROM publication_f6.appointment",
+                    due=due,
+                )
+            ).scalar_one()
+            await f.sql("SELECT pg_sleep(1.05)")
+            await f.sql(
+                "UPDATE publication_f6.appointment SET lease_until=clock_timestamp()-interval '1 second'"
+            )
+            async with f.observer.begin() as conn:
+                owner = (
+                    await conn.execute(
+                        text("SELECT owner FROM publication_f6.appointment FOR UPDATE")
+                    )
+                ).scalar_one()
+                closed = await close_expired_atomic_caption(
+                    conn, target="one", due=due, owner=owner
+                )
+                assert closed is (case == "rank0_expiry_closure")
+                assert not await close_expired_atomic_caption(
+                    conn, target="one", due=due, owner=owner
+                )
+            proof = (
+                await f.sql(
+                    "SELECT state,reason,handler_entered FROM publication_f6.caption_attempt"
+                )
+            ).one()
+            assert tuple(proof) == (
+                ("unknown", "atomic_rank0_expired_unknown", None)
+                if closed
+                else ("reserved", None, None)
+            )
+        if case in {"zero_counter", "wrong_model_price", "pers_and_uncapped"}:
+            reason = (
+                await f.sql(
+                    "SELECT reason FROM publication_f6.caption_attempt WHERE rank=2"
+                )
+            ).scalar_one()
+            assert reason == (
+                "caption_free_quota_empty"
+                if case == "zero_counter"
+                else "caption_metadata_unverified"
+            )
         if status == "ready":
             assert (
                 await f.sql("SELECT caption FROM publication_f6.appointment")
@@ -570,3 +822,53 @@ def test_standalone_preflight_never_opens_caption_role(monkeypatch):
     assert payload["caption_fallback"] == {"gigachat": None, "openrouter": None}
     assert fds == {42}
     assert calls == ["queue-password"]
+
+
+@pytest.mark.parametrize(
+    "role_lifetime,expected",
+    [(30, "caption_proof_failed"), (11, "caption_role_expired")],
+)
+def test_expired_local_metadata_lease_is_not_mislabeled_as_role_expiry(
+    monkeypatch, role_lifetime, expected
+):
+    from app.publication_queue import caption_fallback as mod
+
+    start = datetime(2030, 1, 1, tzinfo=UTC)
+    seen = iter((start, start, start + timedelta(seconds=11)))
+    calls = []
+
+    async def fixed_gate():
+        calls.append("gate")
+
+    async def observe_once(factory, key, role):
+        calls.append("metadata")
+        assert key == "fixture-only"
+        assert role.expires_at == start + timedelta(seconds=role_lifetime)
+
+    monkeypatch.setattr(mod, "_open_metadata", observe_once)
+    role = mod.CaptionRole(
+        "fixture-account",
+        digest(b"fixture-only"),
+        lambda: "fixture-only",
+        start,
+        start + timedelta(seconds=role_lifetime),
+        True,
+        True,
+        True,
+        "openrouter_zero_cap",
+        "fixture-provider",
+        True,
+        True,
+        "fixture-label",
+    )
+    chain = mod.CaptionFallback(
+        ACCOUNT,
+        None,
+        role,
+        lambda: pytest.fail("live transport"),
+        fixed_gate,
+        clock=lambda: next(seen),
+    )
+    result = asyncio.run(chain.admission(2))
+    assert result.authorization is None and result.reason.value == expected
+    assert calls == ["gate", "metadata"]

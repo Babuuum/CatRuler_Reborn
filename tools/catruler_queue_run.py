@@ -6,11 +6,13 @@ import json
 from datetime import datetime
 from uuid import UUID
 
+from app.publication_queue.child_protocol import exit_code
 from app.publication_queue.deployment_resolver import (
     RESOLVER,
     read_protected_fd,
     resolve_runtime,
 )
+from app.publication_queue.expiry import reconcile
 from app.publication_queue.runtime import Runtime, RuntimeSpec
 
 _MAX_SPEC = 8192
@@ -59,11 +61,18 @@ async def execute(args):
             or spec.entry_source != RESOLVER
         ):
             return "not_admitted"
+        if args.mode == "expiry-reconcile":
+            async with asyncio.timeout(8):
+                raw = json.loads(
+                    read_protected_fd(args.provision_fd, 8192), object_pairs_hook=_pairs
+                )
+                return await reconcile(spec, raw)
         async with asyncio.timeout(5):
             runtime = await resolve_runtime(
                 spec,
                 args.provision_fd,
-                preflight=args.mode in ("preflight", "prepare-preflight"),
+                preflight=args.mode
+                in ("preflight", "prepare-preflight", "publication-proof"),
             )
         if type(runtime) is not Runtime or runtime.spec != spec:
             return "not_admitted"
@@ -71,6 +80,8 @@ async def execute(args):
             return await runtime.preflight()
         if args.mode == "prepare-preflight":
             return await runtime.preparation_preflight()
+        if args.mode == "publication-proof":
+            return await runtime.publication_proof()
         status = "standby"
         async with asyncio.timeout(135):
             for turn in range(args.ticks):
@@ -95,7 +106,14 @@ def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "mode",
-        choices=("preflight", "prepare-preflight", "run-once", "tick"),
+        choices=(
+            "preflight",
+            "prepare-preflight",
+            "publication-proof",
+            "expiry-reconcile",
+            "run-once",
+            "tick",
+        ),
         nargs="?",
     )
     parser.add_argument("--spec-fd", type=int)
@@ -106,23 +124,13 @@ def parse(argv=None):
 
 
 def main(argv=None):
-    status = asyncio.run(execute(parse(argv)))
+    args = parse(argv)
+    status = asyncio.run(execute(args))
+    code = exit_code(args.mode, status)
+    if code is None:
+        status, code = "not_admitted", 1
     print(status)
-    return int(
-        status
-        in {
-            "not_admitted",
-            "unknown",
-            "upload_unknown",
-            "save_intent_unresolved",
-            "temp_observed/save_unconfirmed",
-            "prep_unresolved",
-            "free_cap_exhausted",
-            "billing_blocked",
-            "accepted_unverified",
-            "no_known_receipt",
-        }
-    )
+    return code
 
 
 if __name__ == "__main__":

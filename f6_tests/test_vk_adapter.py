@@ -389,9 +389,11 @@ def test_independent_proof(change):
     known = run(c.queue.wall(c.gallery())).value
     reads = []
 
-    async def read(owner, post):
+    async def read(owner, post, invocation):
         reads.append((owner, post))
-        return replace(Observation(-7, 91, 5, True, REFS, "caption"), **change)
+        return replace(
+            Observation(-7, 91, 5, True, REFS, "caption", invocation), **change
+        )
 
     assert run(verify(known, read, lambda: 5)) is (not change)
     assert reads == [(-7, 91)]
@@ -487,7 +489,7 @@ def test_public_photos_and_lost_read():
     known = run(c.queue.wall(saved)).value
     assert c.posts[0]["attachments"] == ["photo8_1,photo-7_2,photo8_3,photo-9_4"]
 
-    async def read(owner, post):
+    async def read(owner, post, invocation):
         raise asyncio.CancelledError(SECRET)
 
     assert not run(verify(known, read, lambda: 5))
@@ -615,3 +617,45 @@ def test_setup_before_wire(monkeypatch, stage, owner, method, exc):
     if saved:
         assert run(c.queue.wall(saved)).outcome is Outcome.NOT_SENT
     assert c.events == before
+
+
+@pytest.mark.parametrize(
+    "start,end,observed,elapsed,stale,expected",
+    [
+        (100, 103, 100, 3.0, False, True),
+        (100, 103, 102, 3.0, False, True),
+        (100, 103, 103, 3.0, False, True),
+        (100, 103, 99, 3.0, False, False),
+        (100, 103, 104, 3.0, False, False),
+        (100, 103, 102, 3.0, True, False),
+        (100, 110, 108, 0.1, False, False),
+        (100, 99, 99, 0.1, False, False),
+        (100, 135, 125, 35, False, False),
+    ],
+)
+def test_inclusive_readback_nonce_and_bounded_clock(
+    start, end, observed, elapsed, stale, expected
+):
+    c = Recorder()
+    known = run(c.queue.wall(c.gallery())).value
+    walls, mono = iter((start, end)), iter((1.0, 1.0 + elapsed))
+
+    async def read(owner, post, invocation):
+        assert (owner, post) == (-7, 91)
+        return Observation(
+            owner,
+            post,
+            observed,
+            True,
+            REFS,
+            "caption",
+            object() if stale else invocation,
+        )
+
+    assert (
+        run(
+            verify(known, read, lambda: next(walls), monotonic_clock=lambda: next(mono))
+        )
+        is expected
+    )
+    assert len(c.posts) == 1

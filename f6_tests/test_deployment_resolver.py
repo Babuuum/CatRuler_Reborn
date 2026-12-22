@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import socket
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from urllib.parse import parse_qs
@@ -141,12 +142,9 @@ def test_literal_cli_pg_and_mock_wire(
         )
         url, marker = cluster
         assert marker is not None
-        due = (
-            await f.sql(
-                "SELECT clock_timestamp()+make_interval(secs=>:seconds)",
-                seconds=8 if live_billing else 3,
-            )
-        ).scalar_one()
+        # The real database clock window starts only once the fixture is
+        # provisioned below, not while tables/roles/files are being prepared.
+        due = datetime.now(UTC)
         owner, channel = uuid4(), uuid4()
         spec = RuntimeSpec(
             source="b" * 40,
@@ -171,11 +169,6 @@ def test_literal_cli_pg_and_mock_wire(
             reader_source="reader",
             entry_source=RESOLVER,
             enabled=True,
-        )
-        await f.sql(
-            "INSERT INTO publication_f6.runtime_arm VALUES('one',:due,:hash,true)",
-            due=due,
-            hash=spec.plan_hash(),
         )
         if mode in ("stale_epoch", "billing_denied_scope"):
             await f.sql("UPDATE publication_f6.target SET epoch=2")
@@ -326,48 +319,8 @@ def test_literal_cli_pg_and_mock_wire(
                 verified_at=None,
                 valid_until=None,
             )
-            predecessor = (
-                due - timedelta(hours=1)
-                if mode == "billing_predecessor_unknown"
-                else None
-            )
-            if predecessor:
-                await f.sql(
-                    """
-                    INSERT INTO publication_f6.appointment(target,due,prepare_at,deadline,state)
-                    VALUES('one',:prev,:prev,:prev_end,'unknown')
-                """,
-                    prev=predecessor,
-                    prev_end=predecessor + timedelta(minutes=1),
-                )
-            await f.sql(
-                """
-                INSERT INTO publication_f6.appointment(target,due,prepare_at,deadline,predecessor)
-                VALUES('one',:due,:prep,:end,:predecessor)
-            """,
-                due=due,
-                prep=spec.prepare_at,
-                end=spec.deadline,
-                predecessor=predecessor,
-            )
         if mode == "protected_dotenv":
             config["provider"]["protected_dotenv"] = True
-        args = [
-            "--spec-fd",
-            str(fd("spec", encode(vars(spec)))),
-            "--provision-fd",
-            str(fd("provision", encode(config))),
-        ]
-        if live_billing:
-            preflight_provider = config["provider"] | {"billing_fd": None}
-            preflight_config = config | {
-                "provider": preflight_provider,
-                "app_db": config["app_db"] | {"password_fd": None},
-                "community_key_fd": None,
-            }
-            preflight_args = args[:3] + [str(fd("preflight", encode(preflight_config)))]
-        else:
-            preflight_args = args
         calls = []
 
         async def physical(req):
@@ -610,6 +563,62 @@ def test_literal_cli_pg_and_mock_wire(
                     )
                 ).all()
 
+            due = (
+                await f.sql(
+                    "SELECT clock_timestamp()+make_interval(secs=>:seconds)",
+                    seconds=8 if live_billing else 5,
+                )
+            ).scalar_one()
+            spec = replace(spec, due=due, deadline=due + timedelta(seconds=30))
+            config["plan_hash"] = spec.plan_hash()
+            await f.sql(
+                "INSERT INTO publication_f6.runtime_arm VALUES('one',:due,:hash,true)",
+                due=due,
+                hash=spec.plan_hash(),
+            )
+            if live_billing:
+                predecessor = (
+                    due - timedelta(hours=1)
+                    if mode == "billing_predecessor_unknown"
+                    else None
+                )
+                if predecessor:
+                    await f.sql(
+                        """
+                        INSERT INTO publication_f6.appointment(target,due,prepare_at,deadline,state)
+                        VALUES('one',:prev,:prev,:prev_end,'unknown')
+                    """,
+                        prev=predecessor,
+                        prev_end=predecessor + timedelta(minutes=1),
+                    )
+                await f.sql(
+                    """
+                    INSERT INTO publication_f6.appointment(target,due,prepare_at,deadline,predecessor)
+                    VALUES('one',:due,:prep,:end,:predecessor)
+                """,
+                    due=due,
+                    prep=spec.prepare_at,
+                    end=spec.deadline,
+                    predecessor=predecessor,
+                )
+            args = [
+                "--spec-fd",
+                str(fd("spec", encode(vars(spec)))),
+                "--provision-fd",
+                str(fd("provision", encode(config))),
+            ]
+            if live_billing:
+                preflight_provider = config["provider"] | {"billing_fd": None}
+                preflight_config = config | {
+                    "provider": preflight_provider,
+                    "app_db": config["app_db"] | {"password_fd": None},
+                    "community_key_fd": None,
+                }
+                preflight_args = args[:3] + [
+                    str(fd("preflight", encode(preflight_config)))
+                ]
+            else:
+                preflight_args = args
             preflight = await execute(parse(["preflight", *preflight_args]))
             assert calls == []
             if not live_billing:
@@ -677,7 +686,11 @@ def test_literal_cli_pg_and_mock_wire(
                     )
                 ).all() == snapshot
             else:
-                assert status == "ready" and len(calls) == 5
+                assert status == "ready" and len(calls) == 5, (
+                    status,
+                    len(calls),
+                    (due - datetime.now(UTC)).total_seconds(),
+                )
             await asyncio.sleep(
                 max(0, (due - datetime.now(UTC)).total_seconds()) + 0.02
             )

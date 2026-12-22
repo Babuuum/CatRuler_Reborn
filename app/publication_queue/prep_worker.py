@@ -2,7 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 
 from sqlalchemy import text
 
@@ -15,7 +15,7 @@ from app.core.services.generation.quota_denial import (
 )
 from app.services.catruler_workers_free import DAILY_PAIR
 
-from .caption_fallback import RANK_BUDGET_SECONDS
+from .caption_fallback import RANK_BUDGET_SECONDS, AdmissionReason
 from .domain import Material, digest, utc
 from .generation_adapter import (
     GenerationObservation,
@@ -185,26 +185,32 @@ class GenerationQueue(Queue):
             check(pixels not in seen_pixels)
             seen_pixels.add(pixels)
 
+    async def _reserve_generation_on(self, conn, claim, evidence, recipe, authority, n):
+        p, now, until = await self._bound_generation(
+            conn, claim, evidence, recipe, authority
+        )
+        rows = await self._rows(conn, p, recipe)
+        check([row.status for row in rows] == ["ready"] * n + ["planned"] * (5 - n))
+        now = await self._now(conn)
+        check(now < until)
+        changed = await conn.execute(
+            text(
+                """
+            UPDATE publication_f6.generation_item SET status='reserved',
+                reserved_at=:now,utc_day=:day,reserved_owner=:owner
+            WHERE target=:target AND due=:due AND ordinal=:n AND status='planned'
+        """
+            ),
+            p | dict(n=n, now=now, day=utc(now).date()),
+        )
+        check(changed.rowcount == 1 and await self._now(conn) < until)
+        return utc(now).date()
+
     async def reserve_generation(self, claim, evidence, recipe, authority, n):
         async with self.engine.begin() as conn:
-            p, now, until = await self._bound_generation(
-                conn, claim, evidence, recipe, authority
+            await self._reserve_generation_on(
+                conn, claim, evidence, recipe, authority, n
             )
-            rows = await self._rows(conn, p, recipe)
-            check([row.status for row in rows] == ["ready"] * n + ["planned"] * (5 - n))
-            now = await self._now(conn)
-            check(now < until)
-            changed = await conn.execute(
-                text(
-                    """
-                UPDATE publication_f6.generation_item SET status='reserved',
-                    reserved_at=:now,utc_day=:day,reserved_owner=:owner
-                WHERE target=:target AND due=:due AND ordinal=:n AND status='planned'
-            """
-                ),
-                p | dict(n=n, now=now, day=utc(now).date()),
-            )
-            check(changed.rowcount == 1 and await self._now(conn) < until)
         return True
 
     async def store_generation(self, claim, evidence, recipe, authority, n, data):
@@ -331,19 +337,34 @@ class GenerationQueue(Queue):
             )
         return exact, now
 
-    async def begin_caption(self, *context, chain, choice, deadline, skip=False):
+    async def begin_caption(
+        self,
+        *context,
+        chain,
+        choice,
+        deadline,
+        skip=False,
+        rank0_atomic=False,
+        reason=AdmissionReason.UNVERIFIED,
+    ):
         async with self.engine.begin() as conn:
+            check(type(reason) is AdmissionReason)
+            rank0_day = None
+            if rank0_atomic:
+                check(choice.rank == 0 and not skip)
+                rank0_day = await self._reserve_generation_on(conn, *context, 0)
             p, now = await self._caption_context(
                 conn, *context, chain, choice, deadline, finish=False
             )
+            check(rank0_day is None or utc(now).date() == rank0_day)
             result = await conn.execute(
                 text(
                     """
                 INSERT INTO publication_f6.caption_attempt
                     (target,due,rank,profile_hash,recipe_hash,route,provider,account_ref,model,owner,
-                     reserved_at,valid_until,state,finished_at,stage,reason,handler_entered)
+                     reserved_at,valid_until,state,finished_at,stage,reason,handler_entered,atomic_rank0)
                 VALUES(:target,:due,:rank,:profile,:recipe,:route,:provider,:account,:model,:owner,
-                       :now,:until,:state,:finished,:stage,:reason,:entered)
+                       :now,:until,:state,:finished,:stage,:reason,:entered,:atomic_rank0)
             """
                 ),
                 p
@@ -352,11 +373,14 @@ class GenerationQueue(Queue):
                     state="skipped" if skip else "reserved",
                     finished=now if skip else None,
                     stage="pre_wire" if skip else None,
-                    reason="authority_unverified" if skip else None,
+                    reason=reason.value if skip else None,
+                    atomic_rank0=rank0_atomic,
                     entered=False if skip else None,
                 ),
             )
-            check(result.rowcount == 1 and await self._now(conn) < p["until"])
+            final = await self._now(conn)
+            check(result.rowcount == 1 and final < p["until"])
+            check(rank0_day is None or utc(final).date() == rank0_day)
         return True
 
     async def end_caption(
@@ -466,6 +490,23 @@ class GenerationQueue(Queue):
         return True
 
 
+async def close_expired_atomic_caption(conn, *, target, due, owner):
+    """Call only in separately admitted expiry transaction with its parent lock."""
+    return (
+        (
+            await conn.execute(
+                text(
+                    """
+        SELECT publication_f6.close_expired_atomic_caption(:target,:due,:owner)
+    """
+                ),
+                dict(target=target, due=due, owner=owner),
+            )
+        ).scalar_one()
+        is True
+    )
+
+
 class PreparationWorker:
     def __init__(
         self,
@@ -503,14 +544,18 @@ class PreparationWorker:
 
     async def _generate_caption(self, claim, recipe, context):
         chain = self.caption
-        deadline = chain.deadline(claim)
-        if utc(datetime.now(claim.due.tzinfo)) >= deadline:
+        now = datetime.now(UTC)
+        midnight = datetime.combine(
+            now.date() + timedelta(days=1), time.min, tzinfo=UTC
+        )
+        deadline = min(chain.deadline(claim), midnight)
+        if now >= deadline:
             return "prep_unresolved", None
-        check(await self.queue.reserve_generation(*(await context()), 0) is True)
         for choice in chain.choices:
             auth = None
             if choice.rank:
-                auth = await chain.authorize(choice.rank)
+                admission = await chain.admission(choice.rank)
+                auth = admission.authorization
                 if auth is None:
                     check(
                         await self.queue.begin_caption(
@@ -519,13 +564,18 @@ class PreparationWorker:
                             choice=choice,
                             deadline=deadline,
                             skip=True,
+                            reason=admission.reason,
                         )
                         is True
                     )
                     continue
             check(
                 await self.queue.begin_caption(
-                    *(await context()), chain=chain, choice=choice, deadline=deadline
+                    *(await context()),
+                    chain=chain,
+                    choice=choice,
+                    deadline=deadline,
+                    rank0_atomic=choice.rank == 0,
                 )
                 is True
             )

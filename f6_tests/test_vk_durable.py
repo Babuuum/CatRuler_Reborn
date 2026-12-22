@@ -305,7 +305,7 @@ class Fixture:
             body = {"response": {"post_id": 91}}
         return httpx.Response(200, json=body)
 
-    async def read(self, owner, post):
+    async def read(self, owner, post, invocation):
         async def lookup(request):
             self.reads.append((owner, post))
             await self.unlocked()
@@ -330,7 +330,7 @@ class Fixture:
             response = await client.get(f"https://observer.invalid/wall/{owner}/{post}")
         data = response.json()
         data["refs"] = tuple(PhotoRef(*pair) for pair in data["refs"])
-        return replace(Observation(**data), **self.proof)
+        return replace(Observation(**data, invocation=invocation), **self.proof)
 
     def worker(self):
         return VKWorker(

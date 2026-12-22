@@ -322,6 +322,14 @@ class Runtime:
     async def preparation_preflight(self):
         try:
             async with asyncio.timeout(5):
+                await self._prep_proof()
+                row = await self._status()
+                if row is not None and row == (
+                    "ready",
+                    self.spec.prepare_at,
+                    self.spec.deadline,
+                ):
+                    return "standby"
                 await self._check_prep_candidate()
             return "preflight_ok"
         except Exception:
@@ -355,6 +363,47 @@ class Runtime:
                 )
             ).one_or_none()
 
+    async def publication_proof(self):
+        try:
+            async with asyncio.timeout(5):
+                await self._preflight(enforce_window=False)
+                spec = self.spec
+                async with self.engine.begin() as conn:
+                    await conn.execute(text("SET TRANSACTION READ ONLY"))
+                    proven = (
+                        await conn.execute(
+                            text(
+                                """
+                        SELECT EXISTS (
+                            SELECT 1 FROM publication_f6.appointment a
+                            JOIN publication_f6.runtime_arm arm USING (target,due)
+                            JOIN publication_f6.target t ON t.name=a.target
+                            WHERE (a.target,a.due,a.prepare_at,a.deadline,a.epoch,a.wall_group_id)
+                              =(:target,:due,:prepare,:deadline,:epoch,:group)
+                              AND arm.plan_hash=:digest AND arm.enabled AND t.epoch=:epoch
+                              AND a.state='confirmed' AND a.post_id IS NOT NULL
+                              AND a.accepted_at IS NOT NULL AND a.dispatch_started
+                              AND EXISTS (SELECT 1 FROM publication_f6.event e
+                                          WHERE e.target=a.target AND e.due=a.due AND e.kind='confirmed'
+                                            AND e.at>=a.accepted_at)
+                        )
+                    """
+                            ),
+                            dict(
+                                target=spec.target,
+                                due=spec.due,
+                                prepare=spec.prepare_at,
+                                deadline=spec.deadline,
+                                epoch=spec.epoch,
+                                group=spec.group,
+                                digest=spec.plan_hash(),
+                            ),
+                        )
+                    ).scalar_one()
+                    return "confirmed" if proven is True else "not_admitted"
+        except Exception:
+            return "not_admitted"
+
     async def once(self):
         try:
             async with asyncio.timeout(125):
@@ -370,12 +419,11 @@ class Runtime:
         now = utc(self.clock())
         if now < spec.prepare_at:
             return "standby"
-        await self._preflight(enforce_window=now < spec.deadline)
+        if now >= spec.deadline:
+            return "closed"
+        await self._preflight()
         queue = GenerationQueue(self.engine)
         queue.exact_prep_due = spec.due
-        if now >= spec.deadline:
-            await queue.sweep(limit=1, slot=(spec.target, spec.due))
-            return "closed"
         status = await self._status()
         if now < spec.due and status is None:
             await queue.schedule(

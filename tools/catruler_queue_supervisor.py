@@ -6,6 +6,7 @@ import os
 import pwd
 import re
 import secrets
+import selectors
 import signal
 import socket
 import stat
@@ -17,8 +18,14 @@ from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
+from time import monotonic
 
 from app.publication_queue.caption_fallback import caption_role
+from app.publication_queue.child_protocol import (
+    _MAX_TOKEN_BYTES,
+    EXPIRY_OK,
+    decode_status,
+)
 from app.publication_queue.deployment_resolver import (
     _datetime,
     _object,
@@ -26,6 +33,7 @@ from app.publication_queue.deployment_resolver import (
     _photo_directory,
     read_protected_fd,
 )
+from app.publication_queue.expiry import ROLE as EXPIRY_ROLE
 from app.publication_queue.photo_broker import (
     binding as photo_binding,
 )
@@ -52,6 +60,8 @@ _ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "
 _TERMINAL = frozenset(
     {
         "confirmed",
+        "child_unresolved",
+        "interrupted",
         "closed",
         "no_catchup",
         "unknown",
@@ -259,6 +269,7 @@ def _role(ref, stack):
         and ref
         in {
             "queue-password",
+            "expiry-password",
             "app-password",
             "provider",
             "community-key",
@@ -523,7 +534,8 @@ def run_tick(spec, *, preflight=False):
             and "billing_evidence" in role_record
             and spec.prepare_at <= now < spec.due
         )
-        if billing:
+        before_due = not preflight and spec.prepare_at <= now < spec.due
+        if before_due:
             with ExitStack() as queue_only:
                 payload, fds = _provision(
                     spec, queue_only, now, preflight=True, role_record=role_record
@@ -534,7 +546,7 @@ def run_tick(spec, *, preflight=False):
             now = datetime.now(UTC)
             if not spec.prepare_at <= now < spec.due:
                 return "standby"
-            if not _claim_billing(spec):
+            if billing and not _claim_billing(spec):
                 return "billing_blocked"
         payload, fds = _provision(
             spec,
@@ -544,8 +556,45 @@ def run_tick(spec, *, preflight=False):
             role_record=role_record,
             billing_admitted=billing,
         )
-        return _run_child(
+        status = _run_child(
             spec, stack, payload, fds, "preflight" if preflight else "run-once"
+        )
+        if status != "confirmed" or preflight:
+            return status
+        with ExitStack() as queue_only:
+            payload, fds = _provision(
+                spec,
+                queue_only,
+                datetime.now(UTC),
+                preflight=True,
+                role_record=role_record,
+            )
+            proof = _run_child(spec, queue_only, payload, fds, "publication-proof")
+        return "confirmed" if proof == "confirmed" else "child_unresolved"
+
+
+def run_expired(spec):
+    with ExitStack() as stack:
+        # Only the current exact protected roster and DB-only login are used.
+        current = load_plan(open_fd(CONFIG / "plan.json", stack))
+        require(spec in (current.control, *current.run))
+        policy = read_json(CONFIG / "local.json", stack)
+        seal = read_json(CONFIG / "bundle.json", stack, 4_000_000)
+        check_local(spec, policy, seal)
+        config = _object(
+            read_json(CONFIG / "expiry.json", stack),
+            "host port database role password_fd marker",
+        )
+        require(
+            config["database"] == spec.database
+            and config["role"] == EXPIRY_ROLE
+            and config["marker"] == policy["queue_marker"]
+            and config["password_fd"] in (None, "expiry-password")
+        )
+        fd = _role(config["password_fd"], stack)
+        config["password_fd"] = fd
+        return _run_child(
+            spec, stack, config, () if fd is None else (fd,), "expiry-reconcile"
         )
 
 
@@ -603,10 +652,10 @@ def _run_child(spec, stack, payload, fds, mode):
         extra_groups=[],
         pass_fds=(spec_fd, provision_fd, *fds),
         start_new_session=True,
-        text=True,
+        text=False,
     ) as proc:
         if photo_parent is None:
-            return child_status(proc, preflight=(mode != "run-once"))
+            return child_status(proc, mode=mode)
         photo_child.close()
         server = threading.Thread(
             target=serve_photo,
@@ -621,7 +670,7 @@ def _run_child(spec, stack, payload, fds, mode):
         )
         server.start()
         try:
-            return child_status(proc)
+            return child_status(proc, mode=mode)
         finally:
             try:
                 photo_parent.shutdown(socket.SHUT_RDWR)
@@ -630,27 +679,48 @@ def _run_child(spec, stack, payload, fds, mode):
             server.join(timeout=2)
 
 
-def child_status(proc, *, preflight=False, stop=_STOP, budget=135):
-    for _ in range(budget):
-        if stop.is_set():
-            break
-        try:
-            output, _ = proc.communicate(timeout=1)
-            status = output.strip()
-            return (
-                status
-                if status in _SAFE or (preflight and status == "preflight_ok")
-                else "not_admitted"
-            )
-        except subprocess.TimeoutExpired:
-            continue
+def _stop_child(proc):
+    if proc.poll() is not None:
+        return
     proc.terminate()
     try:
         proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=3)
-    return "interrupted"
+
+
+def child_status(proc, *, mode="run-once", stop=_STOP, budget=135):
+    deadline = monotonic() + budget
+    output = bytearray()
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while not stop.is_set() and monotonic() < deadline:
+                if not selector.select(max(0, min(0.25, deadline - monotonic()))):
+                    continue
+                try:
+                    chunk = os.read(fd, _MAX_TOKEN_BYTES + 1 - len(output))
+                except BlockingIOError:
+                    continue
+                if chunk:
+                    output.extend(chunk)
+                    if len(output) > _MAX_TOKEN_BYTES:
+                        return "child_unresolved"
+                    continue
+                # EOF is not proof of normal exit. Require exact exit status
+                # after the single complete record and within total budget.
+                while not stop.is_set() and monotonic() < deadline:
+                    code = proc.poll()
+                    if code is not None:
+                        return decode_status(mode, output, code)
+                    stop.wait(max(0, min(0.05, deadline - monotonic())))
+                break
+        return "interrupted"
+    finally:
+        _stop_child(proc)
 
 
 def active(plan, now):
@@ -679,13 +749,15 @@ def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
         plan = load_plan(open_fd(CONFIG / "plan.json", stack))
         done = set()
         last = None
+        settled, cursor = set(), None
         if preflight:
             spec = (plan.run or (plan.control,))[0]
             status = run_tick(spec, preflight=True)
             print(status, flush=True)
             return int(status != "preflight_ok")
         while not _STOP.is_set():
-            spec = active(plan, clock())
+            at = clock()
+            spec = active(plan, at)
             if spec is not None and spec.occurrence not in done:
                 try:
                     status = run_tick(spec)
@@ -697,6 +769,34 @@ def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
                 if observation != last:
                     print(f"{spec.due.isoformat()} {status}", flush=True)
                     last = observation
+            elif spec is None:
+                expired = [
+                    row
+                    for row in (plan.control, *plan.run)
+                    if row.deadline <= at and row.occurrence not in settled
+                ]
+                if expired:
+                    keys = [(row.due, row.occurrence) for row in expired]
+                    follow = next(
+                        (
+                            i
+                            for i, key in enumerate(keys)
+                            if cursor is None or key > cursor
+                        ),
+                        0,
+                    )
+                    chosen = expired[follow]
+                    cursor = keys[follow]
+                    try:
+                        status = run_expired(chosen)
+                    except Exception:
+                        status = "expiry_unresolved"
+                    if status in EXPIRY_OK:
+                        settled.add(chosen.occurrence)
+                    observation = (chosen.occurrence, status)
+                    if observation != last:
+                        print(f"{chosen.due.isoformat()} {status}", flush=True)
+                        last = observation
             _STOP.wait(SLEEP)
 
 

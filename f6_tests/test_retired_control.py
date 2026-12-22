@@ -103,6 +103,26 @@ async def seed(f, cluster_config, *, future=False, legacy=False):
     )
 
 
+async def migrate_tail(f, *, after_quarantine=False):
+    """Advance the old-format synthetic fixture to the current installer."""
+    tail = (
+        "generation-quarantine.sql",
+        "caption-fallback.sql",
+        "caption-projection-v2.sql",
+        "caption-body-v3.sql",
+        "caption-admission-diagnostics.sql",
+        "queue-expiry-reconcile.sql",
+    )
+    before = (await f.sql("SELECT * FROM publication_f6.appointment")).all()
+    for migration in tail[1:] if after_quarantine else tail:
+        async with f.engine.connect() as conn:
+            raw = await conn.get_raw_connection()
+            await raw.driver_connection.execute(
+                Path("deploy/catruler-queue", migration).read_text()
+            )
+    assert (await f.sql("SELECT * FROM publication_f6.appointment")).all() == before
+
+
 async def cleanup(f, worker):
     await f.sql(f"DROP OWNED BY {worker}")
     await f.sql(f"DROP ROLE {worker}")
@@ -150,6 +170,8 @@ def test_real_rollover_and_exact_nine(cluster, case, tmp_path):  # noqa: F811
         receipt = tmp_path / f"billing-{spec.plan_hash()}.json"
         receipt.write_bytes(b"synthetic immutable local attempt receipt")
         try:
+            if case == "legacy":
+                await migrate_tail(f)
             if case == "missed":
                 await f.sql("UPDATE publication_f6.appointment SET state='missed'")
                 await f.sql(

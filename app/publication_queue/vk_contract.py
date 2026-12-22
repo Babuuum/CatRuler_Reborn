@@ -87,6 +87,7 @@ class Observation:
     visible: bool
     refs: tuple[PhotoRef, ...]
     caption: str = field(repr=False)
+    invocation: object = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

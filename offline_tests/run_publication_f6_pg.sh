@@ -63,7 +63,7 @@ import pytest
 
 minimum = {
     "f6_tests/test_vk_durable.py": 25,
-    "f6_tests/test_vk_adapter.py": 100,
+    "f6_tests/test_vk_adapter.py": 162,
     "tests/test_vk_upload_retry.py": 1,
     "offline_tests/test_vk_gallery_once.py": 1,
 }
@@ -71,15 +71,17 @@ if sys.argv[1] == "--gen-durable":
     minimum = {
         "f6_tests/test_generation_adapter.py": 18,
         "f6_tests/test_generation_pg.py": 10,
-        "f6_tests/test_caption_fallback.py": 30,
+        "f6_tests/test_caption_fallback.py": 40,
         "f6_tests/test_caption_projection_v2.py": 11,
         "f6_tests/test_caption_body_v3.py": 30,
     }
 if sys.argv[1] == "--runtime-durable":
     minimum = {
-        "f6_tests/test_runtime_queue.py": 36,
+        "f6_tests/test_runtime_queue.py": 37,
         "f6_tests/test_deployment_resolver.py": 34,
-        "f6_tests/test_queue_supervisor.py": 29,
+        "f6_tests/test_queue_supervisor.py": 34,
+        "f6_tests/test_expiry_reconcile.py": 14,
+        "f6_tests/test_expiry_caption_composite.py": 13,
         "f6_tests/test_cloudflare_billing_evidence.py": 38,
         "f6_tests/test_retired_control.py": 32,
         "f6_tests/test_generation_quarantine.py": 30,

@@ -346,3 +346,22 @@ historic attempts. Only this Cloudflare caption route advertises identity and
 accepts one bounded identity, gzip or zlib-wrapped deflate response stream; the
 image and legacy response paths retain their existing formats. A response
 read, framing, size or decoding failure cannot make an attempt accepted.
+
+After `caption-projection-v2.sql`, apply `caption-body-v3.sql`, then
+`caption-admission-diagnostics.sql`, then `queue-expiry-reconcile.sql`.
+As queue schema administrator, provision the dedicated local login
+`catruler_queue_expiry` with no memberships/NOINHERIT, then apply
+`queue-expiry-acl.sql`. Do not grant the expiry login access to base tables
+or any publishing roles. The two NOLOGIN owners separate expiry and the
+atomic caption closure; only the expiry definer can invoke the closure.
+Write root-owned mode-0600 `expiry.json` with the
+exact queue database host/port/database/marker, role `catruler_queue_expiry`,
+and `password_fd` set to the protected `expiry-password` role reference
+(or null only for explicitly configured local peer authentication). Run
+the protected plan installer again to seal an unchanged already-materialized
+roster before starting the supervisor. Expiry is a bounded DB-only tick
+when no active occurrence needs service. A missing appointment writes only
+an audit fact, not an appointment. An expired atomic caption with a mismatched
+owner, unexpired attempt proof, or otherwise unverifiable ledger stays
+untouched and deferred for operator review; it is not replayed. An unconfirmed transaction is read back
+once without a second write; operational credentials are never opened.

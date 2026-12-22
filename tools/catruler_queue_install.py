@@ -229,8 +229,6 @@ async def materialize(engine, admin, plan):
             require(len(existing) in (1, 10) and existing[0].state == "confirmed")
         else:
             require(len(existing) in (0, 1))
-        if len(existing) == len(expected):
-            return "already_materialized"
         remaining = init[len(existing) :]
         now = await Queue(engine)._now(conn)
         require(all(now < s.prepare_at for s, _ in remaining))
@@ -248,7 +246,43 @@ async def materialize(engine, admin, plan):
                 ),
                 dict(target=s.target, due=s.due, digest=s.plan_hash()),
             )
-    return "materialized"
+        # Backfill an already materialized exact roster after the additive migration.
+        for s, _ in init:
+            p = dict(
+                target=s.target,
+                due=s.due,
+                prepare=s.prepare_at,
+                deadline=s.deadline,
+                digest=s.plan_hash(),
+                epoch=s.epoch,
+                occurrence=s.occurrence,
+            )
+            await conn.execute(
+                text(
+                    """
+                INSERT INTO publication_f6.expiry_scope
+                    (target,due,prepare_at,deadline,plan_hash,epoch,occurrence)
+                VALUES (:target,:due,:prepare,:deadline,:digest,:epoch,:occurrence)
+                ON CONFLICT (target,due) DO NOTHING
+            """
+                ),
+                p,
+            )
+            row = (
+                await conn.execute(
+                    text(
+                        """
+                SELECT prepare_at,deadline,plan_hash,epoch,occurrence
+                  FROM publication_f6.expiry_scope WHERE (target,due)=(:target,:due)
+            """
+                    ),
+                    p,
+                )
+            ).one_or_none()
+            require(
+                row == (s.prepare_at, s.deadline, s.plan_hash(), s.epoch, s.occurrence)
+            )
+    return "materialized" if remaining else "already_materialized"
 
 
 def _exact_archive(retired, spec, reason):

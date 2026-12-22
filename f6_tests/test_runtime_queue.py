@@ -415,6 +415,11 @@ def test_real_cli_actual_routes(cluster, mode, monkeypatch):  # noqa: F811
                 "lost_handle": "upload_unknown",
             }[mode]
         )
+        before_proof = len(calls)
+        assert await runtime.publication_proof() == (
+            "confirmed" if mode == "happy" else "not_admitted"
+        )
+        assert len(calls) == before_proof
         assert calls.count("wall.post") == int(
             mode not in ("ack", "bad_roles", "lost_handle")
         )
@@ -578,24 +583,67 @@ def test_ranked_runtime_caption_response_v3(
                 value = gzip.compress(b'{"success":false,"errors":[{"code":3036.0}]}')
             if case in ("read", "close"):
                 fault = case
-            if case == "historical":
-                value = gzip.compress(b'{"success":true,"result":{}}')
             raw = Raw(value, fault=fault)
             return httpx.Response(status, headers=headers, stream=raw)
 
-        async def migrate(filename):
+        if case in ("migration", "historical"):
             from pathlib import Path
 
-            async with f.engine.connect() as conn:
-                connraw = await conn.get_raw_connection()
-                await connraw.driver_connection.execute(
-                    Path("deploy/catruler-queue", filename).read_text()
-                )
+            from sqlalchemy import text
 
-        if case in ("migration", "historical"):
-            await migrate("caption-projection-v2.sql")
-            if case == "migration":
-                await migrate("caption-body-v3.sql")
+            from f6_tests.test_expiry_caption_composite import seed_slot
+            from f6_tests.test_queue_supervisor import plans
+
+            schema = Path("app/publication_queue/schema.sql").read_text()
+            async with f.engine.begin() as conn:
+                await conn.execute(text("DROP SCHEMA publication_f6 CASCADE"))
+                raw = (await conn.get_raw_connection()).driver_connection
+                await raw.execute(schema.split("-- END CAPTION FALLBACK SCHEMA")[0])
+                await raw.execute(
+                    Path("deploy/catruler-queue/caption-projection-v2.sql").read_text()
+                )
+            await f.seed()
+            if case == "historical":
+                old = plans(datetime.now(UTC) - timedelta(days=1))[0].control
+                await seed_slot(f, old, v2=True)
+                await f.sql(
+                    """
+                    UPDATE publication_f6.caption_attempt SET state='unknown',reason='caption_shape',
+                       stage='response',finished_at=reserved_at+interval '1 second',
+                       handler_entered=true,http_status=200 WHERE due=:due
+                """,
+                    due=old.due,
+                )
+                original = (
+                    await f.sql(
+                        """
+                    SELECT to_jsonb(c) FROM publication_f6.caption_attempt c WHERE due=:due
+                """,
+                        due=old.due,
+                    )
+                ).scalar_one()
+            for filename in (
+                "caption-body-v3.sql",
+                "caption-admission-diagnostics.sql",
+                "queue-expiry-reconcile.sql",
+            ):
+                async with f.engine.connect() as conn:
+                    raw = (await conn.get_raw_connection()).driver_connection
+                    await raw.execute(
+                        Path("deploy/catruler-queue", filename).read_text()
+                    )
+            if case == "historical":
+                after = (
+                    await f.sql(
+                        """
+                    SELECT to_jsonb(c) FROM publication_f6.caption_attempt c WHERE due=:due
+                """,
+                        due=old.due,
+                    )
+                ).scalar_one()
+                assert after == original | {"atomic_rank0": False}
+                assert after["reason"] == "caption_shape" and not calls
+                return
 
         runtime = await provision(f, physical, seconds=100)
         provider = runtime.roles.provider.side_effect
@@ -619,19 +667,6 @@ def test_ranked_runtime_caption_response_v3(
         assert (
             await f.sql("SELECT count(*) FROM publication_f6.vk_intent")
         ).scalar_one() == 0
-        if case == "historical":
-            before = (
-                await f.sql(
-                    "SELECT * FROM publication_f6.caption_attempt ORDER BY rank"
-                )
-            ).all()
-            assert before[0].reason == "caption_shape"
-            await migrate("caption-body-v3.sql")
-            assert (
-                await f.sql(
-                    "SELECT * FROM publication_f6.caption_attempt ORDER BY rank"
-                )
-            ).all() == before
         if case == "gzip":
             assert result == "ready" and len(calls) == 5
             assert list(map(tuple, history)) == [
@@ -641,7 +676,6 @@ def test_ranked_runtime_caption_response_v3(
             assert result == "prep_unresolved" and len(calls) == 1
             reasons = {
                 "bad_gzip": "caption_decode",
-                "historical": "caption_shape",
                 "migration": "caption_decode",
                 "bad_quota": "caption_quota_unconfirmed",
                 "read": "caption_body_read",
@@ -664,5 +698,39 @@ def test_ranked_runtime_caption_response_v3(
         assert all(
             secret not in evidence for secret in (TOKEN, SENTINEL, PHOTO, WALL, READER)
         )
+
+    asyncio.run(scenario(cluster, check))
+
+
+def test_exact_ready_waits_db_only_without_resolving_any_role(cluster):  # noqa: F811
+    async def check(f):
+        calls = []
+
+        def physical(req):
+            calls.append(req)
+            return response(len(calls) - 1)
+
+        runtime = await provision(f, physical, seconds=60)
+        assert await runtime.once() == "ready" and len(calls) == 5
+        for role in (
+            runtime.roles.provider,
+            runtime.roles.photo,
+            runtime.roles.community,
+            runtime.roles.reader,
+        ):
+            role.reset_mock()
+        assert await runtime.preparation_preflight() == "standby"
+        assert await runtime.once() == "standby"
+        for role in (
+            runtime.roles.provider,
+            runtime.roles.photo,
+            runtime.roles.community,
+            runtime.roles.reader,
+        ):
+            role.assert_not_awaited()
+        assert len(calls) == 5
+        assert (
+            await f.sql("SELECT count(*) FROM publication_f6.vk_intent")
+        ).scalar_one() == 0
 
     asyncio.run(scenario(cluster, check))
