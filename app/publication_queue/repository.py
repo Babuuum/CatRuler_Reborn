@@ -67,26 +67,32 @@ class Queue:
     async def schedule(self, slots: tuple[Slot, ...]) -> int:
         if len(slots) > 336:
             raise ValueError("materialization bound exceeded")
-        added = 0
         async with self.engine.begin() as conn:
-            now = await self._now(conn)
-            for slot in slots:
-                p = slot.params()
-                if p["due"] < now:
-                    continue
-                new = await conn.execute(
-                    text(
-                        """
-                    INSERT INTO publication_f6.appointment(target,due,prepare_at,deadline,predecessor)
-                    VALUES (:target,:due,:prepare_at,:deadline,:predecessor)
-                    ON CONFLICT (target,due) DO NOTHING RETURNING due
+            return await self.schedule_locked(conn, slots)
+
+    async def schedule_locked(self, conn, slots: tuple[Slot, ...]) -> int:
+        """Materialize inside an existing administrator transaction."""
+        if len(slots) > 336:
+            raise ValueError("materialization bound exceeded")
+        added = 0
+        now = await self._now(conn)
+        for slot in slots:
+            p = slot.params()
+            if p["due"] < now:
+                continue
+            new = await conn.execute(
+                text(
                     """
-                    ),
-                    p,
-                )
-                if new.scalar_one_or_none() is not None:
-                    await self._event(conn, slot.target, slot.due, now, "scheduled")
-                    added += 1
+                INSERT INTO publication_f6.appointment(target,due,prepare_at,deadline,predecessor)
+                VALUES (:target,:due,:prepare_at,:deadline,:predecessor)
+                ON CONFLICT (target,due) DO NOTHING RETURNING due
+                """
+                ),
+                p,
+            )
+            if new.scalar_one_or_none() is not None:
+                await self._event(conn, slot.target, slot.due, now, "scheduled")
+                added += 1
         return added
 
     async def _gate(self, conn, e: Evidence, now: datetime):
@@ -97,12 +103,9 @@ class Queue:
         result = await conn.execute(
             text(
                 """
-            SELECT p.daily_prep_limit FROM publication_f6.target t JOIN publication_f6.free_policy p
-              ON p.account=t.free_account
-            WHERE t.name=:target AND t.epoch=:epoch AND t.wall_group_id=:group
-              AND t.armed AND t.legacy_stopped AND t.restore_verified
-              AND t.bridge_fixture=:bridge_fixture
-              AND t.free_account=:account AND t.free_model=:model FOR SHARE OF t,p
+            SELECT publication_f6.claim_policy_limit(
+                :target,:epoch,:group,:bridge_fixture,:account,:model
+            )
             """
             ),
             dict(

@@ -324,11 +324,12 @@ class Runtime:
         if now >= spec.deadline:
             await queue.sweep(limit=1, slot=(spec.target, spec.due))
             return "closed"
-        if now < spec.due:
+        status = await self._status()
+        if now < spec.due and status is None:
             await queue.schedule(
                 (Slot(spec.target, spec.due, spec.prepare_at, spec.deadline),)
             )
-        status = await self._status()
+            status = await self._status()
         if status is None:
             return "no_catchup"
         require(

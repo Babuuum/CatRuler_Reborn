@@ -80,6 +80,8 @@ def test_raw_photo_proof_expires_without_oauth_metadata(tmp_path):
     [
         "shared",
         "separate",
+        "protected_dotenv",
+        "preflight_no_roles",
         "no_reader",
         "anchor_denied",
         "anchor_unknown",
@@ -233,10 +235,15 @@ def test_literal_cli_pg_and_mock_wire(
             "valid_until": now + timedelta(minutes=2),
             "queue_db": db
             | ({"marker": "wrong-instance-marker"} if mode == "marker" else {}),
-            "app_db": db,
-            "community_key_fd": fd("community-key", key),
+            "app_db": db
+            | ({"password_fd": None} if mode == "preflight_no_roles" else {}),
+            "community_key_fd": (
+                None if mode == "preflight_no_roles" else fd("community-key", key)
+            ),
             "photo": {
-                "path": str(photos),
+                "path": str(
+                    photos / "not-present" if mode == "preflight_no_roles" else photos
+                ),
                 "uid": anchor.st_uid,
                 "dev": anchor.st_dev,
                 "ino": anchor.st_ino,
@@ -244,7 +251,21 @@ def test_literal_cli_pg_and_mock_wire(
             },
             "provider": {
                 "account": ACCOUNT,
-                "token_fd": fd("provider", TOKEN.encode()),
+                "token_fd": (
+                    None
+                    if mode == "preflight_no_roles"
+                    else fd(
+                        "provider",
+                        (
+                            (
+                                f"CLOUDFLARE_API_TOKEN=SYNTHETIC-projected-token\n"
+                                f"CLOUDFLARE_ACCOUNT_ID={ACCOUNT}\n"
+                            ).encode()
+                            if mode == "protected_dotenv"
+                            else TOKEN.encode()
+                        ),
+                    )
+                ),
                 "direct_workers_ai": True,
                 "hard_free_cap": 10000,
                 "plan_change_controlled": True,
@@ -262,6 +283,8 @@ def test_literal_cli_pg_and_mock_wire(
                 ),
             },
         }
+        if mode == "protected_dotenv":
+            config["provider"]["protected_dotenv"] = True
         args = [
             "--spec-fd",
             str(fd("spec", encode(vars(spec)))),
@@ -395,6 +418,9 @@ def test_literal_cli_pg_and_mock_wire(
                 assert calls == []
                 return
             assert preflight == "preflight_ok"
+            if mode == "preflight_no_roles":
+                assert calls == []
+                return
             if mode == "race":
                 results = await asyncio.gather(
                     execute(parse(["run-once", *args])),

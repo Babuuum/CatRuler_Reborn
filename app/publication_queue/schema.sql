@@ -309,3 +309,20 @@ CREATE TABLE publication_f6.runtime_arm (
     PRIMARY KEY (target,due)
 );
 REVOKE ALL ON publication_f6.runtime_arm FROM PUBLIC;
+
+-- Separate the claim's row lock from permission to write its authority.
+CREATE FUNCTION publication_f6.claim_policy_limit(
+    wanted_target text,wanted_epoch integer,wanted_group bigint,is_fixture boolean,
+    wanted_account text,wanted_model text
+) RETURNS integer
+LANGUAGE sql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT p.daily_prep_limit
+    FROM publication_f6.target t JOIN publication_f6.free_policy p ON p.account=t.free_account
+    WHERE t.name=wanted_target AND t.epoch=wanted_epoch AND t.wall_group_id=wanted_group
+      AND t.armed AND t.legacy_stopped AND t.restore_verified AND t.bridge_fixture=is_fixture
+      AND t.free_account=wanted_account AND t.free_model=wanted_model FOR SHARE OF t,p
+$$;
+REVOKE ALL ON FUNCTION publication_f6.claim_policy_limit(text,integer,bigint,boolean,text,text)
+    FROM PUBLIC;

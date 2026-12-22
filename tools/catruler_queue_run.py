@@ -25,7 +25,11 @@ def _pairs(pairs):
 
 def read_spec(fd):
     raw = read_protected_fd(fd, _MAX_SPEC)
-    fields = json.loads(raw, object_pairs_hook=_pairs)
+    return parse_spec(json.loads(raw, object_pairs_hook=_pairs))
+
+
+def parse_spec(fields):
+    fields = dict(fields)
     if set(fields) != set(RuntimeSpec.__dataclass_fields__):
         raise ValueError("incomplete spec")
     for field in ("owner", "channel", "occurrence"):
@@ -56,7 +60,9 @@ async def execute(args):
         ):
             return "not_admitted"
         async with asyncio.timeout(5):
-            runtime = await resolve_runtime(spec, args.provision_fd)
+            runtime = await resolve_runtime(
+                spec, args.provision_fd, preflight=args.mode == "preflight"
+            )
         if type(runtime) is not Runtime or runtime.spec != spec:
             return "not_admitted"
         if args.mode == "preflight":

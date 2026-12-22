@@ -1,0 +1,527 @@
+"""Fixed foreground CatRuler supervisor; the publication child is unprivileged."""
+
+import fcntl
+import json
+import os
+import pwd
+import re
+import signal
+import socket
+import stat
+import subprocess
+import tempfile
+import threading
+from contextlib import ExitStack
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path, PurePosixPath
+
+from app.publication_queue.deployment_resolver import (
+    _datetime,
+    _object,
+    _pairs,
+    read_protected_fd,
+)
+from app.publication_queue.runtime import require
+from tools.catruler_queue_install import load_plan
+
+CONFIG = Path("/etc/catruler-queue")
+BUNDLE = Path("/opt/catruler-queue/release")
+STATE = Path("/run/catruler-queue")
+PYTHON = BUNDLE / "venv/bin/python"
+USER = "catruler-queue"
+SYSTEMD_PROVIDER = Path("/run/credentials/catruler-queue.service/cloudflare-existing")
+APPROVED_PROVIDER_ENV = Path(
+    "/home/babuuum/.local/share/catruler-pilot-private-v1-generation/cloudflare.env"
+)
+SLEEP = 5
+_STOP = threading.Event()
+_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+_TERMINAL = frozenset(
+    {
+        "confirmed",
+        "closed",
+        "no_catchup",
+        "unknown",
+        "upload_unknown",
+        "save_intent_unresolved",
+        "temp_observed/save_unconfirmed",
+        "prep_unresolved",
+        "free_cap_exhausted",
+        "accepted_unverified",
+        "no_known_receipt",
+        "rejected",
+        "prep_failed",
+        "stale",
+        "blocked",
+    }
+)
+_SAFE = _TERMINAL | {
+    "not_admitted",
+    "standby",
+    "ready",
+    "idle",
+    "prepared",
+    "busy",
+    "predecessor_unverified",
+}
+
+
+def protected_path(path):
+    for parent in path.parents:
+        info = parent.lstat()
+        require(
+            stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+        )
+    return path
+
+
+def open_fd(path, stack):
+    fd = os.open(
+        protected_path(path), os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    )
+    stack.callback(os.close, fd)
+    return fd
+
+
+def read_json(path, stack, maximum=16384):
+    return json.loads(
+        read_protected_fd(open_fd(path, stack), maximum), object_pairs_hook=_pairs
+    )
+
+
+def bundle_identity(spec, seal):
+    _object(seal, "source image files")
+    require((spec.source, spec.image) == (seal["source"], seal["image"]))
+    files = seal["files"]
+    require(type(files) in (dict,) and 3 <= len(files) <= 20000)
+    require(
+        {
+            "tools/catruler_queue_supervisor.py",
+            "tools/catruler_queue_run.py",
+            "app/publication_queue/deployment_resolver.py",
+        }
+        <= files.keys()
+    )
+    # Detect unlisted imports of project modules (venv supplied as an immutable
+    # trusted package dependency, never local/user site packages).
+    tracked = {
+        p.relative_to(BUNDLE).as_posix()
+        for root in ("app", "tools")
+        for p in (BUNDLE / root).rglob("*.py")
+    }
+    require(tracked <= files.keys())
+    for name, digest in files.items():
+        relative = PurePosixPath(name)
+        require(
+            not relative.is_absolute()
+            and ".." not in relative.parts
+            and str(relative) == name
+            and re.fullmatch(r"[a-f0-9]{64}", digest)
+        )
+        path = protected_path(BUNDLE / relative)
+        info = path.lstat()
+        require(
+            stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+        )
+        with path.open("rb") as stream:
+            from hashlib import file_digest
+
+            require(file_digest(stream, sha256).hexdigest() == digest)
+
+
+def check_output(argv):
+    return subprocess.check_output(
+        argv,
+        env=_ENV,
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=3,
+        text=True,
+    )
+
+
+def check_local(spec, policy, seal):
+    _object(
+        policy,
+        "legacy_units legacy_containers legacy_user legacy_user_units "
+        "restore_generation queue_marker",
+    )
+    require(socket.gethostname() == spec.host)
+    require(
+        type(policy["restore_generation"]) in (int,)
+        and policy["restore_generation"] >= spec.restore_floor
+    )
+    bundle_identity(spec, seal)
+    require(
+        check_output(
+            ["/usr/bin/timedatectl", "show", "-p", "NTPSynchronized", "--value"]
+        ).strip()
+        == "yes"
+    )
+    units, containers = policy["legacy_units"], policy["legacy_containers"]
+    require(
+        type(units) in (list,)
+        and type(containers) in (list,)
+        and 1 <= len(units) <= 24
+        and 1 <= len(containers) <= 24
+    )
+    require(len(set(units)) == len(units) and len(set(containers)) == len(containers))
+    user = policy["legacy_user"]
+    user_units = policy["legacy_user_units"]
+    require(
+        type(user) in (str,)
+        and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user)
+        and user not in ("root", USER)
+        and type(user_units) in (list,)
+        and len(user_units) <= 24
+        and len(set(user_units)) == len(user_units)
+    )
+    user_systemctl = ["/usr/bin/systemctl", "--user", f"--machine={user}@.host"]
+    census = check_output(
+        [
+            *user_systemctl,
+            "list-unit-files",
+            "--no-legend",
+            "--no-pager",
+            "catruler*.service",
+            "catruler*.timer",
+        ]
+    )
+    require(
+        {line.split()[0] for line in census.splitlines() if line.strip()}
+        <= set(user_units)
+    )
+    loaded = check_output(
+        [
+            *user_systemctl,
+            "list-units",
+            "--all",
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+            "catruler*.service",
+            "catruler*.timer",
+        ]
+    )
+    require(
+        {line.split()[0] for line in loaded.splitlines() if line.strip()}
+        <= set(user_units)
+    )
+    for systemctl, unit in [
+        *((["/usr/bin/systemctl"], u) for u in units),
+        *((user_systemctl, u) for u in user_units),
+    ]:
+        require(
+            re.fullmatch(r"[A-Za-z0-9_.@-]+\.(?:service|timer)", unit)
+            and unit != "catruler-queue.service"
+        )
+        result = check_output(
+            [
+                *systemctl,
+                "show",
+                "-p",
+                "LoadState",
+                "-p",
+                "ActiveState",
+                "-p",
+                "UnitFileState",
+                "--",
+                unit,
+            ]
+        )
+        require(
+            dict(line.split("=", 1) for line in result.splitlines())
+            == {
+                "LoadState": "masked",
+                "ActiveState": "inactive",
+                "UnitFileState": "masked",
+            }
+        )
+    for container in containers:
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]+", container))
+        # Inspect only state/restart policy, never Env, arguments or full inspect.
+        result = check_output(
+            [
+                "/usr/bin/docker",
+                "inspect",
+                "--type=container",
+                "-f",
+                "{{.State.Status}} {{.HostConfig.RestartPolicy.Name}}",
+                "--",
+                container,
+            ]
+        ).strip()
+        require(result in ("exited no", "created no"))
+
+
+def _role(ref, stack):
+    if ref is None:
+        return None
+    require(
+        type(ref) in (str,)
+        and ref
+        in {"queue-password", "app-password", "provider", "community-key", "reader"}
+    )
+    fd = open_fd(CONFIG / "roles" / ref, stack)
+    # The resolver checks permissions privately at the boundary before use.
+    return fd
+
+
+def _provision(spec, stack, now, *, preflight=False):
+    policy = read_json(CONFIG / "local.json", stack)
+    seal = read_json(CONFIG / "bundle.json", stack, 4_000_000)
+    check_local(spec, policy, seal)
+    record = read_json(CONFIG / "roles.json", stack)
+    _object(record, "queue_db app_db photo provider community_key_fd reader")
+    require(record["queue_db"]["marker"] == policy["queue_marker"])
+    require(record["community_key_fd"] == "community-key")
+    source = record["provider"]
+    if source != "provider":
+        _object(source, "source dev ino")
+        require(
+            source["source"] == "existing-cloudflare-env"
+            and all(type(source[x]) in (int,) and source[x] > 0 for x in ("dev", "ino"))
+        )
+    allowed_refs = (
+        ("queue_db", "password_fd", "queue-password"),
+        ("app_db", "password_fd", "app-password"),
+        ("reader", "token_fd", "reader"),
+    )
+    fds = set()
+    for block, field, expected in allowed_refs:
+        ref = record[block][field]
+        require(ref in (None, expected))
+        fd = None if preflight and block != "queue_db" else _role(ref, stack)
+        record[block][field] = fd
+        if fd is not None:
+            fds.add(fd)
+
+    if preflight:
+        # Deliberately dormant provider shape, not an attestation of Free.
+        until = now + timedelta(minutes=5)
+        record["provider"] = dict(
+            account=spec.generation_account,
+            token_fd=None,
+            direct_workers_ai=False,
+            hard_free_cap=None,
+            plan_change_controlled=False,
+            allow_unknown_headroom=False,
+            known_exhausted=None,
+            verified_at=now.isoformat(),
+            valid_until=until.isoformat(),
+        )
+        record["community_key_fd"] = None
+    else:
+        evidence = read_json(CONFIG / "free.json", stack)
+        _object(
+            evidence,
+            "account direct_workers_ai hard_free_cap plan_change_controlled "
+            "allow_unknown_headroom known_exhausted verified_at valid_until",
+        )
+        observed, until = map(
+            _datetime, (evidence["verified_at"], evidence["valid_until"])
+        )
+        require(
+            observed <= now < until <= observed + timedelta(minutes=5)
+            and evidence["account"] == spec.generation_account
+            and evidence["direct_workers_ai"] is True
+            and type(evidence["hard_free_cap"]) in (int,)
+            and evidence["hard_free_cap"] == 10000
+            and evidence["plan_change_controlled"] is True
+            and evidence["allow_unknown_headroom"] is True
+            and (
+                evidence["known_exhausted"] is None
+                or evidence["known_exhausted"] is False
+            )
+        )
+        if source == "provider":
+            provider_fd = _role("provider", stack)
+            record["provider"] = dict(evidence, token_fd=provider_fd)
+        else:
+            try:
+                # PID 1 projects only this already-approved file before sandboxing.
+                provider_fd = open_fd(SYSTEMD_PROVIDER, stack)
+            except FileNotFoundError:
+                provider_fd = _known_provider_env(source, stack)
+            record["provider"] = dict(
+                evidence, token_fd=provider_fd, protected_dotenv=True
+            )
+        record["community_key_fd"] = _role("community-key", stack)
+        fds.update((provider_fd, record["community_key_fd"]))
+    return (
+        dict(
+            record,
+            plan_hash=spec.plan_hash(),
+            source=spec.source,
+            image=spec.image,
+            host=spec.host,
+            restore_generation=policy["restore_generation"],
+            old_publisher_disabled=True,
+            exclusive_authority=True,
+            verified_at=now.isoformat(),
+            valid_until=min(until, now + timedelta(minutes=5)).isoformat(),
+        ),
+        fds,
+    )
+
+
+def _known_provider_env(source, stack):
+    """Fixed authorized path; user-owned ancestors are not authority."""
+    flags = os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    path = APPROVED_PROVIDER_ENV
+    directory = os.open("/", flags)
+    stack.callback(os.close, directory)
+    for part in path.parent.parts[1:]:
+        directory = os.open(part, flags, dir_fd=directory)
+        stack.callback(os.close, directory)
+    info = os.fstat(directory)
+    require(
+        info.st_uid == 0
+        and info.st_mode == (stat.S_IFDIR | 0o700)
+        and all(type(source[x]) in (int,) and source[x] > 0 for x in ("dev", "ino"))
+        and (info.st_dev, info.st_ino) == (source["dev"], source["ino"])
+    )
+    fd = os.open(
+        path.name,
+        os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+        dir_fd=directory,
+    )
+    stack.callback(os.close, fd)
+    return fd
+
+
+def _descriptor(data, stack):
+    directory = stack.enter_context(tempfile.TemporaryDirectory(dir=STATE))
+    path = Path(directory) / "record"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
+    with os.fdopen(os.open(path, flags, 0o600), "w", encoding="utf-8") as file:
+        json.dump(data, file, default=str)
+    return open_fd(path, stack)
+
+
+def run_tick(spec, *, preflight=False):
+    with ExitStack() as stack:
+        payload, fds = _provision(spec, stack, datetime.now(UTC), preflight=preflight)
+        spec_fd = _descriptor(vars(spec), stack)
+        provision_fd = _descriptor(payload, stack)
+        role = pwd.getpwnam(USER)
+        require(role.pw_uid != 0 and role.pw_gid != 0)
+        argv = [
+            str(PYTHON),
+            "-s",
+            "-B",
+            "-m",
+            "tools.catruler_queue_run",
+            "preflight" if preflight else "run-once",
+            "--spec-fd",
+            str(spec_fd),
+            "--provision-fd",
+            str(provision_fd),
+        ]
+        with subprocess.Popen(
+            argv,
+            cwd=BUNDLE,
+            env=_ENV,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            user=role.pw_uid,
+            group=role.pw_gid,
+            extra_groups=[],
+            pass_fds=(spec_fd, provision_fd, *fds),
+            start_new_session=True,
+            text=True,
+        ) as proc:
+            return child_status(proc, preflight=preflight)
+
+
+def child_status(proc, *, preflight=False, stop=_STOP, budget=135):
+    for _ in range(budget):
+        if stop.is_set():
+            break
+        try:
+            output, _ = proc.communicate(timeout=1)
+            status = output.strip()
+            return (
+                status
+                if status in _SAFE or (preflight and status == "preflight_ok")
+                else "not_admitted"
+            )
+        except subprocess.TimeoutExpired:
+            continue
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+    return "interrupted"
+
+
+def active(plan, now):
+    for spec in plan.run or (plan.control,):
+        if spec.prepare_at <= now < spec.deadline:
+            return spec
+    return None
+
+
+def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
+    # Held for process lifetime, not reacquired for a child or from an assertion.
+    with ExitStack() as stack:
+        lock = os.open(
+            protected_path(STATE / "supervisor.lock"),
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+        )
+        stack.callback(os.close, lock)
+        info = os.fstat(lock)
+        require(
+            info.st_mode == (stat.S_IFREG | 0o600)
+            and info.st_uid == 0
+            and info.st_nlink == 1
+        )
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        plan = load_plan(open_fd(CONFIG / "plan.json", stack))
+        done = set()
+        last = None
+        if preflight:
+            spec = (plan.run or (plan.control,))[0]
+            status = run_tick(spec, preflight=True)
+            print(status, flush=True)
+            return int(status != "preflight_ok")
+        while not _STOP.is_set():
+            spec = active(plan, clock())
+            if spec is not None and spec.occurrence not in done:
+                try:
+                    status = run_tick(spec)
+                except Exception:
+                    status = "not_admitted"
+                if status in _TERMINAL:
+                    done.add(spec.occurrence)
+                observation = (spec.occurrence, status)
+                if observation != last:
+                    print(f"{spec.due.isoformat()} {status}", flush=True)
+                    last = observation
+            _STOP.wait(SLEEP)
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preflight", action="store_true")
+    args = parser.parse_args()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: _STOP.set())
+    try:
+        require(os.geteuid() == 0)
+        return serve(preflight=args.preflight) or 0
+    except Exception:
+        print("supervisor_not_admitted", flush=True)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

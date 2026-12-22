@@ -79,6 +79,23 @@ def _secret(fd):
     return raw.decode("ascii")
 
 
+def _provider_token(data, account):
+    fields = _pairs(
+        [
+            tuple(line.split("=", 1))
+            for line in data.decode("ascii").splitlines()
+            if line and not line.startswith("#")
+        ]
+    )
+    _object(fields, "CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID")
+    token = fields["CLOUDFLARE_API_TOKEN"]
+    require(
+        fields["CLOUDFLARE_ACCOUNT_ID"] == account
+        and re.fullmatch(r"[A-Za-z0-9_-]{16,256}", token)
+    )
+    return token
+
+
 def _object(raw, names):
     require(type(raw) in (dict,) and set(raw) == set(names.split()))
     return raw
@@ -90,7 +107,7 @@ def _datetime(value):
     return dt
 
 
-def _db(raw):
+def _db(raw, *, password_required=True):
     config = _object(raw, "host port database role password_fd marker")
     host = config["host"]
     require(type(host) in (str,) and (host == "127.0.0.1" or _absolute(host)))
@@ -100,7 +117,7 @@ def _db(raw):
     require(re.fullmatch(r"[a-zA-Z0-9_-]{16,128}", config["marker"]))
     fd = config["password_fd"]
     require(fd is None or type(fd) in (int,) and fd >= 3)
-    require(host != "127.0.0.1" or fd is not None)
+    require(not password_required or host != "127.0.0.1" or fd is not None)
     return config
 
 
@@ -201,7 +218,7 @@ def _identity(spec, provision, now):
     return expires
 
 
-async def resolve_runtime(spec, provisioning_fd):
+async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
     """Only trusted explicit local provisioning. DB preflight is read-only."""
     require(spec.valid() and spec.entry_source == RESOLVER)
     raw = json.loads(
@@ -212,14 +229,20 @@ async def resolve_runtime(spec, provisioning_fd):
         "plan_hash source image host restore_generation old_publisher_disabled exclusive_authority verified_at valid_until queue_db app_db photo provider community_key_fd reader",
     )
     _identity(spec, provision, datetime.now(UTC))
-    queue_db, app_db = _db(provision["queue_db"]), _db(provision["app_db"])
+    queue_db = _db(provision["queue_db"])
+    app_db = _db(provision["app_db"], password_required=not preflight)
     require((queue_db["database"], queue_db["role"]) == (spec.database, spec.db_role))
     photo = _object(provision["photo"], "path uid dev ino initial")
     require(photo["initial"] is True)
-    provider = _object(
-        provision["provider"],
-        "account token_fd direct_workers_ai hard_free_cap plan_change_controlled allow_unknown_headroom known_exhausted verified_at valid_until",
+    provider_fields = (
+        "account token_fd direct_workers_ai hard_free_cap plan_change_controlled "
+        "allow_unknown_headroom known_exhausted verified_at valid_until"
     )
+    raw_provider = provision["provider"]
+    if isinstance(raw_provider, dict) and "protected_dotenv" in raw_provider:
+        provider_fields += " protected_dotenv"
+        require(raw_provider["protected_dotenv"] is True)
+    provider = _object(raw_provider, provider_fields)
     reader = _object(provision["reader"], "group anchor source token_fd")
     require(
         type(reader["group"]) in (int,)
@@ -305,10 +328,16 @@ async def resolve_runtime(spec, provisioning_fd):
         )
 
     async def provider_role():
+        require(not preflight)
         await authority()
         policy = DailyWorkersFreePolicy(spec.generation_account, billing)
         require((await policy.evidence()).allowed)
-        key = _secret(provider["token_fd"])
+        fd = provider["token_fd"]
+        key = (
+            _provider_token(read_protected_fd(fd, 4096), spec.generation_account)
+            if provider.get("protected_dotenv")
+            else _secret(fd)
+        )
         settings = SimpleNamespace(
             CLOUDFLARE_API_TOKEN=key,
             CLOUDFLARE_ACCOUNT_ID=spec.generation_account,
@@ -319,6 +348,7 @@ async def resolve_runtime(spec, provisioning_fd):
         return ProviderRole(RESOLVER, settings, policy, authority)
 
     async def community():
+        require(not preflight)
         await fresh()
         return await ScopedCommunity(
             sessions,
@@ -333,6 +363,7 @@ async def resolve_runtime(spec, provisioning_fd):
 
     async def photo_role():
         nonlocal tracker
+        require(not preflight)
         await fresh()
         if tracker is None:
             scope = Scope(
@@ -348,6 +379,7 @@ async def resolve_runtime(spec, provisioning_fd):
         )
 
     async def read_role():
+        require(not preflight)
         await fresh()
         wall = (await community()).secret if reader["token_fd"] is None else None
         token = wall if wall is not None else _secret(reader["token_fd"])
