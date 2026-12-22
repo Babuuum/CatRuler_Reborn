@@ -212,7 +212,14 @@ class ProviderRegistry:
                 form["seed"] = (None, str(seed))
             kwargs = {"files": form}
         elif route.modality == "text":
-            kwargs = {"json": {"messages": [{"role": "user", "content": prompt}]}}
+            text_payload = {"messages": [{"role": "user", "content": prompt}]}
+            if route.key == "cf_glm_flash":
+                # This fixed route generates short captions, not reasoning traces.
+                text_payload.update(
+                    chat_template_kwargs={"enable_thinking": False},
+                    max_completion_tokens=160,
+                )
+            kwargs = {"json": text_payload}
         else:
             payload = {"prompt": prompt}
             if seed is not None:

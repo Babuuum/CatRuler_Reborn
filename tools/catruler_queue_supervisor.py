@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 
+from app.publication_queue.caption_fallback import caption_role
 from app.publication_queue.deployment_resolver import (
     _datetime,
     _object,
@@ -263,6 +264,8 @@ def _role(ref, stack):
             "community-key",
             "reader",
             "billing-read",
+            "caption-gigachat",
+            "caption-openrouter",
         }
     )
     fd = open_fd(CONFIG / "roles" / ref, stack)
@@ -282,8 +285,17 @@ def _provision(
         else deepcopy(role_record)
     )
     live_billing = isinstance(record, dict) and "billing_evidence" in record
+    fallback = type(record) in (dict,) and "caption_fallback" in record
     fields = "queue_db app_db photo provider community_key_fd reader"
-    _object(record, fields + (" billing_evidence" if live_billing else ""))
+    _object(
+        record,
+        fields
+        + (" billing_evidence" if live_billing else "")
+        + (" caption_fallback" if fallback else ""),
+    )
+    if fallback:
+        require(live_billing)
+        alternatives = _object(record["caption_fallback"], "gigachat openrouter")
     if live_billing:
         settings = _object(
             record.pop("billing_evidence"), "mode account plan_change_controlled"
@@ -390,6 +402,20 @@ def _provision(
             )
         record["community_key_fd"] = _role("community-key", stack)
         fds.update((provider_fd, record["community_key_fd"]))
+    if fallback:
+        scoped = {"gigachat": None, "openrouter": None}
+        if billing_admitted and not preflight:
+            for rank, name in enumerate(scoped, 1):
+                raw = alternatives[name]
+                role = caption_role(raw, lambda: None)
+                if role is not None and role.usable(rank, now):
+                    try:
+                        fd = _role("caption-" + name, stack)
+                    except OSError:
+                        continue
+                    fds.add(fd)
+                    scoped[name] = dict(raw, token_fd=fd)
+        record["caption_fallback"] = scoped
     return (
         dict(
             record,

@@ -191,6 +191,8 @@ class _ObservedGenerationTransport(httpx.AsyncBaseTransport):
         self._observation, self._inner = observation, None
 
     async def handle_async_request(self, request):
+        if self._observation.handler_entered:
+            raise ProviderError("Duplicate generation handler denied")
         if self._before_wire is not None:
             await self._before_wire()
         if self._inner is None:
@@ -279,7 +281,7 @@ class DailyGeneration:
             ):
                 raise ProviderError("Direct Workers Free route denied")
 
-    async def generate(self, recipe, ordinal, admit):
+    async def generate(self, recipe, ordinal, admit, *, wire_guard=None):
         if self._busy:
             raise ProviderError("Concurrent generation instance use denied")
         self._busy = True
@@ -291,13 +293,20 @@ class DailyGeneration:
             kind, route, _, seed = recipe.item(ordinal)
             if await admit() is not True:
                 raise ProviderError("Generation dispatch not confirmed")
+
+            async def before_wire():
+                if self._before_wire is not None:
+                    await self._before_wire()
+                if wire_guard is not None:
+                    await wire_guard()
+
             # Constructor and both HTTP client layers are downstream of commit ACK.
             generator = PostGenerator(
                 self._settings,
                 text_model=DAILY_PAIR["text"],
                 image_model=DAILY_PAIR["image"],
                 foundation_transport_factory=lambda: _ObservedGenerationTransport(
-                    self._transport_factory, self._before_wire, observation
+                    self._transport_factory, before_wire, observation
                 ),
             )
             generator._bind_daily_workers_free(self.policy)

@@ -12,8 +12,14 @@ from app.core.services.generation.quota_denial import (
 )
 from app.services.catruler_workers_free import DAILY_PAIR
 
+from .caption_fallback import RANK_BUDGET_SECONDS
 from .domain import Material, digest, utc
-from .generation_adapter import Recipe, image_fingerprint, item_bytes
+from .generation_adapter import (
+    GenerationObservation,
+    Recipe,
+    image_fingerprint,
+    item_bytes,
+)
 from .repository import _MATCH, _PREDECESSOR, Queue
 
 
@@ -227,6 +233,180 @@ class GenerationQueue(Queue):
             )
             check(changed.rowcount == 1 and await self._now(conn) < until)
 
+    async def _caption_context(
+        self,
+        conn,
+        claim,
+        evidence,
+        recipe,
+        authority,
+        chain,
+        choice,
+        deadline,
+        *,
+        finish,
+    ):
+        p, now, until = await self._bound_generation(
+            conn, claim, evidence, recipe, authority
+        )
+        until = min(until, deadline)
+        check(now < until and chain.choices[choice.rank] == choice)
+        items = await self._rows(conn, p, recipe)
+        check(
+            [r.status for r in items]
+            == ["reserved", "planned", "planned", "planned", "planned"]
+        )
+        exact = (
+            p
+            | dict(
+                profile=chain.profile_hash, recipe=recipe.fingerprint(0), until=until
+            )
+            | choice.params()
+        )
+        before_vk = (
+            await conn.execute(
+                text(
+                    """
+            SELECT 1 FROM publication_f6.appointment a
+            WHERE (a.target,a.due)=(:target,:due)
+              AND NOT a.dispatch_started AND a.bridge_refs IS NULL
+              AND a.post_id IS NULL AND a.accepted_at IS NULL
+              AND a.caption IS NULL AND a.frames IS NULL AND a.frame_hashes IS NULL
+              AND NOT EXISTS (SELECT 1 FROM publication_f6.vk_run x WHERE (x.target,x.due)=(a.target,a.due))
+              AND NOT EXISTS (SELECT 1 FROM publication_f6.vk_item x WHERE (x.target,x.due)=(a.target,a.due))
+              AND NOT EXISTS (SELECT 1 FROM publication_f6.vk_intent x WHERE (x.target,x.due)=(a.target,a.due))
+              AND NOT EXISTS (
+                  SELECT 1 FROM publication_f6.event e
+                  WHERE (e.target,e.due)=(a.target,a.due)
+                    AND e.kind NOT IN ('scheduled','preparing','prepare_started')
+              )
+        """
+                ),
+                p,
+            )
+        ).scalar_one_or_none()
+        check(before_vk == 1)
+        existing = (
+            await conn.execute(
+                text(
+                    """
+            SELECT rank,profile_hash,recipe_hash,route,provider,account_ref,model,state,owner
+            FROM publication_f6.caption_attempt WHERE target=:target AND due=:due
+            ORDER BY rank FOR UPDATE
+        """
+                ),
+                p,
+            )
+        ).all()
+        check(len(existing) == choice.rank + int(finish))
+        for index, row in enumerate(existing):
+            r = chain.choices[index]
+            check(
+                tuple(row[:7])
+                == (
+                    index,
+                    chain.profile_hash,
+                    recipe.fingerprint(0),
+                    r.route,
+                    r.provider,
+                    r.account_ref,
+                    r.model,
+                )
+                and row.owner == claim.owner
+            )
+            check(
+                row.state in ("skipped", "unknown")
+                if index < choice.rank
+                else row.state == "reserved"
+            )
+        return exact, now
+
+    async def begin_caption(self, *context, chain, choice, deadline, skip=False):
+        async with self.engine.begin() as conn:
+            p, now = await self._caption_context(
+                conn, *context, chain, choice, deadline, finish=False
+            )
+            result = await conn.execute(
+                text(
+                    """
+                INSERT INTO publication_f6.caption_attempt
+                    (target,due,rank,profile_hash,recipe_hash,route,provider,account_ref,model,owner,
+                     reserved_at,valid_until,state,finished_at,stage,reason,handler_entered)
+                VALUES(:target,:due,:rank,:profile,:recipe,:route,:provider,:account,:model,:owner,
+                       :now,:until,:state,:finished,:stage,:reason,:entered)
+            """
+                ),
+                p
+                | dict(
+                    now=now,
+                    state="skipped" if skip else "reserved",
+                    finished=now if skip else None,
+                    stage="pre_wire" if skip else None,
+                    reason="authority_unverified" if skip else None,
+                    entered=False if skip else None,
+                ),
+            )
+            check(result.rowcount == 1 and await self._now(conn) < p["until"])
+        return True
+
+    async def end_caption(
+        self, *context, chain, choice, deadline, observation, result, data=None
+    ):
+        check(result in ("unknown", "winner", "pool_exhausted"))
+        async with self.engine.begin() as conn:
+            p, now = await self._caption_context(
+                conn, *context, chain, choice, deadline, finish=True
+            )
+            if result == "winner":
+                check(
+                    type(data) in (bytes,)
+                    and item_bytes(0, data.decode()) == data
+                    and observation.handler_entered
+                    and observation.http_status is not None
+                    and 200 <= observation.http_status < 300
+                )
+                diagnostic = dict(
+                    stage="response",
+                    reason="caption_accepted",
+                    handler_entered=True,
+                    http_status=observation.http_status,
+                )
+            else:
+                check(data is None)
+                diagnostic = observation.failure(quota=result == "pool_exhausted")
+            changed = await conn.execute(
+                text(
+                    """
+                UPDATE publication_f6.caption_attempt
+                SET state=:result,finished_at=:now,stage=:stage,reason=:reason,
+                    handler_entered=:handler_entered,http_status=:http_status
+                WHERE target=:target AND due=:due AND rank=:rank AND owner=:owner AND state='reserved'
+                  AND valid_until>:now
+            """
+                ),
+                p | diagnostic | dict(result=result, now=now),
+            )
+            check(changed.rowcount == 1)
+            if result in ("winner", "pool_exhausted"):
+                stored = await conn.execute(
+                    text(
+                        """
+                    UPDATE publication_f6.generation_item
+                    SET status=:status,payload=:payload,payload_hash=:hash
+                    WHERE target=:target AND due=:due AND ordinal=0 AND status='reserved'
+                      AND reserved_owner=:owner
+                """
+                    ),
+                    p
+                    | dict(
+                        status="ready" if result == "winner" else "free_cap_exhausted",
+                        payload=data,
+                        hash=digest(data) if data is not None else None,
+                    ),
+                )
+                check(stored.rowcount == 1)
+            check(await self._now(conn) < p["until"])
+
     async def record_generation_failure(self, claim, ordinal, observation):
         async with self.engine.begin() as conn:
             await conn.execute(
@@ -274,11 +454,14 @@ class GenerationQueue(Queue):
 
 
 class PreparationWorker:
-    def __init__(self, queue: GenerationQueue, generator, evidence, authority):
+    def __init__(
+        self, queue: GenerationQueue, generator, evidence, authority, *, caption=None
+    ):
         self.queue = queue
         self.generator = generator
         self.evidence = evidence
         self.authority = authority
+        self.caption = caption
 
     async def _record_failure(
         self, claim, ordinal, *, storage=False, timed_out=False, quota=False
@@ -296,6 +479,98 @@ class PreparationWorker:
         except Exception:
             # Diagnostic loss never releases a reservation or permits a retry.
             pass
+
+    async def _generate_caption(self, claim, recipe, context):
+        chain = self.caption
+        deadline = chain.deadline(claim)
+        if utc(datetime.now(claim.due.tzinfo)) >= deadline:
+            return "prep_unresolved", None
+        check(await self.queue.reserve_generation(*(await context()), 0) is True)
+        for choice in chain.choices:
+            auth = None
+            if choice.rank:
+                auth = await chain.authorize(choice.rank)
+                if auth is None:
+                    check(
+                        await self.queue.begin_caption(
+                            *(await context()),
+                            chain=chain,
+                            choice=choice,
+                            deadline=deadline,
+                            skip=True,
+                        )
+                        is True
+                    )
+                    continue
+            check(
+                await self.queue.begin_caption(
+                    *(await context()), chain=chain, choice=choice, deadline=deadline
+                )
+                is True
+            )
+            trace = GenerationObservation()
+            fate = "unknown"
+            payload = None
+            try:
+                rank_end = min(
+                    deadline,
+                    datetime.now(claim.due.tzinfo)
+                    + timedelta(seconds=RANK_BUDGET_SECONDS),
+                )
+                remaining = (rank_end - datetime.now(claim.due.tzinfo)).total_seconds()
+                check(remaining > 0)
+
+                async def before_rank_wire():
+                    check(datetime.now(claim.due.tzinfo) < rank_end)
+
+                async with asyncio.timeout(remaining):
+                    if choice.rank == 0:
+
+                        async def committed_once():
+                            return True
+
+                        payload = await self.generator.generate(
+                            recipe, 0, committed_once, wire_guard=before_rank_wire
+                        )
+                    else:
+                        payload = await chain.infer(
+                            choice, recipe.prompt, auth, rank_end, trace
+                        )
+                if datetime.now(claim.due.tzinfo) >= rank_end:
+                    payload = None
+                    raise TimeoutError("caption_rank_deadline")
+                fate = "winner"
+            except DefinitiveQuotaDeniedError as exc:
+                if choice.rank == 0 and (exc.provider, exc.scope, exc.pool) == (
+                    "cloudflare",
+                    "pool",
+                    "cloudflare",
+                ):
+                    fate = "pool_exhausted"
+            except TimeoutError:
+                trace.transport_reason = "operation_timeout"
+            except Exception:
+                pass
+            if choice.rank == 0:
+                observed = getattr(self.generator, "observation", None)
+                if observed is not None:
+                    if trace.transport_reason and not observed.transport_reason:
+                        observed.transport_reason = trace.transport_reason
+                    trace = observed
+            await self.queue.end_caption(
+                *(await context()),
+                chain=chain,
+                choice=choice,
+                deadline=deadline,
+                observation=trace,
+                result=fate,
+                data=payload,
+            )
+            if fate == "winner":
+                return "ready", payload
+            if fate == "pool_exhausted":
+                return "free_cap_exhausted", None
+        return "prep_unresolved", None
 
     async def prep_once(self):
         active = None
@@ -315,6 +590,13 @@ class PreparationWorker:
                     return claim, await self.evidence(), recipe, await self.authority()
 
                 completed = await self.queue.load_generation(*(await context()))
+                if self.caption is not None and not completed:
+                    caption_status, data = await self._generate_caption(
+                        claim, recipe, context
+                    )
+                    if caption_status != "ready":
+                        return caption_status
+                    completed.append(data)
                 for n in range(len(completed), 5):
 
                     async def admit():

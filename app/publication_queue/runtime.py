@@ -15,6 +15,7 @@ from sqlalchemy import text
 from app.core.services.posters.poster import Platform, VKAdapter
 from app.services.catruler_workers_free import DailyWorkersFreePolicy
 
+from .caption_fallback import CaptionFallback
 from .domain import Evidence, Slot, digest, utc
 from .generation_adapter import DailyGeneration
 from .prep_worker import DirectFreeAuthority, GenerationQueue, PreparationWorker
@@ -144,6 +145,7 @@ class ProviderRole:
     settings: object = field(repr=False)
     policy: DailyWorkersFreePolicy = field(repr=False)
     authority: Callable[[], Awaitable[DirectFreeAuthority]] = field(repr=False)
+    caption_roles: tuple | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -407,8 +409,19 @@ class Runtime:
                 transport_factory=self.transport_factory,
                 before_wire=before_generation_wire,
             )
+            fallback = (
+                CaptionFallback(
+                    spec.generation_account,
+                    *role.caption_roles,
+                    self.transport_factory,
+                    before_generation_wire,
+                    clock=self.clock,
+                )
+                if role.caption_roles is not None
+                else None
+            )
             return await PreparationWorker(
-                queue, generator, self._prep_evidence, role.authority
+                queue, generator, self._prep_evidence, role.authority, caption=fallback
             ).prep_once()
         if status.state not in ("ready", "accepted"):
             return "standby"

@@ -276,3 +276,57 @@ appointment `prep_unknown`, and disables its original arm. On uncertainty,
 perform only read-only reconciliation; never clear a reservation or Billing
 receipt. It does not schedule another occurrence, retry the same route, or
 make the old appointment an explicit confirmed predecessor.
+
+## Optional precise caption order, disabled by default
+
+`caption-fallback.sql` is the additive ledger upgrade after
+`generation-quarantine.sql`. The runtime role needs SELECT and INSERT on
+`publication_f6.caption_attempt`, and column UPDATE only for
+`state, finished_at, stage, reason, handler_entered, http_status`. Do not
+grant DELETE; the seal enforces immutable attempt identity and one winner.
+It applies to the dedicated CatRuler queue only, not general application
+generation. The four images still require direct Workers Free and FLUX.2
+Klein, with no paid, Gateway or mixed image fallback.
+
+On the exact `roles.json` with `billing_evidence`, the optional root-only
+`caption_fallback` object has two entries, both initially `null`:
+`{"gigachat":null,"openrouter":null}`. That opt-in records the ordered ledger
+even if only Cloudflare GLM 4.7 Flash is admissible. Without the object, the
+prior policy remains. Model order is Cloudflare GLM 4.7 Flash, GigaChat-2,
+then OpenRouter `z-ai/glm-5.3:free`. Cloudflare's short-caption request
+explicitly disables thinking and sets 160 completion tokens.
+
+Provision a non-null role only with fresh, separately reviewed proof of
+current public usage rights and a hard zero-cost account contract, not model
+branding or a successful private request. Required non-secret fields are
+`account_ref`, `credential_sha256` (fingerprint of the exact approved
+credential), UTC `observe_at` and `expires_at` (up to five minutes),
+`hard_zero`, `public_use`, `change_controlled` (all true), and exact
+`scope`. GigaChat accepts only independently verified B2B or CORPORATE
+scope (`GIGACHAT_API_B2B` or `GIGACHAT_API_CORP`), not personal PERS.
+OpenRouter additionally requires `provider_slug` and `public_key_label`
+exactly matching the vetted endpoint/key scope, plus firm
+`provider_pricing_zero` and `byok_disabled` assertions from verified current
+evidence. Its scope is `openrouter_zero_cap`; authenticated API metadata must
+also prove a literal zero key cap, remaining free requests, and all-zero
+pricing for the exact model. Its inference request pins one provider, disables
+automatic fallback, and sets prompt/completion max price to zero. Missing,
+ambiguous, stale, permission-denied and unbounded credentials never authorize
+inference. No geographic/access-control workaround is attempted.
+
+The dedicated 0400/0600 role paths are `roles/caption-gigachat` and
+`roles/caption-openrouter`. The supervisor passes eligible FDs only after
+the read-only preparation gate, not to standalone preflight or VK send.
+The fallback opener reads only the qualifying rank's exact key. Do not copy
+credentials to the plan, role JSON, repository, or logs.
+
+Each ranked inference needs its own committed durable permission, at most
+one physical attempt per rank, and the same logical caption reservation.
+A verified alternate can follow a recorded unresolved attempt; the previous
+attempt stays unknown, same-route retry is forbidden, and a lost commit ACK
+stops preparation rather than granting another send. The winning response and
+caption payload commit together. The bounded caption budget is 58 seconds,
+at most 18 per inference rank and at least 60 seconds before the scheduled
+time reserved for four images. The shared Cloudflare quota signal stops the
+entire preparation because no approved image route remains. No late result
+creates or replaces a winner.

@@ -20,6 +20,7 @@ from app.repositories.provider_account_billing_repo import (
 from app.services.catruler_workers_free import DailyWorkersFreePolicy
 from app.services.cloudflare_billing_evidence import MODE, SubscriptionEvidence
 
+from .caption_fallback import caption_role
 from .photo_broker import BrokerPhotoSource
 from .photo_broker import binding as photo_binding
 from .photo_grant_candidate import Active, Directory, Scope
@@ -293,9 +294,11 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
     raw = json.loads(
         read_protected_fd(provisioning_fd, 16384), object_pairs_hook=_pairs
     )
+    fallback = type(raw) in (dict,) and "caption_fallback" in raw
     provision = _object(
         raw,
-        "plan_hash source image host restore_generation old_publisher_disabled exclusive_authority verified_at valid_until queue_db app_db photo provider community_key_fd reader",
+        "plan_hash source image host restore_generation old_publisher_disabled exclusive_authority verified_at valid_until queue_db app_db photo provider community_key_fd reader"
+        + (" caption_fallback" if fallback else ""),
     )
     _identity(spec, provision, datetime.now(UTC))
     queue_db = _db(provision["queue_db"])
@@ -378,6 +381,32 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
                 reader["token_fd"],
             )
         )
+    roles = None
+    if fallback:
+        require(live_billing)
+        options = _object(provision["caption_fallback"], "gigachat openrouter")
+        used = {
+            provisioning_fd,
+            queue_db["password_fd"],
+            app_db["password_fd"],
+            provider["token_fd"],
+            provider["billing_fd"],
+            provision["community_key_fd"],
+            reader["token_fd"],
+            photo.get("broker_fd"),
+        }
+        scoped = []
+        for option in (options["gigachat"], options["openrouter"]):
+            if option is None:
+                scoped.append(None)
+                continue
+            require(not preflight and type(option) in (dict,))
+            entry = dict(option)
+            fd = entry.pop("token_fd", None)
+            require(type(fd) in (int,) and fd >= 3 and fd not in used)
+            used.add(fd)
+            scoped.append(caption_role(entry, lambda fd=fd: _secret(fd)))
+        roles = tuple(scoped)
     engine = _engine(queue_db)
     app_engine = None
 
@@ -514,7 +543,7 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             HUGGING_FACE_API_KEY="",
             POLLEN_API_KEY="",
         )
-        return ProviderRole(RESOLVER, settings, policy, authority)
+        return ProviderRole(RESOLVER, settings, policy, authority, roles)
 
     async def community():
         require(not preflight)
