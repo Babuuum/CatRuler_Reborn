@@ -151,6 +151,7 @@ jobs:
           bash offline_tests/run_publication_f6_pg.sh --vk-durable
           bash offline_tests/run_publication_f6_pg.sh --gen-durable
           bash offline_tests/run_publication_f6_pg.sh --runtime-durable
+          bash offline_tests/run_publication_f6_pg.sh --modelscope-durable
 
   candidate:
     needs: checks

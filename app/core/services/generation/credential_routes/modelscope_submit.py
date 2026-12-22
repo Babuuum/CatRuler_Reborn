@@ -1,0 +1,355 @@
+"""One-way ModelScope side effect from an explicitly sealed PG assignment."""
+
+import asyncio
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
+
+import httpx
+from sqlalchemy import text
+
+from .expansion import _route
+from .modelscope_resume import (
+    _TASK_ID,
+    SUBMIT_API_CONTRACT,
+    RecordedTask,
+    _unique_pairs,
+    resume_known_task,
+)
+from .text import MAX_RESPONSE, CredentialRouteError, _credential, _text_input
+
+
+@dataclass(frozen=True)
+class Dispatch:
+    operation: UUID
+    item: int
+    owner: UUID
+    epoch: int
+    deadline: datetime
+    window_id: str
+
+    def valid(self):
+        return (
+            type(self.operation) is UUID
+            and self.operation.int
+            and type(self.owner) is UUID
+            and self.owner.int
+            and type(self.item) in (int,)
+            and 0 <= self.item <= 1023
+            and type(self.epoch) in (int,)
+            and 0 < self.epoch < 2**31
+            and type(self.deadline) is datetime
+            and self.deadline.utcoffset() is not None
+            and type(self.window_id) in (str,)
+            and 0 < len(self.window_id) <= 128
+        )
+
+
+def bound_payload(model, prompt):
+    _text_input(prompt)
+    body = json.dumps(
+        {"model": model, "prompt": prompt},
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode()
+    return body, hashlib.sha256(body).hexdigest()
+
+
+class _BudgetDeniedError(Exception):
+    """A deliberate transaction rollback; no job or hold was committed."""
+
+
+class DurableSubmitStore:
+    """Only trusted explicit composition may inject the isolated PostgreSQL engine."""
+
+    def __init__(self, engine):
+        self.engine = engine
+
+    @staticmethod
+    def _values(d, account, model, digest):
+        return dict(
+            operation=d.operation,
+            item=d.item,
+            owner=d.owner,
+            epoch=d.epoch,
+            deadline=d.deadline,
+            window_id=d.window_id,
+            account=account,
+            model=model,
+            payload_sha=digest,
+        )
+
+    async def _account(self, conn, values):
+        return (
+            await conn.execute(
+                text("""
+            SELECT account FROM modelscope_durable.account_budget b
+            WHERE account=:account AND window_id=:window_id
+              AND starts_at<=clock_timestamp() AND ends_at>clock_timestamp() AND :deadline<=ends_at
+              AND NOT EXISTS (
+                 SELECT 1 FROM modelscope_durable.account_budget other
+                 WHERE other.account=b.account AND other.window_id<>b.window_id
+                   AND other.starts_at<b.ends_at AND other.ends_at>b.starts_at
+              )
+            FOR UPDATE
+        """),
+                values,
+            )
+        ).scalar_one_or_none() is not None
+
+    async def _assignment(self, conn, values):
+        return (
+            await conn.execute(
+                text("""
+            SELECT a.operation
+            FROM modelscope_durable.assignment a
+            JOIN modelscope_durable.budget b USING (account, model, window_id)
+            WHERE a.operation=:operation AND a.item=:item AND a.owner=:owner
+              AND a.epoch=:epoch AND a.deadline=:deadline AND a.deadline>clock_timestamp()
+              AND a.account=:account AND a.model=:model AND a.window_id=:window_id
+              AND a.payload_sha=:payload_sha AND a.action='image_generation'
+              AND a.audience='private' AND a.egress_approved
+              AND b.starts_at<=clock_timestamp() AND b.ends_at>clock_timestamp()
+              AND a.deadline<=b.ends_at
+              AND NOT EXISTS (
+                 SELECT 1 FROM modelscope_durable.budget other
+                 WHERE other.account=b.account AND other.model=b.model
+                   AND other.window_id<>b.window_id AND other.starts_at<b.ends_at
+                   AND other.ends_at>b.starts_at
+              )
+            FOR UPDATE OF a,b
+        """),
+                values,
+            )
+        ).scalar_one_or_none() is not None
+
+    async def reserve(self, d, account, model, digest):
+        v = self._values(d, account, model, digest)
+        ticket = uuid4()
+        async with self.engine.begin() as conn:
+            # Every sender locks the shared account before the model or slot.
+            if not await self._account(conn, v) or not await self._assignment(conn, v):
+                return None
+            result = await conn.execute(
+                text("""
+                INSERT INTO modelscope_durable.job(operation,item,ticket,state,account)
+                VALUES (:operation,:item,:ticket,'reserved',:account)
+                ON CONFLICT (operation,item) DO NOTHING RETURNING ticket
+            """),
+                dict(v, ticket=ticket),
+            )
+            if result.scalar_one_or_none() is None:
+                return None
+            account_charge = await conn.execute(
+                text("""
+                UPDATE modelscope_durable.account_budget SET held=held+1
+                WHERE account=:account AND window_id=:window_id
+                  AND held<capacity AND ends_at>clock_timestamp()
+                RETURNING held
+            """),
+                v,
+            )
+            if account_charge.scalar_one_or_none() is None:
+                raise _BudgetDeniedError
+            updated = await conn.execute(
+                text("""
+                UPDATE modelscope_durable.budget SET held=held+1
+                WHERE account=:account AND model=:model AND window_id=:window_id
+                  AND held<capacity AND ends_at>clock_timestamp()
+                RETURNING held
+            """),
+                v,
+            )
+            if updated.scalar_one_or_none() is None:
+                raise _BudgetDeniedError
+        # Winning receipt exists in memory only after an acknowledged commit.
+        return ticket
+
+    async def handoff(self, d, account, model, digest, ticket):
+        v = self._values(d, account, model, digest)
+        async with self.engine.begin() as conn:
+            # Every sender locks the shared account before the model or slot.
+            if not await self._account(conn, v) or not await self._assignment(conn, v):
+                return False
+            result = await conn.execute(
+                text("""
+                UPDATE modelscope_durable.job SET state='dispatching'
+                WHERE operation=:operation AND item=:item AND ticket=:ticket
+                  AND state='reserved' AND account=:account
+                RETURNING ticket
+            """),
+                dict(v, ticket=ticket),
+            )
+            accepted = result.scalar_one_or_none() is not None
+        return accepted
+
+    async def receipt(self, d, account, ticket, task_id):
+        async with self.engine.begin() as conn:
+            result = await conn.execute(
+                text("""
+                UPDATE modelscope_durable.job SET state='accepted', task_id=:task_id
+                WHERE operation=:operation AND item=:item AND ticket=:ticket
+                  AND account=:account AND state='dispatching'
+                RETURNING ticket
+            """),
+                dict(
+                    operation=d.operation,
+                    item=d.item,
+                    account=account,
+                    ticket=ticket,
+                    task_id=task_id,
+                ),
+            )
+            accepted = result.scalar_one_or_none() is not None
+        return accepted
+
+    async def known(self, d, account, model, digest):
+        v = self._values(d, account, model, digest)
+        async with self.engine.begin() as conn:
+            return (
+                await conn.execute(
+                    text("""
+                SELECT j.task_id FROM modelscope_durable.job j
+                JOIN modelscope_durable.assignment a USING (operation, item)
+                WHERE a.operation=:operation AND a.item=:item AND a.account=:account
+                  AND a.model=:model AND a.payload_sha=:payload_sha
+                  AND a.owner=:owner AND a.epoch=:epoch AND a.deadline=:deadline
+                  AND a.window_id=:window_id AND j.account=a.account AND j.state='accepted'
+            """),
+                    v,
+                )
+            ).scalar_one_or_none()
+
+
+async def _submit_wire(body, bearer, transport):
+    try:
+        async with asyncio.timeout(35):
+            async with (
+                httpx.AsyncClient(
+                    transport=transport,
+                    timeout=httpx.Timeout(30, connect=5),
+                    trust_env=False,
+                    follow_redirects=False,
+                ) as client,
+                client.stream(
+                    "POST",
+                    SUBMIT_API_CONTRACT,
+                    content=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept-Encoding": "identity",
+                        "Authorization": f"Bearer {bearer}",
+                        "X-ModelScope-Async-Mode": "true",
+                    },
+                ) as response,
+            ):
+                if (
+                    not response.is_success
+                    or response.headers.get("content-encoding", "identity").lower()
+                    != "identity"
+                ):
+                    return None
+                raw = bytearray()
+                async for chunk in response.aiter_raw(chunk_size=16384):
+                    if len(raw) + len(chunk) > MAX_RESPONSE:
+                        return None
+                    raw.extend(chunk)
+                task = json.loads(raw, object_pairs_hook=_unique_pairs)["task_id"]
+                return (
+                    task if type(task) in (str,) and _TASK_ID.fullmatch(task) else None
+                )
+    except Exception:
+        return None
+
+
+async def submit_once(
+    prompt,
+    model,
+    account,
+    dispatch,
+    *,
+    store=None,
+    policy=None,
+    audience="private",
+    transport_factory=None,
+    clock=lambda: datetime.now(UTC),
+):
+    """No automatic POST retry on any unknown/denied phase, including DB ACK loss."""
+    route = _route("modelscope", model, account, policy, audience, "submit")
+    if type(store) is not DurableSubmitStore:
+        raise CredentialRouteError("durable_submit_unavailable")
+    if type(dispatch) is not Dispatch or not dispatch.valid():
+        raise CredentialRouteError("generation_not_authorized")
+    body, digest = bound_payload(model, prompt)
+    bearer = _credential(account.key, "invalid_api_token")
+    try:
+        if clock() >= dispatch.deadline:
+            return "not_admitted"
+        ticket = await store.reserve(dispatch, account.identity, model, digest)
+        if ticket is None:
+            return "not_admitted"
+        policy.require(account, route, "handoff", audience)
+        if not await store.handoff(dispatch, account.identity, model, digest, ticket):
+            return "reconcile_only"
+        policy.require(account, route, "wire", audience)
+        if clock() >= dispatch.deadline:
+            return "reconcile_only"
+        transport = (
+            transport_factory()
+            if transport_factory
+            else httpx.AsyncHTTPTransport(retries=0, trust_env=False, verify=True)
+        )
+        task = await _submit_wire(body, bearer, transport)
+        if task is None or not await store.receipt(
+            dispatch, account.identity, ticket, task
+        ):
+            return "reconcile_only"
+        return "accepted"
+    except _BudgetDeniedError:
+        return "not_admitted"
+    except Exception:
+        # Even if the DB commit succeeded, an unacknowledged caller no longer
+        # has authorization to dispatch. The immutable job prevents replay.
+        return "reconcile_only"
+
+
+async def resume_persisted(
+    job,
+    prompt,
+    model,
+    account,
+    *,
+    store=None,
+    policy=None,
+    audience="private",
+    approved_hosts=frozenset(),
+    transport_factory=None,
+):
+    """Reuse only an acknowledged, exact durable receipt; never creates a job."""
+    _route("modelscope", model, account, policy, audience, "poll")
+    if (
+        type(store) is not DurableSubmitStore
+        or type(job) is not Dispatch
+        or not job.valid()
+    ):
+        raise CredentialRouteError("no_authoritative_task")
+    _, digest = bound_payload(model, prompt)
+    try:
+        task = await store.known(job, account.identity, model, digest)
+    except Exception:
+        raise CredentialRouteError("no_authoritative_task") from None
+    if type(task) not in (str,) or not _TASK_ID.fullmatch(task):
+        raise CredentialRouteError("no_authoritative_task")
+    return await resume_known_task(
+        model,
+        account,
+        job.operation,
+        policy=policy,
+        audience=audience,
+        load_record=lambda _: RecordedTask(account.identity, model, task),
+        approved_hosts=approved_hosts,
+        transport_factory=transport_factory,
+    )

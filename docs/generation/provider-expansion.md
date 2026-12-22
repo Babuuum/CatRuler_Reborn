@@ -34,3 +34,28 @@ these explicitly selected experiments. No composition is enabled by this change.
 
 Offline verification: `pytest offline_tests/additional_generation_routes`.
 These tests use synthetic authorizations and transports, not provider traffic.
+
+## Durable-submit experiment increment
+
+The empty additive PostgreSQL contract is
+`deploy/modelscope-durable/schema.sql`. It is not applied on boot or by the
+pilot. No grants, accounts, job assignments, budget windows or network policy
+are populated by this increment. Protect schema ownership and provision only
+an isolated, independently reviewed private experiment role and its sealed
+assignments; never populate if authoritative free hard-stop, scoped budget,
+rights or safe egress is unavailable.
+
+The explicit `modelscope_submit.submit_once` requires trusted exact assignment
+and account/model/window admission. The older compatibility `modelscope_submit`
+entry in `expansion.py` remains disabled. The original slot cannot be changed:
+the SQL key and sealed payload fingerprint protect against rebinding. Account
+and exact-model counters consume separate allowances in one transaction with the intent; account row locks first before a one-time handoff
+commit. Return a status only; never output a task ID, secrets or signed URL.
+Indeterminate reserve/handoff ACK is no-wire. No automatic replay or refund
+after timeout, unknown ACK, or expiry. One successful parsed receipt is stored;
+known-task resume looks it up against the original scope. Receipt-read errors
+do not dispatch or invent a task. A later policy/approval is separate from
+the schema existing.
+
+Verification: `bash offline_tests/run_publication_f6_pg.sh --modelscope-durable`
+uses a cached fresh rootless PG16; tests never contact provider infrastructure.
