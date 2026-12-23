@@ -86,6 +86,14 @@ _TERMINAL = frozenset(
         "temp_observed/save_unconfirmed",
         "prep_unresolved",
         "admin_prep_blocked",
+        "admin_control_halted",
+        "admin_bootstrap_denied",
+        "admin_bootstrap_role_denied",
+        "admin_prep_proof_denied",
+        "admin_prep_preflight_failed",
+        "admin_prep_fence_unconfirmed",
+        "admin_prep_post_fence_denied",
+        "admin_generation_unresolved",
         "free_cap_exhausted",
         "accepted_unverified",
         "billing_blocked",
@@ -690,6 +698,82 @@ def _check_effect_fence(fence):
     fence.vacant()
 
 
+def _control_receipt(spec, admin, fence, stage, *, create=False):
+    """Immutable, exact admin-only admission receipt under the effect lock."""
+    _check_effect_fence(fence)
+    require(stage in ("intent", "prepared", "send") and admin.matches(spec))
+    name = f"admin-control-{spec.plan_hash()}-{stage}.json"
+    expected = json.dumps(
+        dict(
+            version=1,
+            stage=stage,
+            expires=admin.expires.isoformat(),
+            plan=spec.plan_hash(),
+            occurrence=str(spec.occurrence),
+            approval=str(admin.approval),
+            source=spec.source,
+            image=spec.image,
+            configuration=admin.configuration,
+        ),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("ascii")
+    flags = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    try:
+        fd = os.open(name, os.O_RDONLY | flags, dir_fd=fence.directory)
+    except FileNotFoundError:
+        if not create:
+            return False
+    else:
+        try:
+            fence._leaf_identity(fd, name)
+            require(read_protected_fd(fd, 1024) == expected)
+            fence._leaf_identity(fd, name)
+            return not create
+        finally:
+            os.close(fd)
+    fd = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags,
+        0o600,
+        dir_fd=fence.directory,
+    )
+    try:
+        fence._leaf_identity(fd, name)
+        require(os.write(fd, expected) == len(expected))
+        os.fsync(fd)
+        os.fsync(fence.directory)
+        fence._leaf_identity(fd, name)
+        _check_effect_fence(fence)
+        return True
+    finally:
+        os.close(fd)
+
+
+def _readonly_control_confirmation(spec, admin, role_record, fence):
+    """Only DB proof of an already confirmed exact local receipt; no wire."""
+    _check_effect_fence(fence)
+    if not all(
+        _control_receipt(spec, admin, fence, stage)
+        for stage in (
+            "intent",
+            "prepared",
+            "send",
+        )
+    ):
+        return "admin_control_halted"
+    with ExitStack() as stack:
+        payload, fds = _provision(
+            spec, stack, datetime.now(UTC), preflight=True, role_record=role_record
+        )
+        result = _run_child(spec, stack, payload, fds, "publication-proof")
+    _check_effect_fence(fence)
+    if result == "confirmed":
+        return result
+    return "admin_control_halted"
+
+
 def _claim_billing(spec):
     """Durably spend the local once-per-occurrence Billing operation."""
     digest = spec.plan_hash()
@@ -750,8 +834,7 @@ def _admin_scope(spec, role_record, stack):
     except FileNotFoundError:
         return None
     envelope = AdminEnvelope.parse(read_protected_fd(open_fd(path, stack), 1024))
-    if envelope.plan != spec.plan_hash():
-        return None
+    require(envelope.plan == spec.plan_hash())
     plan = load_plan(open_fd(CONFIG / "plan.json", stack))
     require(
         not plan.run
@@ -795,6 +878,7 @@ def _guarded_tick(spec, *, preflight, fence):
         def spawn(*args, **kwargs):
             if admin is not None and args[-1] in (
                 "prepare-preflight",
+                "prepare-ready-proof",
                 "prepare-claim",
                 "prepare-verify",
                 "prepare-run",
@@ -812,6 +896,40 @@ def _guarded_tick(spec, *, preflight, fence):
         )
         before_due = not preflight and spec.prepare_at <= now < spec.due
         ticket = None
+
+        def ready_proof():
+            with ExitStack() as queue_only:
+                payload, fds = _provision(
+                    spec,
+                    queue_only,
+                    datetime.now(UTC),
+                    preflight=True,
+                    role_record=role_record,
+                )
+                return spawn(spec, queue_only, payload, fds, "prepare-ready-proof")
+
+        if admin is not None:
+            try:
+                intent = _control_receipt(spec, admin, fence, "intent")
+                prepared = _control_receipt(spec, admin, fence, "prepared")
+                sent = _control_receipt(spec, admin, fence, "send")
+                require(not prepared or intent)
+                require(not sent or prepared)
+                if sent:
+                    return _readonly_control_confirmation(
+                        spec, admin, role_record, fence
+                    )
+                if intent and not prepared:
+                    return "admin_control_halted"
+                if before_due and prepared:
+                    return "standby"
+                if not before_due:
+                    if not (intent and prepared and ready_proof() == "ready_proven"):
+                        return "admin_control_halted"
+                    if not _control_receipt(spec, admin, fence, "send", create=True):
+                        return "admin_control_halted"
+            except Exception:
+                return "admin_control_halted"
         if before_due:
             # Even an ambiguous pre-existing Billing receipt blocks reconsideration.
             try:
@@ -826,12 +944,17 @@ def _guarded_tick(spec, *, preflight, fence):
                 except Exception:
                     return "child_provision_failed"
                 if not marker_absent:
+                    if admin is not None:
+                        return "admin_control_halted"
                     # An existing marker never authorizes another claim, but a
                     # READY occurrence must still take its independent due path.
                     status = spawn(spec, queue_only, payload, fds, "prepare-preflight")
                     if status in ("standby", "cleanup_unresolved"):
                         return status
                     return "prep_marker_present"
+                if admin is not None:
+                    if not _control_receipt(spec, admin, fence, "intent", create=True):
+                        return "admin_control_halted"
                 status = spawn(spec, queue_only, payload, fds, "prepare-claim")
                 expected_ticket = PrepTicket if admin is None else AdminPrepTicket
                 if type(status) is not expected_ticket:
@@ -875,7 +998,13 @@ def _guarded_tick(spec, *, preflight, fence):
         except Exception:
             return "child_provision_failed"
         if ticket is not None:
-            return spawn(spec, stack, payload, fds, "prepare-run", ticket=ticket)
+            status = spawn(spec, stack, payload, fds, "prepare-run", ticket=ticket)
+            if admin is not None and status == "ready":
+                if ready_proof() != "ready_proven":
+                    return "admin_control_halted"
+                if not _control_receipt(spec, admin, fence, "prepared", create=True):
+                    return "admin_control_halted"
+            return status
         status = spawn(
             spec, stack, payload, fds, "preflight" if preflight else "run-once"
         )
@@ -1296,6 +1425,18 @@ def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
         )
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         plan = load_plan(open_fd(CONFIG / "plan.json", stack))
+        try:
+            (CONFIG / "admin-prep.json").lstat()
+        except FileNotFoundError:
+            admin_control = False
+        else:
+            require(not plan.run)
+            admin_control = (
+                _admin_scope(
+                    plan.control, read_json(CONFIG / "roles.json", stack), stack
+                )
+                is not None
+            )
         done = set()
         last = None
         settled, cursor = set(), None
@@ -1334,6 +1475,11 @@ def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
                     continue
                 if status in _TERMINAL:
                     done.add(spec.occurrence)
+                if admin_control and status == "confirmed":
+                    print(f"{spec.due.isoformat()} confirmed", flush=True)
+                    return 0
+                if admin_control and status not in ("ready", "standby"):
+                    done.add(spec.occurrence)
                 observation = (spec.occurrence, status)
                 if observation != last:
                     print(f"{spec.due.isoformat()} {status}", flush=True)
@@ -1357,14 +1503,56 @@ def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
                     chosen = expired[follow]
                     cursor = keys[follow]
                     try:
-                        status = run_expired(chosen)
+                        if admin_control:
+                            with _effect_fence() as fence:
+                                fence.vacant()
+                                with ExitStack() as proof_stack:
+                                    current_roles = read_json(
+                                        CONFIG / "roles.json", proof_stack
+                                    )
+                                    current_admin = _admin_scope(
+                                        chosen, current_roles, proof_stack
+                                    )
+                                    require(current_admin is not None)
+                                    if (
+                                        _readonly_control_confirmation(
+                                            chosen, current_admin, current_roles, fence
+                                        )
+                                        == "confirmed"
+                                    ):
+                                        print(
+                                            f"{chosen.due.isoformat()} confirmed",
+                                            flush=True,
+                                        )
+                                        return 0
+                                status = run_expired(chosen)
+                                fence.vacant()
+                        else:
+                            status = run_expired(chosen)
                     except Exception:
-                        status = "expiry_unresolved"
+                        status = (
+                            "cleanup_unresolved"
+                            if admin_control
+                            else "expiry_unresolved"
+                        )
                     if status == "cleanup_unresolved":
                         print("cleanup_unresolved", flush=True)
                         return _HALT
                     if status in EXPIRY_OK:
                         settled.add(chosen.occurrence)
+                    if admin_control:
+                        if status not in EXPIRY_OK and status not in (
+                            "expiry_not_admitted",
+                            "expiry_deferred",
+                            "expiry_unresolved",
+                            "not_admitted",
+                            "child_unresolved",
+                        ):
+                            status = "expiry_unresolved"
+                        print(f"{chosen.due.isoformat()} {status}", flush=True)
+                        # One exact DB-only terminal attempt. Unknown expiry is
+                        # not authority to loop, start another control or resend.
+                        return _HALT
                     observation = (chosen.occurrence, status)
                     if observation != last:
                         print(f"{chosen.due.isoformat()} {status}", flush=True)

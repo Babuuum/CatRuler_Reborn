@@ -36,6 +36,13 @@ _RUN_NEG = frozenset(
         "prep_unresolved",
         "free_cap_exhausted",
         "billing_blocked",
+        "admin_bootstrap_denied",
+        "admin_bootstrap_role_denied",
+        "admin_prep_proof_denied",
+        "admin_prep_preflight_failed",
+        "admin_prep_fence_unconfirmed",
+        "admin_prep_post_fence_denied",
+        "admin_generation_unresolved",
         "accepted_unverified",
         "no_known_receipt",
     }
@@ -59,6 +66,7 @@ _TABLE = {
         frozenset({"preflight_ok", "standby"}),
         frozenset({"not_admitted"}),
     ),
+    "prepare-ready-proof": (frozenset({"ready_proven"}), frozenset({"not_admitted"})),
     "prepare-claim": (
         frozenset({"prep_claimed", "standby"}),
         frozenset(

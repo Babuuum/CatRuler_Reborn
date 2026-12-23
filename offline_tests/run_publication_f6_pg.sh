@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 py="${FR6_PYTHON:-python3.13}"
-if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable || "${1:-}" == --admin-prep-durable || "${1:-}" == --admin-unstarted-durable || "${1:-}" == --dba-retirement-local-durable ]]; then
+if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable || "${1:-}" == --admin-prep-durable || "${1:-}" == --admin-unstarted-durable || "${1:-}" == --dba-retirement-local-durable || "${1:-}" == --admin02-retirement-durable || "${1:-}" == --dba-admin02-retirement-local-durable ]]; then
   reporter_args=()
   cohort= lane= anchor= boot=
   pod=(podman --remote=false)
@@ -124,7 +124,7 @@ if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --run
       printf 'F6_RUNTIME_COHORT cohort=%s phase=before state=%s\n' "$cohort" "$lifecycle"
     fi
   fi
-  if [[ "$1" == --dba-retirement-local-durable ]]; then
+  if [[ "$1" == --dba-retirement-local-durable || "$1" == --dba-admin02-retirement-local-durable ]]; then
     proof_env+=("VK_DBA_SQL_FIXTURE_ID=$cid" "VK_DBA_SQL_IMAGE_ID=$image")
     proof_env+=("VK_DBA_PODMAN_HOME=$HOME" "VK_DBA_PODMAN_RUNTIME=${XDG_RUNTIME_DIR:-}")
   fi
@@ -161,6 +161,10 @@ if sys.argv[1] == "--admin-unstarted-durable":
     minimum = {"f6_tests/test_admin_unstarted_pg.py": 26}
 if sys.argv[1] == "--dba-retirement-local-durable":
     minimum = {"f6_tests/test_retirement_dba_local_pg.py": 5}
+if sys.argv[1] == "--admin02-retirement-durable":
+    minimum = {"f6_tests/test_admin02_retirement_pg.py": 32}
+if sys.argv[1] == "--dba-admin02-retirement-local-durable":
+    minimum = {"f6_tests/test_admin02_retirement_local_pg.py": 5}
 if sys.argv[1] == "--runtime-durable":
     minimum = {
         "f6_tests/test_runtime_queue.py": 37,
@@ -221,6 +225,10 @@ if sys.argv[1] == "--admin-prep-durable" and len(collected) != 16:
     raise SystemExit("Admin prep fixture did not collect exactly 16 required cases")
 if sys.argv[1] == "--admin-unstarted-durable" and len(collected) != 26:
     raise SystemExit("Admin retirement fixture did not collect exactly 26 required cases")
+if sys.argv[1] == "--admin02-retirement-durable" and len(collected) != 32:
+    raise SystemExit("Admin02 retirement fixture must collect exactly 32 required cases")
+if sys.argv[1] == "--dba-admin02-retirement-local-durable" and len(collected) != 5:
+    raise SystemExit("Admin02 local DBA fixture must collect exactly 5 required cases")
 if sys.argv[1] == "--dba-retirement-local-durable" and len(collected) != 5:
     raise SystemExit("Local DBA UNIX fixture must collect exactly 5 required cases")
 if (status or problems or len(collected) != len(set(collected))

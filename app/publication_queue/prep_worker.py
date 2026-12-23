@@ -524,6 +524,7 @@ class PreparationWorker:
         *,
         caption=None,
         caption_version=1,
+        before_fence=None,
     ):
         self.queue = queue
         self.generator = generator
@@ -531,6 +532,8 @@ class PreparationWorker:
         self.authority = authority
         self.caption = caption
         self.caption_version = caption_version
+        self.before_fence = before_fence or self.evidence
+        self.admin_phase_diagnostics = before_fence is not None
 
     async def _record_failure(
         self, claim, ordinal, *, storage=False, timed_out=False, quota=False
@@ -660,9 +663,10 @@ class PreparationWorker:
     async def prep_once(self, *, acquired=None):
         active = None
         storage = False
+        stage = "admin_prep_proof_denied"
         try:
             async with asyncio.timeout(120):
-                e = await self.evidence()
+                e = await self.before_fence()
                 claim = acquired
                 if claim is None:
                     claim = await self.queue.claim_prep(e, lease=timedelta(seconds=150))
@@ -671,14 +675,18 @@ class PreparationWorker:
                 recipe = Recipe.from_due(
                     e.account, claim.due, caption_version=self.caption_version
                 )
+                stage = "admin_prep_preflight_failed"
                 await self.generator.preflight(recipe)
-                if not await self.queue.prep_fence(claim, await self.evidence()):
-                    return "prep_unresolved"
+                stage = "admin_prep_fence_unconfirmed"
+                if not await self.queue.prep_fence(claim, await self.before_fence()):
+                    return stage if self.admin_phase_diagnostics else "prep_unresolved"
+                stage = "admin_prep_post_fence_denied"
 
                 async def context():
                     return claim, await self.evidence(), recipe, await self.authority()
 
                 completed = await self.queue.load_generation(*(await context()))
+                stage = "admin_generation_unresolved"
                 if self.caption is not None and not completed:
                     caption_status, data = await self._generate_caption(
                         claim, recipe, context
@@ -740,4 +748,4 @@ class PreparationWorker:
                         )
                     ),
                 )
-            return "prep_unresolved"
+            return stage if self.admin_phase_diagnostics else "prep_unresolved"

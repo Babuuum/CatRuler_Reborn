@@ -8,6 +8,7 @@ import socket
 from datetime import datetime
 from uuid import UUID
 
+from app.core.services.posters.vk_logging import queue_child_no_io
 from app.publication_queue.admin_prep import AdminEnvelope
 from app.publication_queue.admin_prep_ticket import (
     read_admin_prep_ticket,
@@ -77,6 +78,7 @@ async def execute(args):
                 or args.mode
                 not in (
                     "prepare-preflight",
+                    "prepare-ready-proof",
                     "prepare-claim",
                     "prepare-verify",
                     "prepare-run",
@@ -130,6 +132,7 @@ async def execute(args):
                 in (
                     "preflight",
                     "prepare-preflight",
+                    "prepare-ready-proof",
                     "prepare-claim",
                     "prepare-verify",
                     "publication-proof",
@@ -143,6 +146,8 @@ async def execute(args):
             return await runtime.preflight()
         if args.mode == "prepare-preflight":
             return await runtime.preparation_preflight()
+        if args.mode == "prepare-ready-proof":
+            return await runtime.preparation_ready_proof()
         if args.mode == "prepare-claim":
             with socket.socket(fileno=os.dup(claim_fd)) as claim_socket:
                 if claim_socket.family != socket.AF_UNIX or (
@@ -189,6 +194,7 @@ def parse(argv=None):
         choices=(
             "preflight",
             "prepare-preflight",
+            "prepare-ready-proof",
             "prepare-claim",
             "prepare-verify",
             "prepare-run",
@@ -209,13 +215,17 @@ def parse(argv=None):
 
 
 def main(argv=None):
-    args = parse(argv)
-    status = asyncio.run(execute(args))
-    code = exit_code(args.mode, status)
-    if code is None:
-        status, code = "not_admitted", 1
-    print(status)
-    return code
+    # The supervisor expects exactly one bounded token on stdout. Enter
+    # the child-only no-IO scope before parse/provision/execution; queue
+    # receipts retain the authoritative operation stages.
+    with queue_child_no_io():
+        args = parse(argv)
+        status = asyncio.run(execute(args))
+        code = exit_code(args.mode, status)
+        if code is None:
+            status, code = "not_admitted", 1
+        print(status)
+        return code
 
 
 if __name__ == "__main__":

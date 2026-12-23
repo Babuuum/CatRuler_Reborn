@@ -107,10 +107,18 @@ class SubscriptionEvidence:
                 except Exception:
                     # No status body, URL diagnostics, or credential may leave this boundary.
                     return None
-            proof = self._proof
-            if proof and proof.current(self.account, self.plan_hash, self._clock()):
-                return proof
-            return None
+            return self._current()
+
+    def _current(self):
+        proof = self._proof
+        if proof and proof.current(self.account, self.plan_hash, self._clock()):
+            return proof
+        return None
+
+    async def cached(self):
+        """Read a completed observation without admitting or attempting HTTP."""
+        async with self._lock:
+            return self._current()
 
     async def _fetch(self, secret):
         transport = httpx.AsyncHTTPTransport(verify=True, trust_env=False, retries=0)

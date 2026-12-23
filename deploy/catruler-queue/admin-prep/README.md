@@ -140,3 +140,73 @@ If the stage outcome is ambiguous the same session gates apply to at most one
 separate read-only exact proof; no follow-up stage is attempted. Successful
 stage is not archive and changes no old slot. The existing separately authorized
 queue-admin consume step must still match the approved unexpired admission.
+
+### Admin-02: explicit phases and persistent one-shot supervisor
+
+The old release `cbf666ad` required `prepare_started=true` before the
+worker had performed the only transaction that sets it. An administrative
+control now obtains an exact, bounded **BOOTSTRAP** proof
+(`prepare_started=false`) for the single Billing-read observation and
+recipe validation; it cannot use the provider generation role. Only a
+positively acknowledged preparation fence changes state. Post-fence
+reservation, caption and image wire authorization require a fresh exact
+**POST_FENCE** proof (`prepare_started=true`) and a still-current cached
+Billing observation. Cache-only access cannot open credentials or make a
+late Billing request. Ordinary preparation remains a separate path with
+its existing account/day quota.
+
+Only an exact protected admin control (never ordinary roster or advisory
+preflight) creates immutable files under the existing root-owned effect
+fence: `admin-control-<plan-hash>-intent.json` before claim,
+`-prepared.json` after the actual preparation child and independent
+read-only material proof, and `-send.json` before its sole send. Each
+receipt includes schema version, exact source/image, approval,
+configuration, expiration, plan and occurrence. Creation is exclusive
+and durably flushed; corruption, missing positive preparation, ambiguous
+commit, unknown child cleanup or previous send cannot authorize another
+effect. A clean restart may use exact current ready/material proof only
+when there is no send intent. Once send intent exists, the supervisor may
+recover a locally already confirmed exact row using only the independent
+DB publication proof. It must not resend or fabricate a successful wall
+read. Expired one-shot control makes one DB-only reconciliation attempt
+under the effect fence and exits nonzero on any failure/unknown; normal
+daily roster behavior is unchanged.
+
+Sanitized preparation stage codes distinguish bootstrap denial, role
+bootstrap failure, Billing evidence blocked, recipe preflight failed,
+fence not positively acknowledged, post-fence denial and generation
+unresolved. No response body or credential is logged. Preserve records
+and use the separately authorized exact incident retirement path;
+never remove the one-shot intent, Billing marker or inflight latch as
+an availability workaround.
+
+Mandatory CI adds the isolated actual supervisor/actual dropped-UID CLI
+and literal deployment resolver/protected-role configuration with
+PostgreSQL 16 over a Unix socket and no IP network. Only host observations
+and HTTP transport leaves are synthetic. Each joint positive/negative
+publication case respects the real ten-minute preparation window and
+may wait a bounded eleven minutes at UTC midnight. The test verifies
+rank-zero atomic caption ledger, four distinct payload hashes, wall
+request/response correlation and absence of replay. A passing test is
+not live-provider or live-wall proof.
+
+
+The queue child uses a private, bounded stdout status token. Generic
+`vk_event` diagnostics are suppressed only inside that CLI's context,
+before any logger or formatting access, because an ordinary structlog
+stdout message can cause the supervisor to reject/terminate the child
+before its HTTP operation. The ordinary application and gallery logging
+behavior is unchanged. The queue retains its existing durable DB
+operation receipts and phase codes; this separation is not a claim that
+every diagnostic event is currently persisted. No arbitrary child output
+or credential is forwarded through the status pipe.
+
+
+The joint gate additionally kills the actual distinct-UID worker at the
+first upload transport boundary before synthetic acceptance and after a
+synthetically accepted first upload but before receipt delivery. Each
+case requires the same committed unresolved temp intent, zero wall
+publications and one expected read-only anchor probe, no replay after
+restart, preserved cap/history and one DB-only expiry after the real
+deadline. They are separate fault cases,
+not substitutes for a lost wall response.

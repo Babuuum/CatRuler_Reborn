@@ -26,6 +26,7 @@ from .photo_broker import binding as photo_binding
 from .photo_grant_candidate import Active, Directory, Scope
 from .prep_worker import DirectFreeAuthority
 from .runtime import (
+    AdminPrepPhase,
     BillingEvidenceBlockedError,
     DeploymentProof,
     ProviderRole,
@@ -469,7 +470,13 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
     if live_billing and not preflight and provider["billing_fd"] is not None:
 
         async def admit_billing():
-            return await runtime._check_prep_candidate()
+            return await runtime._check_prep_candidate(
+                phase=(
+                    AdminPrepPhase.BOOTSTRAP
+                    if runtime._admin_prep is not None
+                    else None
+                )
+            )
 
         bill = SubscriptionEvidence(
             spec.generation_account,
@@ -477,14 +484,26 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             admit_billing,
             lambda: _secret(provider["billing_fd"]),
         )
+
+    async def policy_proof():
+        if runtime._admin_prep is not None:
+            return await bill.cached()
+        return await bill.get()
+
     policy = DailyWorkersFreePolicy(
+        spec.generation_account,
+        billing,
+        billing_proof=policy_proof if bill is not None else None,
+        plan_hash=spec.plan_hash() if bill is not None else None,
+    )
+    bootstrap_policy = DailyWorkersFreePolicy(
         spec.generation_account,
         billing,
         billing_proof=bill.get if bill is not None else None,
         plan_hash=spec.plan_hash() if bill is not None else None,
     )
 
-    async def authority():
+    async def phase_authority(phase):
         require(not preflight)
         require(
             provider["account"] == spec.generation_account
@@ -498,12 +517,19 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
                 or provider["known_exhausted"] is False
             )
         )
+        if runtime._admin_prep is not None:
+            require(type(phase) is AdminPrepPhase and live_billing)
+        else:
+            require(phase is None)
         if live_billing:
             require(bill is not None)
-            boundary = await runtime._check_prep_candidate()
-            if not (await policy.evidence()).allowed:
+            boundary = await runtime._check_prep_candidate(phase=phase)
+            checked_policy = (
+                bootstrap_policy if phase is AdminPrepPhase.BOOTSTRAP else policy
+            )
+            if not (await checked_policy.evidence()).allowed:
                 raise BillingEvidenceBlockedError("billing_evidence_unavailable")
-            proof = await bill.get()
+            proof = await bill.cached()
             if proof is None:
                 raise BillingEvidenceBlockedError("billing_evidence_unavailable")
             expires = min(proof.expires, boundary)
@@ -525,9 +551,16 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             provider["known_exhausted"],
         )
 
+    async def authority():
+        return await phase_authority(
+            AdminPrepPhase.POST_FENCE if runtime._admin_prep is not None else None
+        )
+
     async def provider_role():
         require(not preflight)
-        await authority()
+        await phase_authority(
+            AdminPrepPhase.BOOTSTRAP if runtime._admin_prep is not None else None
+        )
         if not live_billing:
             require((await policy.evidence()).allowed)
         fd = provider["token_fd"]

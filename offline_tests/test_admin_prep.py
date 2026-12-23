@@ -136,7 +136,7 @@ def test_db_scalar_binding_rejects_hostile_uuid_subclass():
         ("wrong_tuple", "prep_unresolved"),
         ("verify_denied", "prep_unresolved"),
         ("changed_descriptor", "prep_unresolved"),
-        ("existing_marker", "standby"),
+        ("existing_marker", "admin_control_halted"),
         ("explicit_denial", "admin_prep_blocked"),
     ],
 )
@@ -206,9 +206,9 @@ def test_admin_supervisor_blocks_billing_and_role_handles_before_exact_ack(
             return (
                 "prep_unresolved" if case == "verify_denied" else "prep_claim_current"
             )
-        if mode == "prepare-preflight":
-            assert case == "existing_marker"
-            return "standby"
+        if mode == "prepare-ready-proof":
+            assert case == "ok"
+            return "ready_proven"
         assert mode == "prepare-run" and ticket is t and case == "ok"
         return "ready"
 
@@ -226,6 +226,17 @@ def test_admin_supervisor_blocks_billing_and_role_handles_before_exact_ack(
     monkeypatch.setattr(supervisor, "_run_child", child)
     monkeypatch.setattr(supervisor, "_check_effect_fence", lambda _: None)
     monkeypatch.setattr(supervisor, "_claim_billing", billing)
+    receipts = set()
+
+    def control_receipt(spec, admin, fence, stage, *, create=False):
+        if not create:
+            return stage in receipts
+        if stage in receipts:
+            return False
+        receipts.add(stage)
+        return True
+
+    monkeypatch.setattr(supervisor, "_control_receipt", control_receipt)
     assert supervisor.run_tick(spec) == expected
     if case == "ok":
         assert seen == [
@@ -235,11 +246,15 @@ def test_admin_supervisor_blocks_billing_and_role_handles_before_exact_ack(
             "billing_marker",
             "role_handles",
             "prepare-run",
+            "db_only",
+            "prepare-ready-proof",
         ]
+        assert receipts == {"intent", "prepared"}
     else:
         assert not {"billing_marker", "role_handles", "prepare-run"} & set(seen)
         if case == "existing_marker":
-            assert seen == ["db_only", "prepare-preflight"]
+            assert seen == ["db_only"]
+            assert receipts == set()
 
 
 def test_admin_effectful_route_checks_exact_window_before_fake_wire():
@@ -284,3 +299,134 @@ def test_admin_effectful_route_checks_exact_window_before_fake_wire():
             await transport.aclose()
 
     asyncio.run(verify())
+
+
+def test_cache_only_never_admits_or_opens_secret():
+    import asyncio
+
+    from app.services.cloudflare_billing_evidence import SubscriptionEvidence
+    from f6_tests.test_cloudflare_billing_evidence import ACCOUNT, NOW, PLAN
+
+    async def forbidden():
+        pytest.fail("cache-only unexpectedly admitted")
+
+    def denied():
+        pytest.fail("cache-only unexpectedly read credential")
+
+    async def run():
+        evidence = SubscriptionEvidence(
+            ACCOUNT, PLAN, forbidden, denied, clock=lambda: NOW
+        )
+        assert await evidence.cached() is None
+        assert await evidence.cached() is None
+        assert evidence._attempted is False
+
+    asyncio.run(run())
+
+
+def test_explicit_admin_phase_and_expiry_clamp():
+    import asyncio
+
+    from app.publication_queue.runtime import (
+        AdminPrepPhase,
+        Runtime,
+        RuntimeDeniedError,
+    )
+    from f6_tests.test_queue_supervisor import plans
+
+    due = datetime(2030, 1, 2, 14, tzinfo=UTC)
+    spec = replace(plans(due)[0].control, due=due, deadline=due + timedelta(minutes=1))
+    t = replace(
+        ticket(),
+        occurrence=spec.occurrence,
+        source=spec.source,
+        image=spec.image,
+        plan=spec.plan_hash(),
+        account=spec.generation_account,
+    )
+    env = AdminEnvelope(t.approval, t.plan, t.settings, t.expires)
+    stamp = [t.lease - timedelta(seconds=1)]
+    runtime = Runtime(spec, None, None, None, clock=lambda: stamp[0])
+    runtime.bind_admin_prep(env)
+    runtime._active_prep_ticket = t
+    persisted = [False]
+    observed = []
+
+    async def exact(candidate, *, started):
+        assert candidate == t
+        observed.append(started)
+        if started != persisted[0]:
+            raise RuntimeDeniedError()
+        return due
+
+    runtime._prep_proof = exact
+
+    async def run():
+        with pytest.raises(RuntimeDeniedError):
+            await runtime._check_prep_candidate()
+        assert observed == []
+        assert (
+            await runtime._check_prep_candidate(phase=AdminPrepPhase.BOOTSTRAP)
+            == t.lease
+        )
+        with pytest.raises(RuntimeDeniedError):
+            await runtime._check_prep_candidate(phase=AdminPrepPhase.POST_FENCE)
+        persisted[0] = True
+        assert (
+            await runtime._check_prep_candidate(phase=AdminPrepPhase.POST_FENCE)
+            == t.lease
+        )
+        with pytest.raises(RuntimeDeniedError):
+            await runtime._check_prep_candidate(phase=AdminPrepPhase.BOOTSTRAP)
+        stamp[0] = t.lease
+        with pytest.raises(RuntimeDeniedError):
+            await runtime._check_prep_candidate(phase=AdminPrepPhase.POST_FENCE)
+        runtime._active_prep_ticket = replace(t, plan="f" * 64)
+        with pytest.raises(RuntimeDeniedError):
+            await runtime._check_prep_candidate(phase=AdminPrepPhase.POST_FENCE)
+        assert observed == [False, True, True, False, True]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fate", ["false_cas", "lost_commit_ack"])
+def test_worker_never_reserves_or_generates_without_positive_fence_ack(fate):
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.publication_queue.domain import Claim, Evidence
+    from app.publication_queue.prep_worker import PreparationWorker
+
+    t = ticket()
+    claim = Claim(t.target, t.due, t.owner, t.epoch, t.group)
+    calls = []
+
+    async def before():
+        calls.append("bootstrap")
+        return Evidence(
+            t.target, t.epoch, t.account, t.model, t.lease, True, True, t.group
+        )
+
+    async def preflight(recipe):
+        calls.append("validate_recipe")
+
+    async def fence(*args):
+        calls.append("fence")
+        if fate == "lost_commit_ack":
+            raise TimeoutError("synthetic commit ACK loss")
+        return False
+
+    async def prohibited(*args, **kwargs):
+        pytest.fail("post-fence operation without positively acknowledged CAS")
+
+    queue = SimpleNamespace(prep_fence=fence, load_generation=prohibited)
+    generator = SimpleNamespace(preflight=preflight, generate=prohibited)
+
+    async def run():
+        worker = PreparationWorker(
+            queue, generator, prohibited, prohibited, before_fence=before
+        )
+        assert await worker.prep_once(acquired=claim) == "admin_prep_fence_unconfirmed"
+        assert calls == ["bootstrap", "validate_recipe", "bootstrap", "fence"]
+
+    asyncio.run(run())

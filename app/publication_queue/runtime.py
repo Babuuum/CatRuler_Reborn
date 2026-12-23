@@ -6,6 +6,7 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from time import time
 from uuid import UUID
 
@@ -31,6 +32,13 @@ from .runtime_vk import (
 )
 from .vk_queue import VKQueue
 from .vk_worker import VKWorker
+
+
+class AdminPrepPhase(Enum):
+    """Explicit, disjoint read/admission phases for one-shot preparation."""
+
+    BOOTSTRAP = False
+    POST_FENCE = True
 
 
 class RuntimeDeniedError(Exception):
@@ -341,10 +349,23 @@ class Runtime:
         require(utc(self.clock()) < end)
         return end
 
-    async def _check_prep_candidate(self, *, initial=False):
-        if type(self._active_prep_ticket) is AdminPrepTicket:
-            end = await self._prep_proof(self._active_prep_ticket, started=not initial)
-            return min(end, self._active_prep_ticket.lease)
+    async def _check_prep_candidate(self, *, phase=None):
+        if (
+            self._admin_prep is not None
+            or type(self._active_prep_ticket) is AdminPrepTicket
+        ):
+            ticket = self._active_prep_ticket
+            require(
+                self._admin_prep is not None
+                and type(ticket) is AdminPrepTicket
+                and ticket.matches_spec(self.spec)
+                and type(phase) is AdminPrepPhase
+            )
+            end = await self._prep_proof(ticket, started=phase.value)
+            end = min(end, ticket.lease, ticket.expires)
+            require(utc(self.clock()) < end)
+            return end
+        require(phase is None)
         end = await self._prep_proof()
         if self._active_prep_ticket is not None:
             e = self._prep_evidence_at(end)
@@ -475,6 +496,67 @@ class Runtime:
                 )
             ).one_or_none()
 
+    async def preparation_ready_proof(self):
+        """Read-only material proof for an exact admin control, never a send."""
+        try:
+            async with asyncio.timeout(5):
+                require(self._admin_prep is not None)
+                await self._preflight()
+                spec = self.spec
+                async with self.engine.begin() as conn:
+                    await conn.execute(text("SET TRANSACTION READ ONLY"))
+                    proven = (
+                        await conn.execute(
+                            text(
+                                """
+                                SELECT EXISTS (
+                                  SELECT 1 FROM publication_f6.appointment a
+                                  JOIN publication_f6.runtime_arm r USING(target,due)
+                                  JOIN publication_f6.target t ON t.name=a.target
+                                  WHERE (a.target,a.due,a.prepare_at,a.deadline,a.epoch,a.wall_group_id)
+                                    =(:target,:due,:prep,:end,:epoch,:group)
+                                    AND r.enabled AND r.plan_hash=:plan AND t.epoch=:epoch
+                                    AND a.state='ready' AND a.prepare_started
+                                    AND a.prep_attempts=1 AND NOT a.dispatch_started
+                                    AND a.owner IS NOT NULL AND a.lease_until IS NULL
+                                    AND a.caption IS NOT NULL AND cardinality(a.frames)=4
+                                    AND cardinality(a.frame_hashes)=4
+                                    AND (SELECT count(*) FROM publication_f6.generation_item i
+                                      WHERE (i.target,i.due)=(a.target,a.due)
+                                      AND i.account=:account AND i.reserved_owner=a.owner
+                                      AND i.status='ready'
+                                      AND i.payload_hash=encode(sha256(i.payload),'hex')
+                                      AND ((i.ordinal=0 AND i.payload=convert_to(a.caption,'UTF8'))
+                                        OR (i.ordinal BETWEEN 1 AND 4 AND i.payload=a.frames[i.ordinal]
+                                          AND i.payload_hash=a.frame_hashes[i.ordinal])))=5
+                                    AND EXISTS (SELECT 1 FROM publication_f6.event e
+                                      WHERE (e.target,e.due)=(a.target,a.due) AND e.kind='ready')
+                                )
+                                """
+                            ),
+                            dict(
+                                target=spec.target,
+                                due=spec.due,
+                                prep=spec.prepare_at,
+                                end=spec.deadline,
+                                epoch=spec.epoch,
+                                group=spec.group,
+                                plan=spec.plan_hash(),
+                                account=spec.generation_account,
+                            ),
+                        )
+                    ).scalar_one()
+                    require(proven is True)
+                    if utc(self.clock()) >= spec.due:
+                        require(
+                            await admin_prep.verify_send_on(
+                                conn, spec, self._admin_prep
+                            )
+                        )
+                return "ready_proven"
+        except Exception:
+            return "not_admitted"
+
     async def publication_proof(self):
         try:
             async with asyncio.timeout(5):
@@ -559,7 +641,10 @@ class Runtime:
             acquired = None
             if preparation_only:
                 if type(self._active_prep_ticket) is AdminPrepTicket:
-                    await self._check_prep_candidate(initial=True)
+                    try:
+                        await self._check_prep_candidate(phase=AdminPrepPhase.BOOTSTRAP)
+                    except Exception:
+                        return "admin_bootstrap_denied"
                 else:
                     await self._check_prep_candidate()
                 ticket = self._active_prep_ticket
@@ -567,12 +652,25 @@ class Runtime:
                 acquired = Claim(
                     spec.target, spec.due, ticket.owner, spec.epoch, spec.group
                 )
-            role = await self.roles.provider()
-            require(type(role) is ProviderRole and role.source == spec.entry_source)
+            try:
+                role = await self.roles.provider()
+                require(type(role) is ProviderRole and role.source == spec.entry_source)
+            except BillingEvidenceBlockedError:
+                raise
+            except Exception:
+                if self._admin_prep is not None:
+                    return "admin_bootstrap_role_denied"
+                raise
 
             async def before_generation_wire():
                 if preparation_only:
-                    await self._check_prep_candidate()
+                    await self._check_prep_candidate(
+                        phase=(
+                            AdminPrepPhase.POST_FENCE
+                            if self._admin_prep is not None
+                            else None
+                        )
+                    )
                 else:
                     await self._prep_proof()
                 if role.policy.uses_subscription_evidence:
@@ -600,13 +698,26 @@ class Runtime:
                 if role.caption_roles is not None
                 else None
             )
+
+            async def admin_bootstrap_evidence():
+                return self._prep_evidence_at(
+                    await self._check_prep_candidate(phase=AdminPrepPhase.BOOTSTRAP)
+                )
+
+            async def admin_post_fence_evidence():
+                return self._prep_evidence_at(
+                    await self._check_prep_candidate(phase=AdminPrepPhase.POST_FENCE)
+                )
+
+            admin = self._admin_prep is not None
             return await PreparationWorker(
                 queue,
                 generator,
-                self._prep_evidence,
+                admin_post_fence_evidence if admin else self._prep_evidence,
                 role.authority,
                 caption=fallback,
                 caption_version=2,
+                before_fence=admin_bootstrap_evidence if admin else None,
             ).prep_once(acquired=acquired)
         if status.state not in ("ready", "accepted"):
             return "standby"

@@ -143,10 +143,14 @@ jobs:
           run_fixture f6_tests/test_photo_grant_candidate.py
           run_fixture offline_tests/test_admin_unstarted_attestation.py
           run_fixture offline_tests/test_retirement_dba_local.py
+          run_fixture offline_tests/test_admin_prep.py
+          run_fixture offline_tests/test_admin02_protocol.py
+          run_fixture offline_tests/test_admin02_attestation.py
       - name: Verify the isolated private child handoff and persistent ownership
         run: |
           export FR6_PYTHON="$(poetry env info --executable)"
           bash offline_tests/run_prep_handoff_subprocess.sh
+          bash offline_tests/run_admin02_receipt.sh
       - name: Require both F6 tests including PostgreSQL 16 and VK fixture cases
         run: |
           podman --remote=false pull docker.io/library/postgres:16-alpine
@@ -159,9 +163,38 @@ jobs:
           bash offline_tests/run_publication_f6_pg.sh --admin-prep-durable
           bash offline_tests/run_publication_f6_pg.sh --admin-unstarted-durable
           bash offline_tests/run_publication_f6_pg.sh --dba-retirement-local-durable
+          bash offline_tests/run_publication_f6_pg.sh --admin02-retirement-durable
+          bash offline_tests/run_publication_f6_pg.sh --dba-admin02-retirement-local-durable
+
+  admin02-composition:
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [good, wrong-wall, lost-ack, caption-lost-ack, kill-before-upload-wire, kill-after-first-upload-receipt]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.REVIEW_SHA }}
+          persist-credentials: false
+      - name: Verify event revision
+        run: test "$(git rev-parse HEAD)" = "$REVIEW_SHA"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - name: Install locked test environment
+        run: |
+          python -m pip install poetry==2.1.4
+          poetry install --with dev,test --no-root --no-interaction
+      - name: Run exact admin control through actual protected CLI and socket-only PG16
+        run: |
+          podman --remote=false pull docker.io/library/postgres:16-alpine
+          export FR6_PYTHON="$(poetry env info --executable)"
+          bash offline_tests/run_admin02_joint.sh "${{ matrix.case }}"
 
   candidate:
-    needs: checks
+    needs: [checks, admin02-composition]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

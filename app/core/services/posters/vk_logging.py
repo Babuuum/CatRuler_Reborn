@@ -9,6 +9,7 @@ import structlog
 
 logger = structlog.get_logger(__name__)
 _SCOPE = ContextVar("vk_pipeline_scope", default=(None, None))
+_QUEUE_CHILD_NO_IO = ContextVar("vk_queue_child_no_io", default=False)
 _STAGES = {
     "generation",
     "redis",
@@ -131,6 +132,21 @@ _REASONS = {"missing", "invalid", "expired", "not_classified"}
 
 
 @contextmanager
+def queue_child_no_io():
+    """Only the fixed CLI's private status pipe is reserved for output.
+
+    The queue persists the externally significant stages in its own DB
+    ledger. Never touch, format or reconfigure generic VK event loggers in
+    that child: their default sink may be the parent's strict status pipe.
+    """
+    token = _QUEUE_CHILD_NO_IO.set(True)
+    try:
+        yield
+    finally:
+        _QUEUE_CHILD_NO_IO.reset(token)
+
+
+@contextmanager
 def vk_scope(*, guid=None, frame=None):
     old_guid, old_frame = _SCOPE.get()
     if not isinstance(guid, str) or not re.fullmatch(r"[a-f0-9]{32}", guid):
@@ -156,6 +172,8 @@ def vk_event(
     reason=None,
     attempt=None,
 ):
+    if _QUEUE_CHILD_NO_IO.get():
+        return
     if stage not in _STAGES or outcome not in _OUTCOMES:
         return
     guid, frame = _SCOPE.get()
