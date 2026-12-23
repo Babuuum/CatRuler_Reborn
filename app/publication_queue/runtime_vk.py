@@ -21,6 +21,7 @@ from app.core.services.posters.vk_auth import (
 from .photo_broker import BrokerPhotoSource
 from .photo_grant_candidate import Active, Directory, Scope, _read
 from .vk_contract import Observation, PhotoRef, positive
+from .vk_diagnostics import Guard, Mark, denied, failed, mark, observe_vk_error
 
 _PHOTO_HOST = "api.vk.ru"
 _WALL_HOST = "api.vk.com"
@@ -32,8 +33,9 @@ class VKRoleError(Exception):
     pass
 
 
-def check(ok):
+def check(ok, *, guard=Guard.NONE):
     if not ok:
+        denied(guard)
         raise VKRoleError("scoped_vk_role_denied")
 
 
@@ -255,22 +257,72 @@ class VKPhotoVerifier:
         return await asyncio.to_thread(self._verify, scope, token)
 
 
+class _CloseObserver(httpx.AsyncByteStream):
+    def __init__(self, stream):
+        self.stream = stream
+        self.close_failed = False
+
+    def __aiter__(self):
+        return self.stream.__aiter__()
+
+    async def aclose(self):
+        try:
+            await self.stream.aclose()
+        except BaseException as exc:
+            self.close_failed = True
+            mark(Mark.CLOSE_FAILED)
+            failed(exc)
+            raise
+        mark(Mark.CLOSE_OK)
+
+
 async def _bounded_response(response):
+    stream = response.stream
+    observer = (
+        _CloseObserver(stream) if isinstance(stream, httpx.AsyncByteStream) else None
+    )
+    if observer is not None:
+        response.stream = observer
     try:
         check(not response.headers.get("content-encoding"))
+        mark(Mark.ENCODING_OK)
         if response.is_stream_consumed:
             body = response.content
         else:
             body = bytearray()
-            async for chunk in response.aiter_raw():
-                check(len(body) + len(chunk) <= _MAX_RESPONSE)
-                body.extend(chunk)
-        check(len(body) <= _MAX_RESPONSE)
+            size_denied = False
+            try:
+                async for chunk in response.aiter_raw():
+                    size = len(body) + len(chunk)
+                    size_denied = size > _MAX_RESPONSE
+                    _check_size(size)
+                    body.extend(chunk)
+            except BaseException as exc:
+                if not size_denied and not (observer and observer.close_failed):
+                    mark(Mark.STREAM_FAILED)
+                    failed(exc)
+                raise
+        _check_size(len(body))
+        mark(Mark.BODY_OK)
         return httpx.Response(
             response.status_code, headers=response.headers, content=bytes(body)
         )
     finally:
-        await response.aclose()
+        try:
+            await response.aclose()
+        except BaseException as exc:
+            mark(Mark.CLOSE_FAILED)
+            failed(exc)
+            raise
+        finally:
+            if observer is not None:
+                response.stream = stream
+
+
+def _check_size(size):
+    if size > _MAX_RESPONSE:
+        mark(Mark.SIZE_DENIED)
+    check(size <= _MAX_RESPONSE)
 
 
 def _endpoint(host, method):
@@ -278,11 +330,13 @@ def _endpoint(host, method):
 
 
 def _token_form(request):
+    mark(Mark.FORM)
     check(request.headers.get("content-type") == "application/x-www-form-urlencoded")
     form = parse_qsl(
         request.content.decode("ascii"), strict_parsing=True, max_num_fields=16
     )
     check(len(form) == len(dict(form)))
+    mark(Mark.FORM_OK)
     return dict(form)
 
 
@@ -316,14 +370,15 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
         )
 
     async def handle_async_request(self, request):
+        mark(Mark.BOUND)
         check(
             request.method == "POST"
             and request.url.scheme == "https"
             and not request.url.userinfo
             and not request.url.fragment
             and not request.headers.get("authorization")
-            and self._current() is True
         )
+        check(self._current() is True, guard=Guard.STALE_CURRENT)
         grant = request.url == _endpoint(_PHOTO_HOST, "photos.getWallUploadServer")
         save = request.url == _endpoint(_PHOTO_HOST, "photos.saveWallPhoto")
         wall = request.url == _endpoint(_WALL_HOST, "wall.post")
@@ -332,7 +387,7 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
             check(form.get("access_token") == (self._wall if wall else self._photo))
             check(form.get("v") == _VERSION)
             if wall:
-                check(self._reader_current() is True)
+                check(self._reader_current() is True, guard=Guard.STALE_CURRENT)
                 check(
                     form.get("owner_id") == "-" + self._group
                     and form.get("from_group") == "1"
@@ -342,16 +397,21 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
             self._upload = None
         else:
             check(
-                self._upload is not None
-                and request.url == self._upload
-                and request.headers.get("content-type", "").startswith(
+                self._upload is not None and request.url == self._upload,
+                guard=Guard.UPLOAD_CAPABILITY,
+            )
+            check(
+                request.headers.get("content-type", "").startswith(
                     "multipart/form-data;"
-                )
+                ),
+                guard=Guard.NON_MULTIPART,
             )
             self._upload = None
+        mark(Mark.BOUND_OK)
         request.headers["accept-encoding"] = "identity"
         if self._transport is None:
             self._transport = self._transport_factory()
+        mark(Mark.DELEGATE)
         response = await _bounded_response(
             await self._transport.handle_async_request(request)
         )
@@ -367,6 +427,7 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
                         and not parsed.path.startswith("/method/")
                     ):
                         self._upload = parsed
+                        mark(Mark.GRANT_ARMED)
             except (KeyError, ValueError, TypeError):
                 pass
         return response
@@ -386,11 +447,19 @@ class WallRead:
 
     async def _record(self, owner, post):
         check(type(owner) in (int,) and owner == -self._group and positive(post))
-        check(self._current is None or self._current() is True)
+        check(
+            self._current is None or self._current() is True, guard=Guard.STALE_CURRENT
+        )
         transport = self._transport_factory()
 
         async def bounded(req):
-            check(self._current is None or self._current() is True)
+            mark(Mark.BOUND)
+            check(
+                self._current is None or self._current() is True,
+                guard=Guard.STALE_CURRENT,
+            )
+            mark(Mark.BOUND_OK)
+            mark(Mark.DELEGATE)
             return await _bounded_response(await transport.handle_async_request(req))
 
         try:
@@ -400,6 +469,7 @@ class WallRead:
                 follow_redirects=False,
                 timeout=httpx.Timeout(10, connect=5),
             ) as client:
+                mark(Mark.CLIENT)
                 response = await client.post(
                     _endpoint(_WALL_HOST, "wall.getById"),
                     headers={"accept-encoding": "identity"},
@@ -409,31 +479,50 @@ class WallRead:
                         "v": _VERSION,
                     },
                 )
-            check(self._current is None or self._current() is True)
+            check(
+                self._current is None or self._current() is True,
+                guard=Guard.STALE_CURRENT,
+            )
             check(response.status_code == 200)
             result = response.json()
+            mark(Mark.JSON_OK)
+            if type(result) in (dict,) and result.keys() == {"error"}:
+                error = result["error"]
+                if (
+                    type(error) in (dict,)
+                    and error.keys() <= {"error_code", "error_msg"}
+                    and type(error.get("error_msg", "")) in (str,)
+                ):
+                    observe_vk_error(error.get("error_code"))
             check(type(result) in (dict,) and set(result) == {"response"})
             posts = result["response"]
             if type(posts) in (dict,):
                 posts = posts["items"]
             check(type(posts) in (list,) and len(posts) == 1)
             item = posts[0]
+            check(type(item["owner_id"]) in (int,) and item["owner_id"] == owner)
+            mark(Mark.OWNER_OK)
+            check(type(item["id"]) in (int,) and item["id"] == post)
+            mark(Mark.POST_OK)
             check(
-                type(item["owner_id"]) in (int,)
-                and item["owner_id"] == owner
-                and type(item["id"]) in (int,)
-                and item["id"] == post
-                and type(item.get("is_deleted", 0)) in (int,)
+                type(item.get("is_deleted", 0)) in (int,)
                 and item.get("is_deleted", 0) == 0
                 and type(item.get("is_archived", 0)) in (bool, int)
                 and item.get("is_archived", 0) in (False, 0)
-                and type(item.get("text")) in (str,)
             )
+            mark(Mark.VISIBLE)
+            check(type(item.get("text")) in (str,))
             return item
-        except Exception:
+        except Exception as exc:
+            failed(exc)
             raise VKRoleError("independent_wall_read_unverified") from None
         finally:
-            await transport.aclose()
+            try:
+                await transport.aclose()
+            except BaseException as exc:
+                mark(Mark.TRANSPORT_CLOSE_FAILED)
+                failed(exc)
+                raise
 
     async def probe(self, post):
         await self._record(-self._group, post)
@@ -451,6 +540,7 @@ class WallRead:
                 PhotoRef(a["photo"]["owner_id"], a["photo"]["id"]) for a in attachments
             )
             check(len(set(refs)) == 4)
+            mark(Mark.SHAPE_OK)
             return Observation(
                 owner, post, self._clock(), True, refs, item["text"], invocation
             )

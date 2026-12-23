@@ -30,6 +30,7 @@ from .runtime_vk import (
     WallRead,
     role_secret,
 )
+from .vk_diagnostics import Guard, Mark, denied, failed, headers, mark
 from .vk_queue import VKQueue
 from .vk_worker import VKWorker
 
@@ -172,10 +173,26 @@ class _GatedTransport(httpx.AsyncBaseTransport):
         self._inner = None
 
     async def handle_async_request(self, request):
-        await self._check()
+        mark(Mark.GATE)
+        try:
+            await self._check()
+        except RuntimeDeniedError:
+            denied(Guard.SCOPE_DENIED)
+            raise
+        mark(Mark.GATE_OK)
         if self._inner is None:
+            mark(Mark.FACTORY)
             self._inner = self._factory()
-        return await self._inner.handle_async_request(request)
+        handle = self._inner.handle_async_request
+        mark(Mark.INNER)
+        try:
+            response = await handle(request)
+        except BaseException as exc:
+            failed(exc)
+            raise
+        if isinstance(response, httpx.Response):
+            headers(response.status_code)
+        return response
 
     async def aclose(self):
         if self._inner is not None:

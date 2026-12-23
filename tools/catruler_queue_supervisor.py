@@ -33,6 +33,7 @@ from app.publication_queue.child_protocol import (
     EXPIRY_OK,
     PrepTicket,
     decode_status,
+    exit_code,
     read_prep_ticket,
     send_prep_ticket,
 )
@@ -51,6 +52,7 @@ from app.publication_queue.photo_broker import (
     serve as serve_photo,
 )
 from app.publication_queue.runtime import RuntimeSpec, require
+from app.publication_queue.vk_diagnostic_ipc import open_handoff
 from app.services.cloudflare_billing_evidence import MODE
 from tools.catruler_queue_install import load_plan
 
@@ -1185,6 +1187,23 @@ def _launch_prepared_child(spec, stack, payload, fds, mode, prep_ticket, admin, 
             if inflight is not None:
                 os.close(inflight)
             return "cleanup_unresolved"
+    diagnostics = None
+    if mode == "run-once":
+        try:
+            diagnostics = open_handoff(stack)
+            if diagnostics is not None:
+                descriptor = diagnostics.sender.fileno()
+                argv.extend(
+                    (
+                        "--vk-diagnostic-fd",
+                        str(descriptor),
+                        "--vk-diagnostic-invocation",
+                        str(diagnostics.invocation),
+                    )
+                )
+                fds = (*fds, descriptor)
+        except Exception:
+            diagnostics = None
     try:
         # After entering Popen even an exception is not evidence that no
         # child existed. Keep the durable fence closed in that case.
@@ -1204,6 +1223,7 @@ def _launch_prepared_child(spec, stack, payload, fds, mode, prep_ticket, admin, 
             fence,
             inflight,
             raw,
+            diagnostics=diagnostics,
         )
     except Exception:
         return "cleanup_unresolved" if inflight is not None else "child_protocol_failed"
@@ -1228,6 +1248,8 @@ def _launch_owned(
     fence,
     inflight,
     raw,
+    *,
+    diagnostics=None,
 ):
     proc = server = None
     status = "cleanup_unresolved" if inflight is not None else "child_launch_failed"
@@ -1248,6 +1270,11 @@ def _launch_owned(
             text=False,
         )
         status = "child_protocol_failed"
+        if diagnostics is not None:
+            try:
+                diagnostics.sender.close()
+            except OSError:
+                pass
         if receipt_child is not None:
             receipt_child.close()
         if photo_parent is not None:
@@ -1306,6 +1333,11 @@ def _launch_owned(
             fence.clear(inflight, raw)
         except Exception:
             return "cleanup_unresolved"
+    if diagnostics is not None and exit_code(mode, status) is not None:
+        try:
+            diagnostics.forward(spec, (proc.pid, role.pw_uid, role.pw_gid))
+        except Exception:
+            pass
     return status
 
 

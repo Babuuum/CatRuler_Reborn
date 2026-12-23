@@ -1,6 +1,7 @@
 import asyncio
 import re
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 import httpx
@@ -9,6 +10,7 @@ import structlog
 from app.core.services.posters.vk_auth import trusted_upload_url
 from app.core.services.posters.vk_logging import vk_event, vk_http_post, vk_scope
 from app.core.settings import get_settings
+from app.publication_queue.vk_diagnostics import Mark, Op, mark, observe_vk_error
 
 logger = structlog.get_logger(__name__)
 
@@ -183,9 +185,11 @@ def _invalid_constant(value):
 
 def _body(response, strict):
     if strict:
-        return response.json(
+        value = response.json(
             object_pairs_hook=_unique_fields, parse_constant=_invalid_constant
         )
+        mark(Mark.JSON_OK)
+        return value
     return response.json()
 
 
@@ -214,6 +218,8 @@ def _payload(response, *, strict, wall=False):
                 or not isinstance(error.get("error_msg", ""), str)
             ):
                 raise ValueError
+            mark(Mark.REJECTED)
+            observe_vk_error(code)
             return VKRejection(code)
         if wall or strict:
             raise ValueError
@@ -226,6 +232,7 @@ _TEMP_TRANSIENT = {404, 500, 502, 503, 504}
 async def _vk_call(client, stage, url, *, on_start, **kwargs):
     if on_start is not None:
         on_start(stage)
+    mark(Mark.CLIENT)
     return await vk_http_post(client, stage, url, **kwargs)
 
 
@@ -506,90 +513,96 @@ class VKAdapter(BaseAdapter):
         strict=False,
         on_start=None,
         used_urls=None,
+        diagnostic_scope=None,
     ):
         """One fresh grant and at most one upload. No sleeping or looping."""
         png = image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
         name, mime = ("image.png", "image/png") if png else ("image.jpg", "image/jpeg")
-        grant = await _vk_call(
-            client,
-            "upload_address",
-            base.format(method="photos.getWallUploadServer"),
-            data=params,
-            attempt=attempt,
-            on_start=on_start,
-        )
-        grant.raise_for_status()
-        grant_data = (
-            _payload(grant, strict=True) if strict else grant.json()["response"]
-        )
-        if isinstance(grant_data, VKRejection):
-            return grant_data
-        if strict and {
-            "error",
-            "response",
-            "error_code",
-            "post_id",
-            "photo",
-            "hash",
-        }.intersection(grant_data):
-            raise ValueError
-        upload_url = grant_data["upload_url"]
-        if not isinstance(upload_url, str) or not trusted_upload_url(upload_url):
-            return None
-        if used_urls is not None:
-            endpoint = httpx.URL(upload_url).copy_with(fragment=None)
-            if endpoint in used_urls:
-                return None
-            used_urls.add(endpoint)
-        try:
-            response = await _vk_call(
+        with diagnostic_scope(Op.GRANT) if diagnostic_scope else nullcontext():
+            grant = await _vk_call(
                 client,
-                "upload",
-                upload_url,
-                files={"photo": (name, image_bytes, mime)},
+                "upload_address",
+                base.format(method="photos.getWallUploadServer"),
+                data=params,
                 attempt=attempt,
                 on_start=on_start,
             )
-            if strict and response.status_code in _TEMP_TRANSIENT:
-                # A body may contradict the status. Never replay ambiguous evidence.
-                if response.content:
-                    return None
-                return RetryUpload(response.status_code)
-            response.raise_for_status()
-            uploaded = _body(response, strict)
-            if strict and isinstance(uploaded, dict) and "error" in uploaded:
-                return _payload(response, strict=True)
-            if strict and not (
-                isinstance(uploaded, dict)
-                and uploaded.keys() == {"photo", "server", "hash"}
-                and isinstance(uploaded.get("photo"), str)
-                and uploaded["photo"].strip() not in ("", "[]")
-                and isinstance(uploaded.get("hash"), str)
-                and uploaded["hash"].strip()
-                and type(uploaded.get("server")) in (int,)
-                and uploaded["server"] > 0
-            ):
+            grant.raise_for_status()
+            grant_data = (
+                _payload(grant, strict=True) if strict else grant.json()["response"]
+            )
+            if isinstance(grant_data, VKRejection):
+                return grant_data
+            if strict and {
+                "error",
+                "response",
+                "error_code",
+                "post_id",
+                "photo",
+                "hash",
+            }.intersection(grant_data):
+                raise ValueError
+            upload_url = grant_data["upload_url"]
+            if not isinstance(upload_url, str) or not trusted_upload_url(upload_url):
                 return None
-            return uploaded
-        except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
-            # A temporary upload URL can disappear after it is issued.
-            if strict or status not in _TEMP_TRANSIENT:
-                raise
-        except (
-            httpx.ConnectError,
-            httpx.TimeoutException,
-            httpx.RemoteProtocolError,
-        ):
-            if strict:
-                raise
-            status = None
-        except ValueError:
-            if strict:
-                raise
-            status = response.status_code
-            vk_event("upload", "malformed", http_status=status, attempt=attempt)
-        return RetryUpload(status)
+            if used_urls is not None:
+                endpoint = httpx.URL(upload_url).copy_with(fragment=None)
+                if endpoint in used_urls:
+                    return None
+                used_urls.add(endpoint)
+            mark(Mark.SHAPE_OK | Mark.OK)
+        with diagnostic_scope(Op.UPLOAD) if diagnostic_scope else nullcontext():
+            try:
+                response = await _vk_call(
+                    client,
+                    "upload",
+                    upload_url,
+                    files={"photo": (name, image_bytes, mime)},
+                    attempt=attempt,
+                    on_start=on_start,
+                )
+                if strict and response.status_code in _TEMP_TRANSIENT:
+                    # A body may contradict the status. Never replay ambiguous evidence.
+                    if response.content:
+                        return None
+                    mark(Mark.RETRY)
+                    return RetryUpload(response.status_code)
+                response.raise_for_status()
+                uploaded = _body(response, strict)
+                if strict and isinstance(uploaded, dict) and "error" in uploaded:
+                    return _payload(response, strict=True)
+                if strict and not (
+                    isinstance(uploaded, dict)
+                    and uploaded.keys() == {"photo", "server", "hash"}
+                    and isinstance(uploaded.get("photo"), str)
+                    and uploaded["photo"].strip() not in ("", "[]")
+                    and isinstance(uploaded.get("hash"), str)
+                    and uploaded["hash"].strip()
+                    and type(uploaded.get("server")) in (int,)
+                    and uploaded["server"] > 0
+                ):
+                    return None
+                mark(Mark.SHAPE_OK | Mark.OK)
+                return uploaded
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                # A temporary upload URL can disappear after it is issued.
+                if strict or status not in _TEMP_TRANSIENT:
+                    raise
+            except (
+                httpx.ConnectError,
+                httpx.TimeoutException,
+                httpx.RemoteProtocolError,
+            ):
+                if strict:
+                    raise
+                status = None
+            except ValueError:
+                if strict:
+                    raise
+                status = response.status_code
+                vk_event("upload", "malformed", http_status=status, attempt=attempt)
+            return RetryUpload(status)
 
     async def _save_once(
         self,
@@ -648,6 +661,7 @@ class VKAdapter(BaseAdapter):
             "photo_id",
         }.intersection(photo):
             raise ValueError
+        mark(Mark.SHAPE_OK | Mark.OK)
         return VKPhoto(owner, photo_id, access_key or None)
 
     @staticmethod
@@ -699,6 +713,7 @@ class VKAdapter(BaseAdapter):
             value = payload["post_id"]
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError
+            mark(Mark.SHAPE_OK | Mark.OK)
             return value
         except (ValueError, KeyError, TypeError):
             return None

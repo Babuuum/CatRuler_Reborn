@@ -4,6 +4,7 @@ from time import time
 
 from .vk_adapter import QueueVK, verify
 from .vk_contract import Committed
+from .vk_diagnostics import Mark, Op, mark, operation
 from .vk_queue import BlockedError, VKQueue
 
 
@@ -45,7 +46,9 @@ class VKWorker:
                 pending = None
             return None
 
-        adapter = QueueVK(lease.attempt, self.wire, self.transport, commit)
+        adapter = QueueVK(
+            lease.attempt, self.wire, self.transport, commit, diagnostic_lease=lease
+        )
         saved = []
         try:
             for ordinal in range(1, 5):
@@ -74,9 +77,12 @@ class VKWorker:
             lease, known = snapshot
             if lease.target != target:
                 return "no_known_receipt"
-            if await verify(known, self.read, lambda: int(time())):
-                await self.queue.known(due, confirm=snapshot)
-                return "confirmed"
-            return "accepted_unverified"
+            with operation(lease, Op.VERIFY, known_post=known.post):
+                if await verify(known, self.read, lambda: int(time())):
+                    mark(Mark.MATCH)
+                    await self.queue.known(due, confirm=snapshot)
+                    mark(Mark.CONFIRMED)
+                    return "confirmed"
+                return "accepted_unverified"
         except BlockedError:
             return "no_known_receipt"

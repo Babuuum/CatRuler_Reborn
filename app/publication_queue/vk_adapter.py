@@ -3,6 +3,7 @@
 import asyncio
 import math
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import replace
 from time import monotonic
@@ -33,6 +34,7 @@ from .vk_contract import (
     Wire,
     positive,
 )
+from .vk_diagnostics import Mark, Op, failed, observed, operation
 
 
 async def verify(
@@ -62,21 +64,24 @@ async def verify(
             and math.isfinite(elapsed)
             and 0 <= elapsed <= 30
             and abs((end - start) - elapsed) <= 1
-            and start <= item.observed <= end
+            and observed(start <= item.observed <= end, Mark.TIMING_OK)
             and item.visible is True
             and type(item.owner) in (int,)
             and item.owner == owner
             and positive(item.post)
             and item.post == known.post
             and type(item.caption) in (str,)
-            and item.caption == known.attempt.material.caption
+            and observed(
+                item.caption == known.attempt.material.caption, Mark.CAPTION_OK
+            )
             and type(item.refs) is tuple
             and len(item.refs) == 4
             and all(type(ref) is PhotoRef for ref in item.refs)
             and len(set(item.refs)) == 4
-            and item.refs == known.refs
+            and observed(item.refs == known.refs, Mark.PHOTOS_OK)
         )
-    except (Exception, asyncio.CancelledError):
+    except (Exception, asyncio.CancelledError) as exc:
+        failed(exc)
         return False
 
 
@@ -87,6 +92,7 @@ class _Dispatch:
         self.stage = stage
         self.wire = Wire.NOT_STARTED
         self.prior: list[StageResult] = []
+        self.evidence = None
 
     def start(self, method):
         if method == "upload":
@@ -121,6 +127,7 @@ class QueueVK:
         commit: Callable[[Intent], Awaitable[Committed | None]],
         *,
         qualified: frozenset[tuple[str, int]] = frozenset(),
+        diagnostic_lease=None,
     ):
         platform = wire.platform
         if not (
@@ -143,6 +150,7 @@ class QueueVK:
         self._transport = transport
         self._commit = commit
         self._qualified = qualified
+        self._diagnostic_lease = diagnostic_lease
         self._started: set[int] = set()
         self._photos: dict[int, tuple[Saved, VKPhoto]] = {}
         self._closed = False
@@ -170,11 +178,22 @@ class QueueVK:
         except (Exception, asyncio.CancelledError):
             return False
 
+    @contextmanager
+    def _diagnostic(self, dispatch, op, ordinal=0, seq=1):
+        if self._diagnostic_lease is None:
+            yield
+        else:
+            with operation(self._diagnostic_lease, op, ordinal, seq) as evidence:
+                dispatch.evidence = evidence
+                yield
+
     def _error(self, dispatch: _Dispatch, reply) -> Result:
         if (
             isinstance(reply, VKRejection)
             and (dispatch.stage, reply.code) in self._qualified
         ):
+            if dispatch.evidence is not None:
+                dispatch.evidence.marks |= Mark.QUALIFIED
             return dispatch.finish(Outcome.REJECTED, Reason.QUALIFIED)
         return dispatch.failure()
 
@@ -211,6 +230,9 @@ class QueueVK:
                         strict=True,
                         on_start=dispatch.start,
                         used_urls=used_urls,
+                        diagnostic_scope=lambda op: self._diagnostic(
+                            dispatch, op, ordinal, number
+                        ),
                     )
                     if isinstance(uploaded, RetryUpload):
                         if number == 3:
@@ -229,11 +251,17 @@ class QueueVK:
                     Intent(attempt, "save", ordinal, prior=tuple(dispatch.prior))
                 ):
                     return dispatch.stopped(Reason.UNCONFIRMED)
-                photo = await self._wire._save_once(
-                    client, base, params, uploaded, strict=True, on_start=dispatch.start
-                )
-                if not isinstance(photo, VKPhoto):
-                    return self._error(dispatch, photo)
+                with self._diagnostic(dispatch, Op.SAVE, ordinal):
+                    photo = await self._wire._save_once(
+                        client,
+                        base,
+                        params,
+                        uploaded,
+                        strict=True,
+                        on_start=dispatch.start,
+                    )
+                    if not isinstance(photo, VKPhoto):
+                        return self._error(dispatch, photo)
                 saved = Saved(
                     attempt,
                     ordinal,
@@ -277,17 +305,20 @@ class QueueVK:
             async with self._client() as client:
                 if not await self._confirmed(Intent(self._attempt, "wall", refs=refs)):
                     return dispatch.stopped(Reason.UNCONFIRMED)
-                attachments = ",".join(self._photos[i][1].render() for i in range(1, 5))
-                post = await self._wire._wall_once(
-                    client,
-                    self._attempt.material.caption,
-                    attachments,
-                    guid=self._attempt.key.hex,
-                    strict=True,
-                    on_start=dispatch.start,
-                )
-                if isinstance(post, VKRejection) or post is None:
-                    return self._error(dispatch, post)
+                with self._diagnostic(dispatch, Op.WALL):
+                    attachments = ",".join(
+                        self._photos[i][1].render() for i in range(1, 5)
+                    )
+                    post = await self._wire._wall_once(
+                        client,
+                        self._attempt.material.caption,
+                        attachments,
+                        guid=self._attempt.key.hex,
+                        strict=True,
+                        on_start=dispatch.start,
+                    )
+                    if isinstance(post, VKRejection) or post is None:
+                        return self._error(dispatch, post)
                 return dispatch.finish(
                     Outcome.OK, Reason.SUCCESS, KnownPost(self._attempt, post, refs)
                 )

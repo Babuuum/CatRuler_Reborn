@@ -26,6 +26,7 @@ from app.publication_queue.deployment_resolver import (
 )
 from app.publication_queue.expiry import reconcile
 from app.publication_queue.runtime import Runtime, RuntimeSpec
+from app.publication_queue.vk_diagnostics import Collector, capsule, collect
 
 _MAX_SPEC = 8192
 
@@ -53,6 +54,45 @@ def parse_spec(fields):
     return RuntimeSpec(**fields)
 
 
+def _diagnostic_sender(args):
+    fd = getattr(args, "vk_diagnostic_fd", None)
+    reserved = (
+        args.spec_fd,
+        args.provision_fd,
+        args.claim_fd,
+        getattr(args, "admin_fd", None),
+    )
+    if args.mode != "run-once" or type(fd) not in (str, int):
+        return None
+    try:
+        fd = int(fd)
+        if fd <= 2 or fd in reserved:
+            return None
+        duplicate = os.dup(fd)
+        try:
+            sender = socket.socket(fileno=duplicate)
+        except OSError:
+            os.close(duplicate)
+            return None
+        with sender:
+            if (
+                sender.family != socket.AF_UNIX
+                or sender.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+                != socket.SOCK_DGRAM
+                or sender.getsockname() != ""
+                or sender.getpeername() != ""
+                or os.get_blocking(fd)
+            ):
+                return None
+            os.set_inheritable(fd, False)
+            invocation = UUID(getattr(args, "vk_diagnostic_invocation", None))
+            if invocation.int:
+                return sender.dup(), invocation
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        pass
+    return None
+
+
 async def execute(args):
     if args.mode is None:
         return "disabled"
@@ -65,7 +105,12 @@ async def execute(args):
     ):
         return "not_admitted"
     runtime = None
+    diagnostics = sender = None
+    diagnostic_ready = False
     try:
+        handoff = _diagnostic_sender(args)
+        if handoff is not None:
+            sender, invocation = handoff
         spec = read_spec(args.spec_fd)
         claim_fd = args.claim_fd
         admin_fd = getattr(args, "admin_fd", None)
@@ -167,24 +212,45 @@ async def execute(args):
             return await runtime.prepare_from_claim(ticket)
         if args.mode == "publication-proof":
             return await runtime.publication_proof()
+        if sender is not None:
+            diagnostics = Collector(spec.target, spec.due, spec.occurrence, invocation)
         status = "standby"
         async with asyncio.timeout(135):
             for turn in range(args.ticks):
-                status = await runtime.publish_once()
+                with collect(diagnostics):
+                    status = await runtime.publish_once()
                 if status not in ("standby", "ready", "idle"):
                     break
                 if turn + 1 < args.ticks:
                     await asyncio.sleep(1)
+        diagnostic_ready = exit_code(args.mode, status) is not None
         return status
     except Exception:
         return "not_admitted"
     finally:
-        if type(runtime) is Runtime:
-            try:
-                await runtime.aclose()
-            except Exception:
-                # The CLI is exiting; never leak driver/credential diagnostics.
-                pass
+        try:
+            if type(runtime) is Runtime:
+                try:
+                    await runtime.aclose()
+                except Exception:
+                    diagnostic_ready = False
+            else:
+                diagnostic_ready = False
+        except BaseException:
+            diagnostic_ready = False
+            raise
+        finally:
+            if sender is not None:
+                try:
+                    with sender:
+                        if diagnostic_ready and diagnostics is not None:
+                            packet = capsule(diagnostics)
+                            if packet:
+                                sender.send(
+                                    packet, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL
+                                )
+                except Exception:
+                    pass
 
 
 def parse(argv=None):
@@ -210,6 +276,8 @@ def parse(argv=None):
     parser.add_argument("--resolver")
     parser.add_argument("--claim-fd", type=int)
     parser.add_argument("--admin-fd", type=int)
+    parser.add_argument("--vk-diagnostic-fd", nargs="?")
+    parser.add_argument("--vk-diagnostic-invocation", nargs="?")
     parser.add_argument("--ticks", type=int, default=1)
     return parser.parse_args(argv)
 
