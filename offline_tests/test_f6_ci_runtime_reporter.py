@@ -21,6 +21,9 @@ def test_ordered_map_retains_stable_failure_aliases():
     ):
         assert aliases[node] == alias
     assert len(files) == 13
+    root = Path(__file__).resolve().parents[1]
+    expected = files | reporter.EXTRA
+    assert {name: reporter.tracked_blob(root, name) for name in expected} == expected
 
 
 def test_identity_rejects_bad_source_digest(tmp_path):
@@ -74,46 +77,46 @@ def _functions():
     ("frames", "output"),
     [
         (
-            [("scenario", 183), ("admit", 225), ("open", 187)],
+            [("scenario", 184), ("admit", 225), ("open", 187)],
             ("writer_connect", "scenario"),
         ),
         (
-            [("scenario", 183), ("admit", 225), ("open", 191)],
+            [("scenario", 184), ("admit", 225), ("open", 191)],
             ("observer_connect", "scenario"),
         ),
         (
-            [("scenario", 183), ("admit", 225), ("open", 193)],
+            [("scenario", 184), ("admit", 225), ("open", 193)],
             ("writer_identity", "scenario"),
         ),
         (
-            [("scenario", 183), ("admit", 225), ("open", 195)],
+            [("scenario", 184), ("admit", 225), ("open", 195)],
             ("observer_identity", "scenario"),
         ),
         (
-            [("t_check", 358), ("scenario", 183), ("admit", 262), ("open", 187)],
+            [("t_check", 358), ("scenario", 184), ("admit", 262), ("open", 187)],
             ("fresh_writer_connect", "synthetic"),
         ),
         (
-            [("scenario", 183), ("admit", 233), ("unwind", 216), ("dispose", 207)],
+            [("scenario", 184), ("admit", 233), ("unwind", 216), ("dispose", 207)],
             ("unwind_dispose", "scenario"),
         ),
-        ([("scenario", 183), ("admit", 242)], ("recovery_gate", "scenario")),
-        ([("scenario", 183), ("admit", 260)], ("unknown", "scenario")),
+        ([("scenario", 184), ("admit", 242)], ("recovery_gate", "scenario")),
+        ([("scenario", 184), ("admit", 260)], ("unknown", "scenario")),
         (
-            [("scenario", 183), ("admit", 258), ("owned_proof", 106)],
+            [("scenario", 184), ("admit", 258), ("owned_proof", 106)],
             ("proof_before", "owned_controller"),
         ),
         (
-            [("scenario", 183), ("admit", 263), ("owned_proof", 106)],
+            [("scenario", 184), ("admit", 263), ("owned_proof", 106)],
             ("proof_after", "owned_controller"),
         ),
         (
-            [("t_check", 358), ("scenario", 183), ("admit", 258), ("t_prove", 366)],
+            [("t_check", 358), ("scenario", 184), ("admit", 258), ("t_prove", 366)],
             ("synthetic_proof", "synthetic"),
         ),
         ([("t_check", 361)], ("synthetic_recovery_assertion", "synthetic")),
-        ([("scenario", 188)], ("schema_setup_unresolved", "unknown")),
-        ([("scenario", 210), ("verify", 154)], ("schema_cleanup_identity", "unknown")),
+        ([("scenario", 189)], ("schema_setup_unresolved", "unknown")),
+        ([("scenario", 216), ("verify", 154)], ("schema_cleanup_identity", "unknown")),
         ([("q_check", 382)], ("worker_status", "unknown")),
         ([("q_check", 390)], ("diagnostic_query_or_cardinality", "unknown")),
         ([("q_check", 400)], ("diagnostic_tuple", "unknown")),
@@ -513,22 +516,26 @@ def test_micro_mapping_requires_exact_code_position_and_helper():
     context_at = next(
         offset
         for offset, value in pairs.items()
-        if value == (185, "pair_context_unresolved")
+        if value == (186, "pair_context_unresolved")
     )
     assert reporter.point(
-        owners, [(scenario, 185, context_at), (owners["pair_exit"].replace(), 202, 64)]
+        owners, [(scenario, 186, context_at), (owners["pair_exit"].replace(), 202, 64)]
     ) == ("pair_context_unresolved", "unknown")
     ddl_at = next(
         offset for offset, value in pairs.items() if value[1] == "schema_ddl_execute"
     )
-    assert reporter.point(owners, [(scenario, 191, ddl_at)]) == (
+    assert reporter.point(owners, [(scenario, 192, ddl_at)]) == (
         "schema_setup_unresolved",
         "unknown",
     )
-    assert reporter.point(owners, [(scenario, 191, 1_000_000)]) == (
+    assert reporter.point(owners, [(scenario, 192, 1_000_000)]) == (
         "schema_setup_unresolved",
         "unknown",
     )
+
+    # The new role/engine cleanup has no prior schema cleanup identity.
+    for line in range(210, 215):
+        assert reporter.point(owners, [(scenario, line)]) == ("unknown", "unknown")
 
 
 def test_traceback_depth_bound_never_uses_deeper_site():

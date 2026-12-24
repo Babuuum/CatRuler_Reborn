@@ -13,6 +13,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from cryptography.fernet import Fernet
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.publication_queue.child_protocol import read_prep_ticket, send_prep_ticket
 from app.publication_queue.deployment_resolver import RESOLVER
@@ -143,6 +144,40 @@ def test_literal_cli_pg_and_mock_wire(
         )
         url, marker = cluster
         assert marker is not None
+        # Literal CLI must exercise the same restricted runtime identity as
+        # production, never the seed/readback schema-owner connection.
+        queue_role = "runtime_" + uuid4().hex
+        queue_password = uuid4().hex
+        queue_engine = create_async_engine(
+            url.set(username=queue_role, password=queue_password),
+            hide_parameters=True,
+            connect_args={"timeout": 3},
+        )
+        await f.sql(
+            f"CREATE ROLE {queue_role} LOGIN NOINHERIT PASSWORD '{queue_password}'"
+        )
+        f.runtime_resources.append((queue_role, queue_engine))
+        for statement in (
+            f"GRANT USAGE ON SCHEMA publication_f6 TO {queue_role}",
+            f"GRANT SELECT ON publication_f6.target,publication_f6.free_policy,publication_f6.runtime_arm,publication_f6.appointment,publication_f6.prep_budget,publication_f6.event,publication_f6.retired_control_valid,publication_f6.vk_run,publication_f6.vk_item,publication_f6.vk_intent,publication_f6.generation_item,publication_f6.generation_diagnostic,publication_f6.caption_attempt TO {queue_role}",
+            f"GRANT INSERT ON publication_f6.appointment,publication_f6.prep_budget,publication_f6.event,publication_f6.vk_run,publication_f6.vk_item,publication_f6.vk_intent,publication_f6.generation_item,publication_f6.generation_diagnostic,publication_f6.caption_attempt,publication_f6.vk_verify_observation TO {queue_role}",
+            f"GRANT UPDATE ON publication_f6.appointment,publication_f6.prep_budget,publication_f6.vk_item,publication_f6.vk_intent,publication_f6.generation_item,publication_f6.caption_attempt TO {queue_role}",
+            f"GRANT USAGE ON ALL SEQUENCES IN SCHEMA publication_f6 TO {queue_role}",
+            f"GRANT EXECUTE ON FUNCTION publication_f6.claim_policy_limit(text,integer,bigint,boolean,text,text) TO {queue_role}",
+        ):
+            await f.sql(statement)
+        from app.publication_queue.vk_queue import diagnostic_schema_ready
+
+        async with f.engine.begin() as conn:
+            assert not await diagnostic_schema_ready(conn)
+        async with queue_engine.begin() as conn:
+            from sqlalchemy import text
+
+            identity = (
+                await conn.execute(text("SELECT current_user,session_user"))
+            ).one()
+            assert tuple(identity) == (queue_role, queue_role)
+            assert await diagnostic_schema_ready(conn)
         # The real database clock window starts only once the fixture is
         # provisioned below, not while tables/roles/files are being prepared.
         due = datetime.now(UTC)
@@ -153,7 +188,7 @@ def test_literal_cli_pg_and_mock_wire(
             host=socket.gethostname(),
             schema="publication_f6",
             database="vk_test",
-            db_role="vk_owner",
+            db_role=queue_role,
             restore_floor=3,
             target="one",
             owner=owner,
@@ -245,8 +280,8 @@ def test_literal_cli_pg_and_mock_wire(
             "host": url.host,
             "port": url.port,
             "database": url.database,
-            "role": url.username,
-            "password_fd": fd("queue-password", url.password.encode()),
+            "role": queue_role,
+            "password_fd": fd("queue-password", queue_password.encode()),
             "marker": marker,
         }
         config = {
@@ -262,7 +297,14 @@ def test_literal_cli_pg_and_mock_wire(
             "queue_db": db
             | ({"marker": "wrong-instance-marker"} if mode == "marker" else {}),
             "app_db": db
-            | ({"password_fd": None} if mode == "preflight_no_roles" else {}),
+            | {
+                "role": url.username,
+                "password_fd": (
+                    None
+                    if live_billing or mode == "preflight_no_roles"
+                    else fd("app-password", url.password.encode())
+                ),
+            },
             "community_key_fd": (
                 None if mode == "preflight_no_roles" else fd("community-key", key)
             ),

@@ -17,7 +17,7 @@ COHORTS = {"A": (0, 243), "B": (243, 284), "C": (284, 324)}
 CAP = 16
 # Manifest source: canonical 8d630cf424d36aed4e768e1b814ab9dc6d58ce71,
 # tree 44f426471005eacfa538b36bb28ad71c2753a24a (not a future HEAD constraint).
-MAP_HASH = "3aa5614857440d20d1cf75603c4a50df00821847a60f512c016e9de0174e92fe"
+MAP_HASH = "246d13196ff2c8cb89e6e5acef351f559e65714f85ba6ae0ad975289a342356f"
 M = "f6_tests/pg_fixture_admission.py"
 V = "f6_tests/test_vk_durable.py"
 G = "f6_tests/test_generation_pg.py"
@@ -25,7 +25,7 @@ Q = "f6_tests/test_generation_quarantine.py"
 T = "f6_tests/test_pg_fixture_admission.py"
 EXTRA = {
     M: "62c401b275aa4dfaf60d38ee307ee50ef0ed245b",
-    V: "e5e9b112a491d34abf71bd277c92cd721a835082",
+    V: "cf762ef328127ee63bdcdad920502fad4b26cb31",
     G: "1e99523f57637d2c806fee3c80c1ab1475b5e17f",
 }
 QN = "test_durable_sanitized_generation_failure_receipt"
@@ -239,7 +239,7 @@ def graph(root, items):
         "pair_exit": get(M, "__aexit__", 201, "Pair"),
         "schema_offsets": _schema_offsets(scenario),
         "verify": _nested(scenario, "verify_connection", 153),
-        "seed": get(V, "seed", 241, "Fixture"),
+        "seed": get(V, "seed", 248, "Fixture"),
         "setup": get(G, "setup", 26),
         "admit": get(M, "admit_pair", 219),
         "open": get(M, "open", 183, "Pair"),
@@ -261,16 +261,16 @@ def _span(line, spans):
 # These columns describe expressions in the anchored scenario source, not a
 # range of offsets, and match only original CPython 3.13 instructions. A failed
 # CALL or SEND identifies the attempted operation, not a server-side outcome.
-_PAIR_POSITION = (185, 185, 19, 23)
+_PAIR_POSITION = (186, 186, 19, 23)
 _AWAIT_OPS = frozenset({"GET_AWAITABLE", "SEND", "CLEANUP_THROW", "END_SEND"})
 _SCHEMA_EXPRS = {
     # position => (stage, exact operation allowlist)
-    (187, 187, 24, 46): ("schema_raw_checkout", frozenset({"CALL"})),
-    (187, 187, 18, 46): ("schema_raw_checkout", _AWAIT_OPS),
-    (191, 191, 18, 29): ("schema_file_read", frozenset({"CALL"})),
-    (188, 192, 18, 13): ("schema_ddl_execute", frozenset({"CALL"})),
-    (188, 192, 12, 13): ("schema_ddl_execute", _AWAIT_OPS),
-    (193, 193, 8, 20): ("schema_ready_flag", frozenset({"STORE_FAST"})),
+    (188, 188, 24, 46): ("schema_raw_checkout", frozenset({"CALL"})),
+    (188, 188, 18, 46): ("schema_raw_checkout", _AWAIT_OPS),
+    (192, 192, 18, 29): ("schema_file_read", frozenset({"CALL"})),
+    (189, 193, 18, 13): ("schema_ddl_execute", frozenset({"CALL"})),
+    (189, 193, 12, 13): ("schema_ddl_execute", _AWAIT_OPS),
+    (194, 194, 8, 20): ("schema_ready_flag", frozenset({"STORE_FAST"})),
 }
 
 
@@ -307,7 +307,7 @@ def _schema_stage(owners, line, offset):
     return (
         match[1]
         if match is not None and match[0] == line
-        else "pair_context_unresolved" if line == 185 else "schema_setup_unresolved"
+        else "pair_context_unresolved" if line == 186 else "schema_setup_unresolved"
     )
 
 
@@ -322,7 +322,7 @@ def point(owners, frames):
     synthetic = owners["t_check"]
     branch = "unknown"
     for index, (code, line) in enumerate(frames):
-        if code is scenario and line == 183:
+        if code is scenario and line == 184:
             branch = (
                 "synthetic"
                 if any(c is synthetic and n == 358 for c, n in frames[:index])
@@ -360,7 +360,7 @@ def point(owners, frames):
             return "unwind", branch
         if code is owners["dispose"] and any(c is owners["unwind"] for c, _ in prior):
             return "unwind_dispose", branch
-        if code is owners["dispose"] and (scenario, 215) in prior:
+        if code is owners["dispose"] and (scenario, 221) in prior:
             return "fixture_dispose", branch
         if (
             code is owners["record"]
@@ -395,25 +395,27 @@ def point(owners, frames):
             )
             if match is not None and owners.get("schema_offsets", {}).get(
                 offsets[match]
-            ) == (185, "pair_context_unresolved"):
+            ) == (186, "pair_context_unresolved"):
                 if code is owners.get("pair_enter") and line == 199:
                     return "pair_enter", branch
                 if code is owners.get("pair_exit") and line == 202:
                     return "pair_exit", branch
-        if code is owners["verify"] and (scenario, 210) in prior:
+        if code is owners["verify"] and (scenario, 216) in prior:
             return "schema_cleanup_identity", branch
         if code is scenario:
-            if 185 <= line <= 193:
+            if 186 <= line <= 194:
                 return _schema_stage(owners, line, offsets[index]), branch
             stage = _span(
                 line,
                 (
-                    (183, 183, "pair_admit"),
-                    (194, 195, "seed"),
-                    (196, 196, "scenario_invoke"),
-                    (197, 205, "postcondition"),
-                    (208, 211, "schema_cleanup"),
-                    (214, 215, "fixture_dispose"),
+                    (184, 184, "pair_admit"),
+                    (195, 196, "seed"),
+                    (197, 197, "scenario_invoke"),
+                    (198, 206, "postcondition"),
+                    (209, 209, "schema_cleanup"),
+                    # New role-resource cleanup has no prior diagnostic identity.
+                    (215, 217, "schema_cleanup"),
+                    (220, 221, "fixture_dispose"),
                 ),
             )
             return stage, branch
@@ -438,7 +440,7 @@ def point(owners, frames):
                 ),
                 branch,
             )
-        if code is owners["t_body"] and (scenario, 196) in prior:
+        if code is owners["t_body"] and (scenario, 197) in prior:
             return (
                 _span(
                     line,
@@ -449,7 +451,7 @@ def point(owners, frames):
                 ),
                 "synthetic",
             )
-        if code is owners["t_seed"] and (scenario, 195) in prior:
+        if code is owners["t_seed"] and (scenario, 196) in prior:
             return "synthetic_seed", "synthetic"
         if code is synthetic:
             return (

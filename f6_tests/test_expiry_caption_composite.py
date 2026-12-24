@@ -438,6 +438,7 @@ def test_composite_fresh_and_v2_migration_catalog_and_history(cluster):  # noqa:
                 "caption-body-v3.sql",
                 "caption-admission-diagnostics.sql",
                 "queue-expiry-reconcile.sql",
+                "vk-intent-diagnostics-v1.sql",
             ):
                 async with f.engine.connect() as conn:
                     raw = (await conn.get_raw_connection()).driver_connection
