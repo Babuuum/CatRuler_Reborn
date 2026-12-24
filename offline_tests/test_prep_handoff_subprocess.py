@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = r"""#!/usr/bin/python3
 import argparse, json, os, re, socket
 from datetime import datetime
+from time import monotonic_ns
 from app.publication_queue.admin_prep_ticket import read_admin_prep_ticket
 from app.publication_queue.child_protocol import read_prep_ticket
 from app.publication_queue.photo_broker import BrokerPhotoSource
@@ -35,8 +36,17 @@ p.add_argument('-m')
 p.add_argument('mode')
 for field in ('spec-fd', 'provision-fd', 'claim-fd', 'admin-fd'):
     p.add_argument('--' + field, type=int)
+p.add_argument('--vk-diagnostic-parent-deadline-ns', action='append')
 a = p.parse_args()
 assert a.m == 'tools.catruler_queue_run'
+if a.mode == 'run-once':
+    hints = a.vk_diagnostic_parent_deadline_ns
+    assert hints is not None and len(hints) == 1
+    hint = hints[0]
+    assert 1 <= len(hint) <= 20 and hint.isascii() and hint.isdecimal()
+    assert 0 < int(hint) - monotonic_ns() <= 135_000_000_000
+else:
+    assert a.mode == 'prepare-run' and a.vk_diagnostic_parent_deadline_ns is None
 assert os.geteuid() == os.getegid() == 65534 and not os.getgroups()
 def read(fd):
     with open(fd, 'rb', closefd=True) as f:
