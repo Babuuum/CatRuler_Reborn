@@ -6,7 +6,8 @@ import json
 import os
 import socket
 from datetime import datetime
-from uuid import UUID
+from time import monotonic_ns
+from uuid import UUID, uuid4
 
 from app.core.services.posters.vk_logging import queue_child_no_io
 from app.publication_queue.admin_prep import AdminEnvelope
@@ -91,6 +92,25 @@ def _diagnostic_sender(args):
     except (OSError, ValueError, TypeError, AttributeError, OverflowError):
         pass
     return None
+
+
+def _diagnostic_parent_until(hint):
+    """Absolute same-host monotonic value; never extends a stock deadline."""
+    try:
+        if (
+            type(hint) not in (str,)
+            or not 1 <= len(hint) <= 20
+            or not hint.isascii()
+            or not hint.isdecimal()
+        ):
+            return None
+        loop_now = asyncio.get_running_loop().time()
+        remaining = int(hint) - monotonic_ns()
+        if not 0 < remaining <= 135_000_000_000:
+            return None
+        return loop_now + remaining / 1e9
+    except Exception:
+        return None
 
 
 async def execute(args):
@@ -212,10 +232,30 @@ async def execute(args):
             return await runtime.prepare_from_claim(ticket)
         if args.mode == "publication-proof":
             return await runtime.publication_proof()
-        if sender is not None:
-            diagnostics = Collector(spec.target, spec.due, spec.occurrence, invocation)
+        try:
+            diagnostic_run = invocation if sender is not None else uuid4()
+            diagnostics = Collector(
+                spec.target, spec.due, spec.occurrence, diagnostic_run
+            )
+        except Exception:
+            diagnostics = None
         status = "standby"
-        async with asyncio.timeout(135):
+        async with asyncio.timeout(135) as outer:
+            try:
+                if diagnostics is not None:
+                    parent_until = _diagnostic_parent_until(
+                        getattr(args, "vk_diagnostic_parent_deadline_ns", None)
+                    )
+                    runtime.bind_diagnostic_run(
+                        diagnostic_run,
+                        outer_deadline=(
+                            min(parent_until, outer.when())
+                            if parent_until is not None
+                            else None
+                        ),
+                    )
+            except Exception:
+                pass
             for turn in range(args.ticks):
                 with collect(diagnostics):
                     status = await runtime.publish_once()
@@ -278,6 +318,7 @@ def parse(argv=None):
     parser.add_argument("--admin-fd", type=int)
     parser.add_argument("--vk-diagnostic-fd", nargs="?")
     parser.add_argument("--vk-diagnostic-invocation", nargs="?")
+    parser.add_argument("--vk-diagnostic-parent-deadline-ns", nargs="?")
     parser.add_argument("--ticks", type=int, default=1)
     return parser.parse_args(argv)
 

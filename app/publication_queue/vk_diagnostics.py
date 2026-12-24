@@ -6,7 +6,7 @@ import ssl
 import struct
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import IntEnum, IntFlag
 from time import monotonic_ns
@@ -176,55 +176,78 @@ def _diagnostic_owner(value):
 
 @contextmanager
 def operation(lease, op, ordinal=0, seq=1, *, known_post=0):
-    collector = _run.get()
     current = None
-    owner = _diagnostic_owner(lease.owner) if collector is not None else None
-    if (
-        collector is not None
-        and len(collector.records) < MAX_RECORDS
-        and lease.target == collector.target
-        and lease.due == collector.due
-        and type(lease.attempt.key) is UUID
-        and owner is not None
-        and type(lease.epoch) in (int,)
-        and 0 < lease.epoch < 2**63
-    ):
-        current = Evidence(
-            Association(lease.attempt.key, owner, lease.epoch, ordinal, seq, op),
-            verification=len(collector.records) + 1 if op is Op.VERIFY else 0,
-            known_post=(
-                known_post
-                if type(known_post) in (int,) and 0 < known_post < 2**63
-                else 0
-            ),
-        )
-        collector.records.append(current)
+    try:
+        collector = _run.get()
+        owner = _diagnostic_owner(lease.owner) if collector is not None else None
+        if (
+            collector is not None
+            and len(collector.records) < MAX_RECORDS
+            and lease.target == collector.target
+            and lease.due == collector.due
+            and type(lease.attempt.key) is UUID
+            and owner is not None
+            and type(lease.epoch) in (int,)
+            and 0 < lease.epoch < 2**63
+        ):
+            current = Evidence(
+                Association(lease.attempt.key, owner, lease.epoch, ordinal, seq, op),
+                verification=len(collector.records) + 1 if op is Op.VERIFY else 0,
+                known_post=(
+                    known_post
+                    if type(known_post) in (int,) and 0 < known_post < 2**63
+                    else 0
+                ),
+            )
+            collector.records.append(current)
+    except Exception:
+        current = None
     token = _current.set(current)
     try:
         yield current
     except BaseException as exc:
-        failed(exc)
+        try:
+            failed(exc)
+        except Exception:
+            pass
         raise
     finally:
-        if current is not None:
-            current.elapsed_ms = min(
-                2**32 - 1, (monotonic_ns() - current.started) // 10**6
-            )
-        _current.reset(token)
+        try:
+            if current is not None:
+                current.elapsed_ms = min(
+                    2**32 - 1, (monotonic_ns() - current.started) // 10**6
+                )
+        except Exception:
+            pass
+        finally:
+            _current.reset(token)
 
 
+def _optional_observation(fn):
+    def observing(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:
+            return None
+
+    return observing
+
+
+@_optional_observation
 def mark(value):
     current = _current.get()
     if current is not None:
         current.marks |= value
 
 
+@_optional_observation
 def headers(status):
     current = _current.get()
     if current is not None and type(status) in (int,) and 100 <= status <= 599:
         current.status = status
 
 
+@_optional_observation
 def failed(exc):
     current = _current.get()
     if current is None or current.failure is not Failure.NONE:
@@ -249,12 +272,14 @@ def failed(exc):
     current.failure = fallback
 
 
+@_optional_observation
 def denied(guard):
     current = _current.get()
     if current is not None and current.guard is Guard.NONE:
         current.guard = guard
 
 
+@_optional_observation
 def observe_vk_error(code):
     current = _current.get()
     if current is not None and type(code) in (int,) and code > 0:
@@ -537,3 +562,117 @@ def correlate(packet, stock):
         )
     )
     return matches or ABSENT_NOT_OBSERVED
+
+
+def intent_capsule(
+    lease, stage, ordinal, seq, *, known_post=0, occurrence=None, invocation=None
+):
+    """Closed V3 subset, independently revalidated; optional evidence cannot throw."""
+    try:
+        collector = _run.get()
+        if (
+            collector is None
+            or type(occurrence) is not UUID
+            or type(invocation) is not UUID
+            or (collector.occurrence, collector.run) != (occurrence, invocation)
+            or (collector.target, collector.due)
+            != (
+                lease.target,
+                lease.due,
+            )
+        ):
+            return None
+        owner = _diagnostic_owner(lease.owner)
+        allowed = {
+            "temp": (Op.GRANT, Op.UPLOAD),
+            "save": (Op.SAVE,),
+            "wall": (Op.WALL,),
+            "verify": (Op.VERIFY,),
+        }[stage]
+        records = [
+            r
+            for r in collector.records
+            if r.association.op in allowed
+            and r.association.ordinal == ordinal
+            and r.association.seq == seq
+        ]
+        operations = tuple(r.association.op for r in records)
+        expected = (
+            ((Op.GRANT,), (Op.GRANT, Op.UPLOAD)) if stage == "temp" else (allowed,)
+        )
+        if operations not in expected:
+            return None
+        for record in records:
+            if record.association != Association(
+                lease.attempt.key,
+                owner,
+                lease.epoch,
+                ordinal,
+                seq,
+                record.association.op,
+            ):
+                return None
+        if stage == "verify":
+            record = records[0]
+            if not known_post or record.known_post != known_post:
+                return None
+            records = [
+                replace(
+                    record,
+                    verification=1,
+                    elapsed_ms=min(
+                        2**32 - 1, (monotonic_ns() - record.started) // 10**6
+                    ),
+                )
+            ]
+        raw = capsule(replace(collector, records=records))
+        if type(raw) not in (bytes,) or len(raw) not in (111, 176):
+            return None
+        packet = decode_capsule(
+            raw,
+            occurrence=occurrence,
+            due=lease.due,
+            invocation=invocation,
+        )
+        if packet.version != 3:
+            return None
+        return raw
+    except Exception:
+        return None
+
+
+def correlate_intent_capsule(raw, stock, *, invocation, verification=False):
+    """Strict external readback. Supply canonical occurrence and exact run ID, never trust payload identity alone."""
+    try:
+        if (
+            type(invocation) is not UUID
+            or type(stock) is not StockScope
+            or type(raw) not in (bytes,)
+            or len(raw) not in (111, 176)
+        ):
+            return ABSENT_NOT_OBSERVED
+        packet = decode_capsule(
+            raw, occurrence=stock.occurrence, due=stock.due, invocation=invocation
+        )
+        if packet.version != 3:
+            return ABSENT_NOT_OBSERVED
+        ops = tuple(record.association.op for record in packet.records)
+        expected = (
+            ((Op.VERIFY,),)
+            if verification and stock.stage == "wall"
+            else (
+                {
+                    "temp": ((Op.GRANT,), (Op.GRANT, Op.UPLOAD)),
+                    "save": ((Op.SAVE,),),
+                    "wall": ((Op.WALL,),),
+                }.get(stock.stage, ())
+                if not verification
+                else ()
+            )
+        )
+        if ops not in expected:
+            return ABSENT_NOT_OBSERVED
+        matches = correlate(packet, stock)
+        return matches if matches == packet.records else ABSENT_NOT_OBSERVED
+    except Exception:
+        return ABSENT_NOT_OBSERVED

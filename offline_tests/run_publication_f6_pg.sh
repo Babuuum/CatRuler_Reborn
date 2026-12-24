@@ -142,6 +142,7 @@ from collections import Counter, defaultdict
 
 minimum = {
     "f6_tests/test_vk_durable.py": 25,
+    "f6_tests/test_vk_diagnostic_db.py": 30,
     "f6_tests/test_vk_adapter.py": 162,
     "tests/test_vk_upload_retry.py": 1,
     "offline_tests/test_vk_gallery_once.py": 1,
@@ -231,6 +232,8 @@ if sys.argv[1] == "--dba-admin02-retirement-local-durable" and len(collected) !=
     raise SystemExit("Admin02 local DBA fixture must collect exactly 5 required cases")
 if sys.argv[1] == "--dba-retirement-local-durable" and len(collected) != 5:
     raise SystemExit("Local DBA UNIX fixture must collect exactly 5 required cases")
+if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_diagnostic_db.py"] != 30:
+    raise SystemExit("Native VK diagnostic fixture must collect exactly 30 required cases")
 if (status or problems or len(collected) != len(set(collected))
         or set(counts) != set(minimum)
         or any(counts[path] < count for path, count in minimum.items())

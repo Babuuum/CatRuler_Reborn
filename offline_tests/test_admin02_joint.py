@@ -487,7 +487,9 @@ def test_one_exact_admin_real_supervisor_cli_pg_and_leaf(monkeypatch):
                     f"GRANT UPDATE(status,reserved_at,utc_day,reserved_owner,payload,payload_hash) ON publication_f6.generation_item TO {role}",
                     f"GRANT UPDATE(state,finished_at,stage,reason,handler_entered,http_status) ON publication_f6.caption_attempt TO {role}",
                     f"GRANT UPDATE(saved,photo_owner,photo_id,requires_access_key) ON publication_f6.vk_item TO {role}",
-                    f"GRANT UPDATE(finished_at,outcome,grant_outcome,wire_started,post_id) ON publication_f6.vk_intent TO {role}",
+                    f"GRANT UPDATE ON publication_f6.vk_intent TO {role}",
+                    f"REVOKE SELECT ON publication_f6.vk_verify_observation FROM {role}",
+                    f"GRANT INSERT ON publication_f6.vk_verify_observation TO {role}",
                     f"GRANT INSERT ON publication_f6.generation_diagnostic TO {role}",
                 ):
                     await f.sql(statement)

@@ -177,6 +177,7 @@ async def scenario(cluster_config, check):
     socket.socket.connect_ex = guard(original_connect_ex)
     schema_ready = False
     pair = None
+    f = None
     try:
         # Only the owned loopback fixture can use the separate proof socket.
         gate = RECOVERY if marker is not None else RecoveryGate()
@@ -206,6 +207,11 @@ async def scenario(cluster_config, check):
     finally:
         try:
             if schema_ready:
+                if f is not None:
+                    for role, extra in f.runtime_resources:
+                        await extra.dispose()
+                        await f.sql(f"DROP OWNED BY {role}")
+                        await f.sql(f"DROP ROLE {role}")
                 async with engine.begin() as c:
                     await verify_connection(c)
                     await c.execute(text("DROP SCHEMA publication_f6 CASCADE"))
@@ -221,6 +227,7 @@ async def scenario(cluster_config, check):
 class Fixture:
     def __init__(self, engine, observer):
         self.engine, self.observer = engine, observer
+        self.runtime_resources = []
         self.queue = VKQueue(engine, self.evidence) if engine is not None else None
         self.calls = []
         self.unlocked_count = 0

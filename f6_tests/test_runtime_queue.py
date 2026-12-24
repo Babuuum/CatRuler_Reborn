@@ -9,10 +9,11 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.publication_queue.photo_grant_candidate import Active, Directory, Scope
 from app.publication_queue.prep_worker import DirectFreeAuthority
@@ -171,6 +172,27 @@ def test_cli_default_and_unprotected_spec(tmp_path):
 
 
 async def provision(f, physical, *, seconds=2):
+    # Diagnostic migration deliberately rejects schema-owner runtime. Keep
+    # the fixture administrator for seed/readback, separate restricted login
+    # for the existing runtime flow; observation is INSERT-only.
+    role = "runtime_" + uuid4().hex
+    password = uuid4().hex
+    await f.sql(f"CREATE ROLE {role} LOGIN NOINHERIT PASSWORD '{password}'")
+    engine = create_async_engine(
+        f.engine.url.set(username=role, password=password),
+        hide_parameters=True,
+        connect_args={"timeout": 3},
+    )
+    f.runtime_resources.append((role, engine))
+    for statement in (
+        f"GRANT USAGE ON SCHEMA publication_f6 TO {role}",
+        f"GRANT SELECT ON publication_f6.target,publication_f6.free_policy,publication_f6.runtime_arm,publication_f6.appointment,publication_f6.prep_budget,publication_f6.event,publication_f6.retired_control_valid,publication_f6.vk_run,publication_f6.vk_item,publication_f6.vk_intent,publication_f6.generation_item,publication_f6.generation_diagnostic,publication_f6.caption_attempt TO {role}",
+        f"GRANT INSERT ON publication_f6.appointment,publication_f6.prep_budget,publication_f6.event,publication_f6.vk_run,publication_f6.vk_item,publication_f6.vk_intent,publication_f6.generation_item,publication_f6.generation_diagnostic,publication_f6.caption_attempt,publication_f6.vk_verify_observation TO {role}",
+        f"GRANT UPDATE ON publication_f6.appointment,publication_f6.prep_budget,publication_f6.vk_item,publication_f6.vk_intent,publication_f6.generation_item,publication_f6.caption_attempt TO {role}",
+        f"GRANT USAGE ON ALL SEQUENCES IN SCHEMA publication_f6 TO {role}",
+        f"GRANT EXECUTE ON FUNCTION publication_f6.claim_policy_limit(text,integer,bigint,boolean,text,text) TO {role}",
+    ):
+        await f.sql(statement)
     await f.sql("DELETE FROM publication_f6.appointment")
     await f.sql(
         "INSERT INTO publication_f6.free_policy VALUES (:account,10)", account=ACCOUNT
@@ -191,7 +213,7 @@ async def provision(f, physical, *, seconds=2):
         host="fixture",
         schema="publication_f6",
         database="vk_test",
-        db_role="vk_owner",
+        db_role=role,
         restore_floor=3,
         target="one",
         owner=uuid4(),
@@ -263,7 +285,7 @@ async def provision(f, physical, *, seconds=2):
     )
     return Runtime(
         spec,
-        f.engine,
+        engine,
         prove,
         roles,
         transport_factory=lambda: httpx.MockTransport(physical),
@@ -272,8 +294,20 @@ async def provision(f, physical, *, seconds=2):
 
 async def cli(runtime, mode):
     # Old fixture-runtime cases exercise the same service; literal CLI provision is
-    # covered independently by test_deployment_resolver.
-    return await (runtime.preflight() if mode == "preflight" else runtime.once())
+    # covered independently by test_deployment_resolver. Bind a distinct synthetic
+    # invocation exactly as the production child does, without a legacy observer.
+    if mode == "preflight":
+        return await runtime.preflight()
+    from app.publication_queue.vk_diagnostics import Collector, collect
+
+    invocation = uuid4()
+    runtime.bind_diagnostic_run(invocation)
+    with collect(
+        Collector(
+            runtime.spec.target, runtime.spec.due, runtime.spec.occurrence, invocation
+        )
+    ):
+        return await runtime.once()
 
 
 @pytest.mark.parametrize(
@@ -415,6 +449,53 @@ def test_real_cli_actual_routes(cluster, mode, monkeypatch):  # noqa: F811
                 "lost_handle": "upload_unknown",
             }[mode]
         )
+        from app.publication_queue import vk_diagnostics as diag
+        from app.publication_queue.vk_contract import Reason
+
+        rows = (
+            await f.sql(
+                "SELECT stage,ordinal,seq,attempt,owner,epoch,finished_at,diagnostic_reason,diagnostic_v3 FROM publication_f6.vk_intent ORDER BY ordinal,stage,seq"
+            )
+        ).all()
+        for row in rows:
+            if row.finished_at is None:
+                assert row.diagnostic_reason is None and row.diagnostic_v3 is None
+                continue
+            assert row.diagnostic_reason in {reason.value for reason in Reason}
+            assert row.diagnostic_v3 is not None
+            stock = diag.StockScope(
+                runtime.spec.occurrence,
+                runtime.spec.due,
+                UUID(str(row.attempt)),
+                UUID(str(row.owner)),
+                row.epoch,
+                row.stage,
+                row.ordinal,
+                row.seq,
+            )
+            observed = diag.correlate_intent_capsule(
+                row.diagnostic_v3, stock, invocation=runtime._diagnostic_run
+            )
+            assert observed != diag.ABSENT_NOT_OBSERVED
+            if row.stage == "wall" and mode == "unknown":
+                assert observed[0].failure is diag.Failure.READ_TIMEOUT
+                assert observed[0].marks & diag.Mark.INNER and observed[0].status == 0
+        if mode == "happy":
+            (raw,) = (
+                await f.sql(
+                    "SELECT diagnostic_v3 FROM publication_f6.event WHERE kind='confirmed'"
+                )
+            ).one()
+            (record,) = diag.decode_capsule(
+                raw,
+                occurrence=runtime.spec.occurrence,
+                due=runtime.spec.due,
+                invocation=runtime._diagnostic_run,
+            ).records
+            assert (
+                record.marks & diag.Mark.MATCH
+                and not record.marks & diag.Mark.CONFIRMED
+            )
         before_proof = len(calls)
         assert await runtime.publication_proof() == (
             "confirmed" if mode == "happy" else "not_admitted"
@@ -528,7 +609,7 @@ def test_two_actual_runtime_workers_one_preparation(cluster):  # noqa: F811
         first = await provision(f, physical, seconds=20)
         second = Runtime(
             first.spec,
-            f.observer,
+            first.engine,
             first.prove,
             first.roles,
             transport_factory=first.transport_factory,
@@ -626,6 +707,7 @@ def test_ranked_runtime_caption_response_v3(
                 "caption-body-v3.sql",
                 "caption-admission-diagnostics.sql",
                 "queue-expiry-reconcile.sql",
+                "vk-intent-diagnostics-v1.sql",
             ):
                 async with f.engine.connect() as conn:
                     raw = (await conn.get_raw_connection()).driver_connection

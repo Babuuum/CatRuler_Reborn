@@ -58,7 +58,21 @@ class Queue:
         return (await conn.execute(text("SELECT clock_timestamp()"))).scalar_one()
 
     @staticmethod
-    async def _event(conn, target, due, at, kind):
+    async def _event(conn, target, due, at, kind, *, diagnostic_v3=None):
+        if diagnostic_v3 is not None:
+            await conn.execute(
+                text(
+                    "INSERT INTO publication_f6.event(target,due,at,kind,diagnostic_v3) VALUES (:target,:due,:at,:kind,:diagnostic_v3)"
+                ),
+                dict(
+                    target=target,
+                    due=due,
+                    at=at,
+                    kind=kind,
+                    diagnostic_v3=diagnostic_v3,
+                ),
+            )
+            return
         await conn.execute(
             text(
                 "INSERT INTO publication_f6.event(target,due,at,kind) VALUES (:target,:due,:at,:kind)"

@@ -83,6 +83,10 @@ class VKWorker:
                     await self.queue.known(due, confirm=snapshot)
                     mark(Mark.CONFIRMED)
                     return "confirmed"
-                return "accepted_unverified"
+            try:
+                await self.queue.observe_unmatched(snapshot)
+            except Exception:
+                pass
+            return "accepted_unverified"
         except BlockedError:
             return "no_known_receipt"

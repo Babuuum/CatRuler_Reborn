@@ -18,7 +18,7 @@ from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
-from time import monotonic
+from time import monotonic, monotonic_ns
 from uuid import UUID
 
 from app.publication_queue.admin_prep import AdminEnvelope, role_configuration_digest
@@ -1255,6 +1255,23 @@ def _launch_owned(
     status = "cleanup_unresolved" if inflight is not None else "child_launch_failed"
     clean = False
     try:
+        # Diagnostic-only conservative parent bound. It precedes the stock
+        # reader's 135s budget; a failure must retain the original argv.
+        try:
+            if mode == "run-once" and argv[1:6] == [
+                "-s",
+                "-B",
+                "-m",
+                "tools.catruler_queue_run",
+                mode,
+            ]:
+                argv = [
+                    *argv,
+                    "--vk-diagnostic-parent-deadline-ns",
+                    str(monotonic_ns() + 135_000_000_000),
+                ]
+        except Exception:
+            pass
         proc = subprocess.Popen(
             argv,
             cwd=BUNDLE,

@@ -853,3 +853,45 @@ ALTER TABLE publication_f6.generation_diagnostic
         'storage_or_ack_unconfirmed','free_cap_exhausted'
     ));
 -- END SHARED RESPONSE DIAGNOSTICS
+
+-- BEGIN VK INTENT DIAGNOSTICS V1
+ALTER TABLE publication_f6.vk_intent
+    ADD COLUMN IF NOT EXISTS diagnostic_reason text,
+    ADD COLUMN IF NOT EXISTS diagnostic_v3 bytea;
+ALTER TABLE publication_f6.event ADD COLUMN IF NOT EXISTS diagnostic_v3 bytea;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='publication_f6.vk_intent'::regclass AND conname='vk_intent_diagnostic_v1') THEN
+        ALTER TABLE publication_f6.vk_intent ADD CONSTRAINT vk_intent_diagnostic_v1 CHECK (
+            (diagnostic_reason IS NULL OR (finished_at IS NOT NULL AND diagnostic_reason IN ('success','invalid','blocked','setup','unconfirmed','ambiguous','qualified','transient_http')))
+            AND (diagnostic_v3 IS NULL OR (finished_at IS NOT NULL AND diagnostic_reason IS NOT NULL
+                AND CASE WHEN octet_length(diagnostic_v3) IN (111,176) THEN get_byte(diagnostic_v3,0)=3 AND get_byte(diagnostic_v3,45)=(octet_length(diagnostic_v3)-46)/65 ELSE false END
+                AND (stage='temp' OR octet_length(diagnostic_v3)=111)))
+        );
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='publication_f6.event'::regclass AND conname='event_vk_diagnostic_v1') THEN
+        ALTER TABLE publication_f6.event ADD CONSTRAINT event_vk_diagnostic_v1 CHECK (
+            diagnostic_v3 IS NULL OR (kind='confirmed' AND CASE WHEN octet_length(diagnostic_v3)=111 THEN get_byte(diagnostic_v3,0)=3 AND get_byte(diagnostic_v3,45)=1 ELSE false END)
+        );
+    END IF;
+END $$;
+CREATE TABLE IF NOT EXISTS publication_f6.vk_verify_observation (
+    target text NOT NULL,
+    due timestamptz NOT NULL,
+    slot smallint NOT NULL CHECK (slot BETWEEN 1 AND 8),
+    invocation uuid NOT NULL CHECK (invocation <> '00000000-0000-0000-0000-000000000000'::uuid),
+    attempt uuid NOT NULL,
+    owner uuid NOT NULL,
+    epoch integer NOT NULL,
+    stage text NOT NULL DEFAULT 'wall' CHECK (stage='wall'),
+    ordinal smallint NOT NULL DEFAULT 0 CHECK (ordinal=0),
+    seq smallint NOT NULL DEFAULT 1 CHECK (seq=1),
+    known_post bigint NOT NULL CHECK (known_post > 0),
+    at timestamptz NOT NULL,
+    diagnostic_v3 bytea NOT NULL CHECK (CASE WHEN octet_length(diagnostic_v3)=111 THEN get_byte(diagnostic_v3,0)=3 AND get_byte(diagnostic_v3,45)=1 ELSE false END),
+    PRIMARY KEY (target,due,slot),
+    UNIQUE (target,due,invocation),
+    FOREIGN KEY (target,due,stage,ordinal,seq) REFERENCES publication_f6.vk_intent(target,due,stage,ordinal,seq),
+    FOREIGN KEY (target,due,attempt,owner,epoch) REFERENCES publication_f6.vk_run(target,due,attempt,owner,epoch)
+);
+REVOKE ALL ON publication_f6.vk_verify_observation FROM PUBLIC;
+-- END VK INTENT DIAGNOSTICS V1

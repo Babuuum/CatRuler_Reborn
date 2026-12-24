@@ -31,7 +31,7 @@ from .runtime_vk import (
     role_secret,
 )
 from .vk_diagnostics import Guard, Mark, denied, failed, headers, mark
-from .vk_queue import VKQueue
+from .vk_queue import VKQueue, diagnostic_schema_ready
 from .vk_worker import VKWorker
 
 
@@ -225,6 +225,16 @@ class Runtime:
         self._admin_prep = None
         self._active_prep_ticket = None
         self._used_prep_ticket = False
+        self._diagnostic_identity = None
+        self._diagnostic_run = None
+        self._diagnostic_outer_deadline = None
+        self._diagnostic_observation_until = None
+
+    def bind_diagnostic_run(self, invocation, *, outer_deadline=None):
+        self._diagnostic_run = invocation if type(invocation) is UUID else None
+        self._diagnostic_outer_deadline = (
+            outer_deadline if type(outer_deadline) in (float,) else None
+        )
 
     async def aclose(self):
         if self._close is not None:
@@ -241,6 +251,8 @@ class Runtime:
     async def _preflight(
         self, *, enforce_window=True, admin_stage=None, ticket=None, admin_started=None
     ):
+        prior_diagnostic_identity = self._diagnostic_identity
+        self._diagnostic_identity = None
         spec = self.spec
         require(type(spec) is RuntimeSpec and spec.valid())
         now = utc(self.clock())
@@ -265,12 +277,22 @@ class Runtime:
                         """
                 SELECT current_database(),current_user,session_user,
                     to_regnamespace('publication_f6') IS NOT NULL, clock_timestamp(),
-                    to_regnamespace('catruler_admin_prep') IS NOT NULL
+                    to_regnamespace('catruler_admin_prep') IS NOT NULL,
+                    CASE WHEN to_regclass('publication_f6.vk_intent') IS NULL OR to_regclass('publication_f6.event') IS NULL OR to_regclass('publication_f6.vk_verify_observation') IS NULL THEN false
+                    ELSE has_column_privilege('publication_f6.vk_intent','diagnostic_reason','UPDATE')
+                      AND has_column_privilege('publication_f6.vk_intent','diagnostic_v3','UPDATE')
+                      AND has_column_privilege('publication_f6.event','diagnostic_v3','INSERT')
+                      AND has_table_privilege('publication_f6.vk_verify_observation','INSERT') END
             """
                     )
                 )
             ).one()
             require(tuple(db[:4]) == (spec.database, spec.db_role, spec.db_role, True))
+            require(db[6] is True)
+            identity = (self.engine, spec, db[0], db[1], db[2], proof.source)
+            if prior_diagnostic_identity != identity:
+                async with asyncio.timeout(2):
+                    require(await diagnostic_schema_ready(conn))
             db_now = utc(db[4])
             require(abs(db_now - now) <= timedelta(seconds=5))
             if (
@@ -330,7 +352,8 @@ class Runtime:
             end = min(proof.valid_until, spec.deadline)
             if enforce_window:
                 require(spec.prepare_at <= utc(self.clock()) < end)
-            return end
+        self._diagnostic_identity = identity
+        return end
 
     async def preflight(self):
         try:
@@ -617,7 +640,12 @@ class Runtime:
 
     async def once(self, *, publication_only=False, preparation_only=False):
         try:
-            async with asyncio.timeout(125):
+            async with asyncio.timeout(125) as inner:
+                self._diagnostic_observation_until = (
+                    min(self._diagnostic_outer_deadline, inner.when())
+                    if self._diagnostic_outer_deadline is not None
+                    else None
+                )
                 return await self._once(
                     publication_only=publication_only, preparation_only=preparation_only
                 )
@@ -775,9 +803,20 @@ class Runtime:
             return await admin_prep.admit_send_on(conn, spec, self._admin_prep, owner)
 
         vk_queue = (
-            VKQueue(self.engine, self._evidence)
+            VKQueue(
+                self.engine,
+                self._evidence,
+                diagnostic_scope=(spec.occurrence, self._diagnostic_run),
+                observation_until=self._diagnostic_observation_until,
+            )
             if self._admin_prep is None
-            else VKQueue(self.engine, self._evidence, admin_send=admin_send)
+            else VKQueue(
+                self.engine,
+                self._evidence,
+                admin_send=admin_send,
+                diagnostic_scope=(spec.occurrence, self._diagnostic_run),
+                observation_until=self._diagnostic_observation_until,
+            )
         )
         if status.state == "accepted":
             return await VKWorker(vk_queue, None, None, read).verify_known(
