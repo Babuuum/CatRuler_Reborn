@@ -107,19 +107,23 @@ def store_one(sock, db, *, peer_allowed=supervisor_peer):
         if not peer_allowed(peer):
             return False
         packet = decode_capsule(raw)
-        with db:
-            inserted = db.execute(
-                """
-                INSERT INTO observation (invocation, arrived_ns, packet)
-                SELECT ?, ?, ?
-                WHERE (SELECT count(*) FROM observation) < ?
-                ON CONFLICT(invocation) DO NOTHING
-                """,
-                (packet.run.bytes, time_ns(), raw, _MAX_RECORDS),
-            ).rowcount
-        return inserted == 1
+        return append_observation(db, raw, packet)
     except (OSError, ValueError, sqlite3.Error):
         return False
+
+
+def append_observation(db, raw, packet):
+    with db:
+        inserted = db.execute(
+            """
+            INSERT INTO observation (invocation, arrived_ns, packet)
+            SELECT ?, ?, ?
+            WHERE (SELECT count(*) FROM observation) < ?
+            ON CONFLICT(invocation) DO NOTHING
+            """,
+            (packet.run.bytes, time_ns(), raw, _MAX_RECORDS),
+        ).rowcount
+    return inserted == 1
 
 
 def open_listener(path=SOCKET_PATH, *, uid=0, ancestors=True):

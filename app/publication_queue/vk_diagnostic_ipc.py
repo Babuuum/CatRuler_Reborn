@@ -97,18 +97,19 @@ class Handoff:
             relay.sendto(raw, SEND_FLAGS, str(destination))
 
 
-def open_handoff(stack):
+def open_handoff(stack, *, private_invocation=None):
     """Check the fixed recipient at handoff startup, with no external calls."""
     try:
-        protected_parent(SOCKET_PATH, 0)
-        protected_leaf(SOCKET_PATH, 0, stat.S_ISSOCK)
+        if private_invocation is None:
+            protected_parent(SOCKET_PATH, 0)
+            protected_leaf(SOCKET_PATH, 0, stat.S_ISSOCK)
         soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
         # Include the directory scan FD in the count and skip unknown budgets.
         if soft_limit == resource.RLIM_INFINITY:
             return None
         if soft_limit - len(os.listdir("/proc/self/fd")) < _STOCK_FD_RESERVE + 2:
             return None
-        invocation = uuid4()
+        invocation = uuid4() if private_invocation is None else private_invocation
         with ExitStack() as pending:
             receiver, sender = socket.socketpair(socket.AF_UNIX, _SOCKET_TYPE)
             pending.enter_context(receiver)

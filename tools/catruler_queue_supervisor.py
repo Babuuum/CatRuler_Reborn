@@ -13,7 +13,7 @@ import stat
 import subprocess
 import tempfile
 import threading
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -53,6 +53,12 @@ from app.publication_queue.photo_broker import (
 )
 from app.publication_queue.runtime import RuntimeSpec, require
 from app.publication_queue.vk_diagnostic_ipc import open_handoff
+from app.publication_queue.vk_diagnostic_peer import (
+    DISABLED,
+    ENROLLMENT,
+    Enrollment,
+    seal_enrollment,
+)
 from app.services.cloudflare_billing_evidence import MODE
 from tools.catruler_queue_install import load_plan
 
@@ -181,7 +187,30 @@ def bundle_identity(spec, seal):
             require(file_digest(stream, sha256).hexdigest() == digest)
 
 
+def _close_enrollment(enrollment):
+    if enrollment is None or enrollment is DISABLED:
+        return
+    try:
+        enrollment.close()
+    except Exception:
+        seal_enrollment(enrollment)
+
+
+def _diagnostic_budget(enrollment):
+    if enrollment is not None and enrollment is not DISABLED:
+        try:
+            enrollment.spawn_budget()
+        except Exception:
+            _close_enrollment(enrollment)
+
+
+def _close_diagnostic_stack(stack):
+    with suppress(Exception):
+        stack.close()
+
+
 def check_output(argv):
+    _diagnostic_budget(ENROLLMENT.get())
     return subprocess.check_output(
         argv,
         env=_ENV,
@@ -1188,9 +1217,21 @@ def _launch_prepared_child(spec, stack, payload, fds, mode, prep_ticket, admin, 
                 os.close(inflight)
             return "cleanup_unresolved"
     diagnostics = None
+    enrollment = ENROLLMENT.get()
+    fds = (spec_fd, provision_fd, *fds)
+    stock_launch = (tuple(argv), fds)
+    handoff_stack = None
     if mode == "run-once":
         try:
-            diagnostics = open_handoff(stack)
+            if enrollment is None:
+                diagnostics = open_handoff(stack)
+            elif enrollment is not DISABLED and enrollment.eligible(spec, admin):
+                handoff_stack = ExitStack()
+                diagnostics = open_handoff(
+                    handoff_stack, private_invocation=enrollment.invocation
+                )
+                if diagnostics is None:
+                    _close_enrollment(enrollment)
             if diagnostics is not None:
                 descriptor = diagnostics.sender.fileno()
                 argv.extend(
@@ -1204,6 +1245,11 @@ def _launch_prepared_child(spec, stack, payload, fds, mode, prep_ticket, admin, 
                 fds = (*fds, descriptor)
         except Exception:
             diagnostics = None
+            if enrollment is not None and enrollment is not DISABLED:
+                _close_enrollment(enrollment)
+                argv, fds = list(stock_launch[0]), stock_launch[1]
+        if handoff_stack is not None and diagnostics is None:
+            _close_diagnostic_stack(handoff_stack)
     try:
         # After entering Popen even an exception is not evidence that no
         # child existed. Keep the durable fence closed in that case.
@@ -1219,17 +1265,24 @@ def _launch_prepared_child(spec, stack, payload, fds, mode, prep_ticket, admin, 
             mode,
             admin,
             argv,
-            (spec_fd, provision_fd, *fds),
+            fds,
             fence,
             inflight,
             raw,
             diagnostics=diagnostics,
+            stock_launch=stock_launch,
+            handoff_stack=handoff_stack,
         )
     except Exception:
         return "cleanup_unresolved" if inflight is not None else "child_protocol_failed"
     finally:
-        if inflight is not None:
-            os.close(inflight)
+        try:
+            if handoff_stack is not None:
+                _close_diagnostic_stack(handoff_stack)
+                _close_enrollment(enrollment)
+        finally:
+            if inflight is not None:
+                os.close(inflight)
 
 
 def _launch_owned(
@@ -1250,10 +1303,24 @@ def _launch_owned(
     raw,
     *,
     diagnostics=None,
+    stock_launch=None,
+    handoff_stack=None,
 ):
     proc = server = None
     status = "cleanup_unresolved" if inflight is not None else "child_launch_failed"
     clean = False
+    enrollment = ENROLLMENT.get()
+    _diagnostic_budget(enrollment)
+    if handoff_stack is not None:
+        try:
+            keep = enrollment is not DISABLED and enrollment.state == "ready"
+        except Exception:
+            keep = False
+        if not keep:
+            _close_enrollment(enrollment)
+            _close_diagnostic_stack(handoff_stack)
+            diagnostics = None
+            argv, fds = list(stock_launch[0]), stock_launch[1]
     try:
         proc = subprocess.Popen(
             argv,
@@ -1271,10 +1338,16 @@ def _launch_owned(
         )
         status = "child_protocol_failed"
         if diagnostics is not None:
-            try:
-                diagnostics.sender.close()
-            except OSError:
-                pass
+            if handoff_stack is None:
+                with suppress(OSError):
+                    diagnostics.sender.close()
+            else:
+                try:
+                    diagnostics.sender.close()
+                except Exception:
+                    _close_enrollment(enrollment)
+                    _close_diagnostic_stack(handoff_stack)
+                    diagnostics = None
         if receipt_child is not None:
             receipt_child.close()
         if photo_parent is not None:
@@ -1333,11 +1406,18 @@ def _launch_owned(
             fence.clear(inflight, raw)
         except Exception:
             return "cleanup_unresolved"
-    if diagnostics is not None and exit_code(mode, status) is not None:
+    if diagnostics is not None:
         try:
-            diagnostics.forward(spec, (proc.pid, role.pw_uid, role.pw_gid))
+            if exit_code(mode, status) is None:
+                return status
+            peer = (proc.pid, role.pw_uid, role.pw_gid)
+            if enrollment is None:
+                diagnostics.forward(spec, peer)
+            else:
+                enrollment.forward(diagnostics.receiver, peer)
         except Exception:
-            pass
+            if handoff_stack is not None:
+                _close_enrollment(enrollment)
     return status
 
 
@@ -1432,7 +1512,7 @@ def active(plan, now):
     return None
 
 
-def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
+def serve(clock=lambda: datetime.now(UTC), *, preflight=False, vk_peer_b=False):
     if preflight:
         # The standalone advisory check must not create even a runtime lock.
         with ExitStack() as plan_stack:
@@ -1460,15 +1540,25 @@ def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
         try:
             (CONFIG / "admin-prep.json").lstat()
         except FileNotFoundError:
+            admin_requested = False
             admin_control = False
+            admin_envelope = None
         else:
+            admin_requested = True
             require(not plan.run)
-            admin_control = (
-                _admin_scope(
-                    plan.control, read_json(CONFIG / "roles.json", stack), stack
-                )
-                is not None
+            admin_envelope = _admin_scope(
+                plan.control, read_json(CONFIG / "roles.json", stack), stack
             )
+            admin_control = admin_envelope is not None
+        enrollment = None
+        if vk_peer_b and admin_requested:
+            try:
+                enrollment = Enrollment() if admin_control else DISABLED
+            except Exception:
+                enrollment = DISABLED
+            stack.callback(ENROLLMENT.reset, ENROLLMENT.set(enrollment))
+            if enrollment is not DISABLED:
+                stack.callback(_close_enrollment, enrollment)
         done = set()
         last = None
         settled, cursor = set(), None
@@ -1482,6 +1572,13 @@ def serve(clock=lambda: datetime.now(UTC), *, preflight=False):
         while not _STOP.is_set():
             at = clock()
             spec = active(plan, at)
+            if enrollment is not None and enrollment is not DISABLED:
+                try:
+                    enrollment.tick(plan.control, admin_envelope, at)
+                except Exception:
+                    _close_enrollment(enrollment)
+                    enrollment = DISABLED
+                    ENROLLMENT.set(DISABLED)
             if spec is not None and spec.occurrence not in done:
                 try:
                     with _effect_fence() as fence:
@@ -1597,12 +1694,13 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--vk-peer-b", action="store_true")
     args = parser.parse_args()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: _STOP.set())
     try:
         require(os.geteuid() == 0)
-        return serve(preflight=args.preflight) or 0
+        return serve(preflight=args.preflight, vk_peer_b=args.vk_peer_b) or 0
     except Exception:
         print("supervisor_not_admitted", flush=True)
         return 1
