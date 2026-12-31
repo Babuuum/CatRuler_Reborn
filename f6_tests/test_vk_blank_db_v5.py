@@ -773,7 +773,8 @@ async def run():
  c=await asyncpg.connect(host=h,port=p,user=v['role'],password=v['password'],database='vk_test',timeout=2)
  try:
   r=await c.fetchrow("SELECT current_user,session_user,current_database(),current_setting('server_version_num')::int,shobj_description(oid,'pg_database'),pg_backend_pid() FROM pg_database WHERE datname=current_database()")
-  assert tuple(r[:3])==(v['role'],v['role'],'vk_test') and r[3]==160013 and r[4]==v['marker']
+  assert type(v['server_version_num']) is int and 160000<=v['server_version_num']<170000
+  assert tuple(r[:3])==(v['role'],v['role'],'vk_test') and r[3]==v['server_version_num'] and r[4]==v['marker']
   t=c.transaction();await t.start()
   a=await c.execute("""UPDATE publication_f6.vk_intent SET finished_at=clock_timestamp(),outcome='retryable_temp',grant_outcome='ok',wire_started=true,diagnostic_reason='temp_blank',diagnostic_v3=$1 WHERE target=$2 AND due=$3 AND stage='temp' AND ordinal=1 AND seq=1 AND finished_at IS NULL""",base64.b64decode(v['raw'],validate=True),v['target'],datetime.fromisoformat(v['due']))
   b=await c.execute("""INSERT INTO publication_f6.vk_intent(target,due,stage,ordinal,seq,attempt,owner,epoch) VALUES($1,$2,'temp',1,2,$3,$4,$5)""",v['target'],datetime.fromisoformat(v['due']),UUID(v['attempt']),UUID(v['owner']),v['epoch'])
@@ -796,6 +797,14 @@ asyncio.run(run())
         url = engine.url
         host = url.host or url.query["host"]
         port = url.port or int(url.query["port"])
+        # Bind the child to the exact version actually observed on this
+        # already authenticated PG16 fixture, not a stale moving-tag minor.
+        server_version_num = (
+            await f.sql("SELECT current_setting('server_version_num')::int")
+        ).scalar_one()
+        assert (
+            type(server_version_num) in (int,) and 160000 <= server_version_num < 170000
+        )
         for cut in ("PENDING", "COMMITTED"):
             config = dict(
                 host=host,
@@ -803,6 +812,7 @@ asyncio.run(run())
                 role=url.username,
                 password=url.password,
                 marker=cluster[1],
+                server_version_num=server_version_num,
                 raw=base64.b64encode(raw).decode(),
                 target=lease.target,
                 due=lease.due.isoformat(),
