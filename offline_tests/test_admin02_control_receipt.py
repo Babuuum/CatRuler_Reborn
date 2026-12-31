@@ -148,7 +148,7 @@ def test_failed_admin_control_stops_after_one_db_only_expiry_even_if_negative(
     config = supervisor.STATE / "config"
     config.mkdir(mode=0o700)
     for name, value in (
-        ("plan.json", {"control": vars(spec), "run": []}),
+        ("plan.json", {"control": spec.protected_fields(), "run": []}),
         ("roles.json", record),
         ("admin-prep.json", env.payload()),
     ):

@@ -646,7 +646,7 @@ def test_literal_cli_pg_and_mock_wire(
                 )
             args = [
                 "--spec-fd",
-                str(fd("spec", encode(vars(spec)))),
+                str(fd("spec", encode(spec.protected_fields()))),
                 "--provision-fd",
                 str(fd("provision", encode(config))),
             ]

@@ -224,7 +224,7 @@ def test_prepare_run_real_runtime_and_fake_provider_wire(monkeypatch, case):
     )
     try:
         descriptors = {
-            spec_fd: json.dumps(vars(spec), default=str).encode(),
+            spec_fd: json.dumps(spec.protected_fields(), default=str).encode(),
             admin_fd: json.dumps(
                 envelope.payload(), sort_keys=True, separators=(",", ":")
             ).encode(),

@@ -601,7 +601,10 @@ def test_one_exact_admin_real_supervisor_cli_pg_and_leaf(monkeypatch):
                     ),
                     0o644,
                 )
-                write_json(config / "plan.json", {"control": vars(spec), "run": []})
+                write_json(
+                    config / "plan.json",
+                    {"control": spec.protected_fields(), "run": []},
+                )
                 write_json(config / "roles.json", record)
                 write_json(config / "admin-prep.json", envelope.payload())
 
