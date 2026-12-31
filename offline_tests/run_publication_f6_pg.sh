@@ -153,8 +153,8 @@ minimum = {
     "f6_tests/test_vk_temp_diagnostics_v4.py": 14,
     "f6_tests/test_vk_temp_blank_v5.py": 26,
     "f6_tests/test_vk_blank_db_v5.py": 8,
-    "f6_tests/test_vk_identity_v1.py": 58,
-    "f6_tests/test_vk_identity_db_composed.py": 4,
+    "f6_tests/test_vk_identity_v1.py": 83,
+    "f6_tests/test_vk_identity_db_composed.py": 14,
     "f6_tests/test_vk_adapter.py": 162,
     "tests/test_vk_upload_retry.py": 1,
     "offline_tests/test_vk_gallery_once.py": 1,
@@ -256,10 +256,10 @@ if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_temp_blank_v5.py"]
     raise SystemExit("Temp V5 composed fixture must collect exactly 26 required cases")
 if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_blank_db_v5.py"] != 8:
     raise SystemExit("Temp V5 DB fixture must collect exactly 8 required cases")
-if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_identity_v1.py"] != 58:
-    raise SystemExit("Identity V1 composed fixture must collect exactly 58 required cases")
-if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_identity_db_composed.py"] != 4:
-    raise SystemExit("Identity V1 DB composed fixture must collect exactly 4 required cases")
+if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_identity_v1.py"] != 83:
+    raise SystemExit("Identity V1 composed fixture must collect exactly 83 required cases")
+if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_identity_db_composed.py"] != 14:
+    raise SystemExit("Identity V1 DB composed fixture must collect exactly 14 required cases")
 if sys.argv[1] == "--gen-durable" and any(
     counts[path] != expected for path, expected in {
         "f6_tests/test_provider_wire_trace.py": 70,

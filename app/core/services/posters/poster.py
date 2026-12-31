@@ -23,6 +23,7 @@ class Platform:
     token: str = field(repr=False)
     photo_token: str | None = field(default=None, repr=False)
     vk_id_photo_api: bool = False
+    photo_album_id: int | None = None
 
 
 @dataclass
@@ -461,6 +462,14 @@ class VKAdapter(BaseAdapter):
             "v": self.VERSION,
             "group_id": self.platform.channel_id,
         }
+        if self.platform.photo_album_id is not None:
+            if (
+                not self.platform.vk_id_photo_api
+                or type(self.platform.photo_album_id) not in (int,)
+                or not 0 < self.platform.photo_album_id < 2**63
+            ):
+                raise ValueError("invalid album route")
+            params["album_id"] = str(self.platform.photo_album_id)
         return base, params
 
     async def _upload_photo(
@@ -519,8 +528,11 @@ class VKAdapter(BaseAdapter):
         """One fresh grant and at most one upload. No sleeping or looping."""
         png = image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
         name, mime = ("image.png", "image/png") if png else ("image.jpg", "image/jpeg")
+        album = self.platform.photo_album_id is not None
+        if album and not strict:
+            return None  # album is only available within the durable queue
         files = (
-            vk_temp.strict_files(image_bytes)
+            vk_temp.strict_files(image_bytes, album=album)
             if strict
             else {"photo": (name, image_bytes, mime)}
         )
@@ -528,7 +540,13 @@ class VKAdapter(BaseAdapter):
             grant = await _vk_call(
                 client,
                 "upload_address",
-                base.format(method="photos.getWallUploadServer"),
+                base.format(
+                    method=(
+                        "photos.getUploadServer"
+                        if album
+                        else "photos.getWallUploadServer"
+                    )
+                ),
                 data=params,
                 attempt=attempt,
                 on_start=on_start,
@@ -548,6 +566,11 @@ class VKAdapter(BaseAdapter):
                 "hash",
             }.intersection(grant_data):
                 raise ValueError
+            if album and (
+                type(grant_data.get("album_id")) not in (int,)
+                or grant_data["album_id"] != self.platform.photo_album_id
+            ):
+                return None
             upload_url = grant_data["upload_url"]
             if not isinstance(upload_url, str) or not trusted_upload_url(upload_url):
                 return None
@@ -581,7 +604,7 @@ class VKAdapter(BaseAdapter):
                 response.raise_for_status()
                 if strict:
                     fields, uploaded, original, decision = vk_temp.parse_upload(
-                        response
+                        response, album=album
                     )
                     if fields[0] not in (7, 8, 9):
                         mark(Mark.JSON_OK)
@@ -627,18 +650,22 @@ class VKAdapter(BaseAdapter):
         strict=False,
         on_start=None,
     ) -> VKPhoto | VKRejection | None:
+        album = self.platform.photo_album_id is not None
+        if album and not strict:
+            return None
         if uploaded["photo"] == "[]":
             return None
         data = {
             **params,
-            **{key: uploaded[key] for key in ("photo", "server", "hash")},
+            "photos_list" if album else "photo": uploaded["photo"],
+            **{key: uploaded[key] for key in ("server", "hash")},
         }
         if before_save is not None and not before_save():
             return None
         response = await _vk_call(
             client,
             "save",
-            base.format(method="photos.saveWallPhoto"),
+            base.format(method="photos.save" if album else "photos.saveWallPhoto"),
             data=data,
             on_start=on_start,
         )
@@ -657,6 +684,12 @@ class VKAdapter(BaseAdapter):
             or not isinstance(photo_id, int)
             or isinstance(photo_id, bool)
             or photo_id <= 0
+        ):
+            return None
+        if album and (
+            owner != -int(self.platform.channel_id)
+            or type(photo.get("album_id")) not in (int,)
+            or photo["album_id"] != self.platform.photo_album_id
         ):
             return None
         access_key = photo.get("access_key")

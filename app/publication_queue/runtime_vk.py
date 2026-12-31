@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -412,6 +413,8 @@ class CandidatePhoto:
                 denied = exc.args in (
                     ("users.get: VK error 5",),
                     ("photos.getWallUploadServer: VK error 5",),
+                    ("photos.getAlbums: VK error 5",),
+                    ("photos.getUploadServer: VK error 5",),
                 )
                 raise AuthAdmissionError(
                     "photo", "denied" if denied else "remote"
@@ -423,8 +426,9 @@ class CandidatePhoto:
 class VKPhotoVerifier:
     """Uses the established identity + photo-capability check, never photo upload."""
 
-    def __init__(self, transport_factory=None):
+    def __init__(self, transport_factory=None, *, album_id=None):
         self._transport_factory = transport_factory
+        self._album_id = album_id
 
     def _verify(self, scope, token):
         factory = self._transport_factory or (
@@ -436,8 +440,11 @@ class VKPhotoVerifier:
             follow_redirects=False,
             timeout=httpx.Timeout(10, connect=5),
         ) as client:
+            kwargs = {"api_domain": _PHOTO_HOST}
+            if self._album_id is not None:
+                kwargs["album_id"] = self._album_id
             verify_photo_rights(
-                client, token, scope.account, str(scope.group), api_domain=_PHOTO_HOST
+                client, token, scope.account, str(scope.group), **kwargs
             )
         return scope
 
@@ -574,11 +581,29 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
         close_until=None,
         clock=lambda: datetime.now(UTC),
         reuse_authority=None,
+        album_id=None,
+        photo_account=None,
     ):
         check(
-            positive(group) and photo and wall and photo != wall and callable(current)
+            positive(group)
+            and photo
+            and wall
+            and photo != wall
+            and callable(current)
+            and (album_id is None or type(album_id) in (int,) and 0 < album_id < 2**63)
+            and (album_id is None or reuse_authority is None)
+            and (
+                (album_id is None and photo_account is None)
+                or (
+                    album_id is not None
+                    and type(photo_account) in (str,)
+                    and re.fullmatch(r"[1-9][0-9]{0,18}", photo_account) is not None
+                )
+            )
         )
         self._group, self._photo, self._wall = str(group), photo, wall
+        self._album_id = album_id
+        self._photo_account = photo_account
         self._transport_factory, self._current = transport_factory, current
         self._reader_current = reader_current
         self._transport = None
@@ -591,6 +616,10 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
         self._close_until = close_until
         self._clock = clock
         self._reuse_authority = reuse_authority
+
+    @property
+    def album_id(self):
+        return self._album_id
 
     def bind_reuse_payload(self, intent, payload):
         if self._reuse_authority is not None:
@@ -631,6 +660,7 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
             and platform.photo_token == self._photo
             and platform.token == self._wall
             and platform.vk_id_photo_api is True
+            and platform.photo_album_id == self.album_id
         )
 
     async def handle_async_request(self, request):
@@ -646,8 +676,14 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
             and not request.headers.get("authorization")
         )
         check(self._current() is True, guard=Guard.STALE_CURRENT)
-        grant = request.url == _endpoint(_PHOTO_HOST, "photos.getWallUploadServer")
-        save = request.url == _endpoint(_PHOTO_HOST, "photos.saveWallPhoto")
+        album = self.album_id is not None
+        grant = request.url == _endpoint(
+            _PHOTO_HOST,
+            "photos.getUploadServer" if album else "photos.getWallUploadServer",
+        )
+        save = request.url == _endpoint(
+            _PHOTO_HOST, "photos.save" if album else "photos.saveWallPhoto"
+        )
         wall = request.url == _endpoint(_WALL_HOST, "wall.post")
         if ticket is not None:
             check(not (save or wall))
@@ -664,6 +700,7 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
                 )
             else:
                 check(form.get("group_id") == self._group)
+                check(form.get("album_id") == (str(self.album_id) if album else None))
             self._upload = None
         else:
             check(
@@ -686,6 +723,7 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
                 ticket.format = await vk_temp.multipart_format(
                     request,
                     ticket.lease.attempt.material.frames[ticket.intent.ordinal - 1],
+                    album=album,
                 )
                 check(ticket.format in (1, 2), guard=Guard.NON_MULTIPART)
                 ticket.bits |= 16
@@ -737,7 +775,22 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
             )
         if grant and response.status_code == 200:
             try:
-                url = response.json()["response"]["upload_url"]
+                grant_body = response.json()["response"]
+                url = grant_body["upload_url"]
+                if album and (
+                    type(grant_body.get("album_id")) not in (int,)
+                    or grant_body["album_id"] != self.album_id
+                    or type(grant_body.get("user_id")) not in (int,)
+                    or str(grant_body["user_id"]) != self._photo_account
+                    or (
+                        "group_id" in grant_body
+                        and (
+                            type(grant_body["group_id"]) not in (int,)
+                            or str(grant_body["group_id"]) != self._group
+                        )
+                    )
+                ):
+                    return response
                 if trusted_upload_url(url):
                     parsed = httpx.URL(url)
                     if (
@@ -999,6 +1052,33 @@ async def _bounded_identity_response(response, close_until):
     return bytes(body)
 
 
+_IDENTITY_ENVELOPE_METADATA = frozenset({"feed_session_id", "reaction_sets"})
+_MAX_IDENTITY_METADATA_BYTES = 256 * 1024
+_MAX_IDENTITY_METADATA_DEPTH = 16
+
+
+def _check_identity_envelope_metadata(envelope):
+    # These are observed presentation metadata, not content evidence. Bound
+    # their JSON representation and nesting; never interpret or store values.
+    metadata = {k: envelope[k] for k in _IDENTITY_ENVELOPE_METADATA if k in envelope}
+    pending = [(value, 1) for value in metadata.values()]
+    while pending:
+        value, depth = pending.pop()
+        check(depth <= _MAX_IDENTITY_METADATA_DEPTH)
+        if type(value) in (dict,):
+            pending.extend((child, depth + 1) for child in value.values())
+        elif type(value) in (list,):
+            pending.extend((child, depth + 1) for child in value)
+    check(
+        len(
+            json.dumps(
+                metadata, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            ).encode("utf-8")
+        )
+        <= _MAX_IDENTITY_METADATA_BYTES
+    )
+
+
 def _parse_identity_wall(raw, known):
     """New policy strict JSON/typed single post. Raw bytes never leave this seam."""
 
@@ -1020,8 +1100,11 @@ def _parse_identity_wall(raw, known):
         # VK supports list or items envelope; never accept an error-bearing
         # or ambiguous wrapper simply because it also contains a plausible post.
         check(
-            set(posts) <= {"items", "count", "profiles", "groups"} and "items" in posts
+            set(posts)
+            <= {"items", "count", "profiles", "groups"} | _IDENTITY_ENVELOPE_METADATA
+            and "items" in posts
         )
+        _check_identity_envelope_metadata(posts)
         check(
             "count" not in posts
             or type(posts["count"]) in (int,)

@@ -48,7 +48,14 @@ def read_spec(fd):
 
 def parse_spec(fields):
     fields = dict(fields)
-    expected = set(RuntimeSpec.__dataclass_fields__) - {"stock_version"}
+    expected = set(RuntimeSpec.__dataclass_fields__) - {
+        "stock_version",
+        "photo_album_id",
+    }
+    album_present = "photo_album_id" in fields
+    album = fields.pop("photo_album_id", None)
+    if album_present and (type(album) not in (int,) or not 0 < album < 2**63):
+        raise ValueError("invalid album ID")
     marker = fields.pop("stock_version", None)
     if marker is not None and marker != MARKER:
         raise ValueError("invalid stock marker")
@@ -69,8 +76,10 @@ def parse_spec(fields):
         fields[field] = UUID(fields[field])
     for field in ("due", "deadline"):
         fields[field] = datetime.fromisoformat(fields[field])
-    spec = RuntimeSpec(**fields, stock_version=marker)
-    if not spec.derivative_valid() or (marker is not None and not spec.valid()):
+    spec = RuntimeSpec(**fields, stock_version=marker, photo_album_id=album)
+    if not spec.derivative_valid() or (
+        (marker is not None or album_present) and not spec.valid()
+    ):
         raise ValueError("invalid derivative spec")
     return spec
 

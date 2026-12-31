@@ -676,7 +676,11 @@ async def resolve_runtime(
                 broker if brokered else _photo_directory(photo),
                 scope,
                 spec.photo_source,
-                VKPhotoVerifier(),
+                (
+                    VKPhotoVerifier()
+                    if spec.photo_album_id is None
+                    else VKPhotoVerifier(album_id=spec.photo_album_id)
+                ),
             )
         return await tracker.resolve(
             Active.ABSENT,

@@ -133,6 +133,10 @@ atomically. The formats are validated, not shell-evaluated.
   IDs. Do not edit plan identity after writing the arms. Terminal predecessor
   UNKNOWN/denied blocks subsequent sends; operator must reconcile it rather
   than create a replacement roster.
+  This nine-slot roster describes the original non-marked path, not the current
+  owner-approved marked-stock stability pilot (two slots at 08:00/20:00 MSK
+  for three days). Do not use the legacy roster to bypass marked-stock per-slot
+  admission, UTC-day allowance or strict identity checks.
 
 ## Exact application grants (recurring Billing Read mode)
 
@@ -708,3 +712,35 @@ are stopped. Preserve the existing old database and receipts. Actual release
 acceptance requires independent synthetic negative/positive tests, exact
 PostgreSQL catalog and ACL evidence and a single real verified publication after
 valid credentials and budget are independently established.
+
+### Group-owned album route and accepted incident archive
+
+A new marked-stock plan with strict VK identity policy may set the protected
+`photo_album_id` to a positive group-owned album ID. It is included in the
+plan hash; omitting it preserves the legacy plan hash and wall-photo route.
+The preflight and due checks must authenticate the photo principal and prove
+exact album ownership. In album mode the upload grant and `photos.save` bind
+the exact group/album ID, the multipart file is `file1`, and the one-use upload
+receipt carries `photos_list`. Each saved photo must be group-owned and in the
+same album. The worker never falls back to a different album or legacy upload
+route. The wall read still requires the exact four ordered saved references,
+the correct post/group, caption and provider date. Only explicitly recognized
+bounded envelope metadata is ignored for identity purposes.
+
+Install `accepted-incident-archive-v1.sql` after the reviewed READY recovery
+migration, on the exact stopped owner database only; supply the same protected
+four psql target variables as for that migration. A partial definition or an
+unreviewed grant is a catalog hold. The owner-only
+`tools.catruler_queue_archive_accepted.py` accepts the protected historical
+source plan, admin DB identity and a separately observed exact forensic
+receipt (occurrence, group, accepted post ID, caption digest, provider date,
+ordered saved refs and ordered independently observed refs), and a unique
+operation UUID. It applies only to the narrow already-accepted recovery
+incident whose immutable original independent read did not verify identity;
+all source intents must be terminal and the lease/deadline elapsed. The
+receipt must prove different refs, not a successful identity match. It keeps
+the original appointment, post ID, observations, events and debits unchanged,
+adds an immutable retirement receipt and disables that occurrence. The exact
+committed operation is readback-only. A missing or ambiguous receipt remains a
+hold; never relabel it as confirmed, replay the post, or repair via ad hoc
+ledger writes. A later fresh occurrence requires separate normal admission.

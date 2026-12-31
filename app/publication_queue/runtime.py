@@ -112,6 +112,7 @@ class RuntimeSpec:
     derivative_request_digest: str | None = None
     derivative_approval_id: UUID | None = None
     stock_version: str | None = None
+    photo_album_id: int | None = None
 
     def marked_stock(self):
         return self.stock_version == STOCK_MARKER and self.stock()
@@ -140,6 +141,8 @@ class RuntimeSpec:
         fields = vars(self).copy()
         if self.stock_version is None:
             fields.pop("stock_version")
+        if self.photo_album_id is None:
+            fields.pop("photo_album_id")
         if self.stock():
             for name in DERIVATIVE_FIELDS:
                 fields.pop(name)
@@ -149,6 +152,15 @@ class RuntimeSpec:
         return bool(
             self.enabled is True
             and self.derivative_valid()
+            and (
+                self.photo_album_id is None
+                or (
+                    self.marked_stock()
+                    and self.identity_policy_version == vk_identity.VERSION
+                    and type(self.photo_album_id) in (int,)
+                    and 0 < self.photo_album_id < 2**63
+                )
+            )
             and (
                 self.stock_version is None
                 or (
@@ -1582,8 +1594,14 @@ class Runtime:
             blank_until=self._diagnostic_observation_until,
             close_until=self._temp_close_until,
             clock=self.clock,
+            album_id=spec.photo_album_id,
+            photo_account=(
+                spec.photo_account if spec.photo_album_id is not None else None
+            ),
         )
-        wire = VKAdapter(Platform("vk", str(spec.group), wall, photo, True), 30)
+        wire = VKAdapter(
+            Platform("vk", str(spec.group), wall, photo, True, spec.photo_album_id), 30
+        )
         try:
             worker = VKWorker(vk_queue, wire, transport, read)
             if self._bind_photo is None:

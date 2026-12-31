@@ -133,6 +133,49 @@ RECOVERY_RAW_RETENTION_SHA = (
     "4d33c29d8281405543e6f4a56d0215d10fa42d3f9e05ceef4e16b8943815b3c8"
 )
 
+# The archive addition has an independent complete catalog pin. Legacy and
+# existing recovery-mode definitions remain byte-exact and supported.
+INCIDENT_DEFINITION_SQL = (
+    RECOVERY_DEFINITION_SQL.replace(
+        "(c.relname LIKE 'ready_transfer_%' AND c.relkind IN ('r','v','m','p','f'))",
+        "((c.relname LIKE 'ready_transfer_%' OR c.relname LIKE 'accepted_incident_%') AND c.relkind IN ('r','v','m','p','f'))",
+        1,
+    )
+    .replace(
+        "p.proname LIKE 'ready_transfer_%' OR p.proname IN",
+        "p.proname LIKE 'ready_transfer_%' OR p.proname LIKE 'accepted_incident_%' OR p.proname IN",
+        1,
+    )
+    .replace(
+        "t.tgname LIKE '%ready_transfer%' OR t.tgname IN",
+        "t.tgname LIKE '%ready_transfer%' OR t.tgname LIKE 'accepted_incident_%' OR t.tgname IN",
+        1,
+    )
+)
+INCIDENT_DEFINITION_SHA = (
+    "0b5413874b1a1e2d522296906317c9da6412986b29f080092c855b6d7fd5d62e"
+)
+_INCIDENT_PRESENT_SQL = """EXISTS(SELECT FROM pg_class c JOIN ns ON c.relnamespace=ns.oid WHERE c.relname LIKE 'accepted_incident_%' AND c.relkind IN ('r','v','m','p','f')) OR EXISTS(SELECT FROM pg_proc p JOIN ns ON p.pronamespace=ns.oid WHERE p.proname LIKE 'accepted_incident_%') OR EXISTS(SELECT FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN ns ON c.relnamespace=ns.oid WHERE t.tgname LIKE 'accepted_incident_%')"""
+_INCIDENT_ACL_SQL = """
+ AND (SELECT count(*)=3 AND bool_and(c.relowner=ns.nspowner
+  AND NOT EXISTS(SELECT FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attacl IS NOT NULL)
+  AND NOT EXISTS(SELECT FROM aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) x WHERE x.grantee<>c.relowner OR x.grantor<>c.relowner OR x.is_grantable)
+  AND NOT has_table_privilege(to_regrole('catruler_queue_worker'),c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+  AND NOT has_any_column_privilege(to_regrole('catruler_queue_worker'),c.oid,'SELECT,INSERT,UPDATE,REFERENCES')
+  AND NOT has_table_privilege(to_regrole('catruler_photo_retention_runner'),c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+  AND NOT has_any_column_privilege(to_regrole('catruler_photo_retention_runner'),c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))
+  FROM pg_class c CROSS JOIN ns WHERE c.relnamespace=ns.oid AND c.relname LIKE 'accepted_incident_%' AND c.relkind IN ('r','v','m','p','f')) IS TRUE
+ AND (SELECT count(*)=5 AND bool_and(p.proowner=ns.nspowner
+  AND NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) x
+    WHERE x.grantor<>p.proowner OR x.is_grantable OR (x.grantee<>p.proowner AND NOT (
+      p.proname='accepted_incident_retired_rows_v1' AND x.privilege_type='EXECUTE'
+      AND (x.grantee=to_regrole('catruler_queue_worker') OR coalesce(x.grantee=to_regrole('catruler_expiry_owner'),false)))))
+  AND has_function_privilege(to_regrole('catruler_queue_worker'),p.oid,'EXECUTE')=(p.proname='accepted_incident_retired_rows_v1')
+  AND (to_regrole('catruler_expiry_owner') IS NULL OR has_function_privilege(to_regrole('catruler_expiry_owner'),p.oid,'EXECUTE')=(p.proname='accepted_incident_retired_rows_v1'))
+  AND NOT has_function_privilege(to_regrole('catruler_photo_retention_runner'),p.oid,'EXECUTE'))
+  FROM pg_proc p CROSS JOIN ns WHERE p.pronamespace=ns.oid AND p.proname LIKE 'accepted_incident_%') IS TRUE
+"""
+
 # A single scalar works with SQLAlchemy and asyncpg. Call under pg_catalog.
 # Presence is deliberately broader than the fingerprint's expected object set.
 RECOVERY_CATALOG_SQL = (
@@ -168,11 +211,21 @@ RECOVERY_CATALOG_SQL = (
     + """)='"""
     + RECOVERY_RAW_RETENTION_SHA
     + """'
- AND ("""
+ AND ((NOT ("""
+    + _INCIDENT_PRESENT_SQL
+    + """) AND ("""
     + RECOVERY_DEFINITION_SQL.rstrip().removesuffix(";")
     + """)='"""
     + RECOVERY_DEFINITION_SHA
-    + """'
+    + """') OR (("""
+    + _INCIDENT_PRESENT_SQL
+    + """) AND ("""
+    + INCIDENT_DEFINITION_SQL.rstrip().removesuffix(";")
+    + """)='"""
+    + INCIDENT_DEFINITION_SHA
+    + """'"""
+    + _INCIDENT_ACL_SQL
+    + """))
  AND (SELECT count(*)=4 AND bool_and(
    r.relowner=ns.nspowner
    AND NOT EXISTS (SELECT FROM pg_attribute a WHERE a.attrelid=r.oid AND a.attacl IS NOT NULL)

@@ -109,7 +109,7 @@ def _server(value):
     return {float: 5, bool: 6, type(None): 7, dict: 8, list: 9}.get(type(value), 0)
 
 
-def parse_temp(raw):
+def parse_temp(raw, *, album=False):
     """Return closed structural fields, then a whitelist only on valid success."""
     if type(raw) not in (bytes,) or len(raw) > _MAX_TEXT:
         return (8, 0, 0, 0, 0), None, None
@@ -124,13 +124,27 @@ def parse_temp(raw):
     root = _kind(value)
     if type(value) not in (dict,):
         return (root, 0, 0, 0, 0), None, value
+    media_key = "photos_list" if album else "photo"
+    required = frozenset((media_key, "server", "hash"))
     present = sum(
-        bit for key, bit in (("photo", 1), ("server", 2), ("hash", 4)) if key in value
+        bit for key, bit in ((media_key, 1), ("server", 2), ("hash", 4)) if key in value
     )
-    extra = len(value.keys() - _REQUIRED)
+    extra = len(value.keys() - required)
     bucket = 0 if not extra else 1 if extra == 1 else 2 if extra <= 4 else 3
     mask = present | (bucket << 3) | (32 if value.keys() & _ERRORS else 0)
-    photo = _text(value["photo"], photo=True) if "photo" in value else 0
+    photo = _text(value[media_key], photo=True) if media_key in value else 0
+    if album and photo == 1:
+        try:
+            entries = _json(value[media_key])
+            if not (
+                type(entries) in (list,)
+                and len(entries) == 1
+                and type(entries[0]) in (dict, str)
+                and entries[0]
+            ):
+                photo = 5
+        except (ValueError, UnicodeError, RecursionError):
+            photo = 5
     server = _server(value["server"]) if "server" in value else 0
     hash_class = _text(value["hash"], photo=False) if "hash" in value else 0
     fields = (root, mask, photo, server, hash_class)
@@ -140,8 +154,13 @@ def parse_temp(raw):
         and photo == 1
         and server in (1, 2)
         and hash_class == 1
+        and (not album or "photo" not in value)
     )
-    normalized = {key: value[key] for key in _REQUIRED} if valid else None
+    normalized = (
+        {"photo": value[media_key], "server": value["server"], "hash": value["hash"]}
+        if valid
+        else None
+    )
     if normalized is not None:
         normalized["server"] = int(normalized["server"])
     return fields, normalized, value
@@ -164,10 +183,18 @@ async def bounded_close(close, until=None):
         await close()
 
 
-def strict_files(image):
+def strict_files(image, *, album=False):
     kind = image_format(image)
     if not kind:
         raise ValueError("invalid strict VK frame")
+    if album:
+        return {
+            "file1": (
+                ("image.png", image, "image/png")
+                if kind == 2
+                else ("image.jpg", image, "image/jpeg")
+            )
+        }
     if kind == 2:
         return {"photo": ("image.png", image, "image/png")}
     return {
@@ -180,7 +207,7 @@ def strict_files(image):
     }
 
 
-async def multipart_format(request, image):
+async def multipart_format(request, image, *, album=False):
     """Inspect precisely the prepared HTTPX body, never its logging representation."""
     kind = image_format(image)
     if not kind or request.method != "POST" or "transfer-encoding" in request.headers:
@@ -199,6 +226,12 @@ async def multipart_format(request, image):
         if png
         else b'Content-Disposition: form-data; name="photo"; filename="image.jpg"\r\nContent-Transfer-Encoding: binary\r\nContent-Type: application/octet-stream'
     )
+    if album:
+        head = (
+            b'Content-Disposition: form-data; name="file1"; filename="image.png"\r\nContent-Type: image/png'
+            if png
+            else b'Content-Disposition: form-data; name="file1"; filename="image.jpg"\r\nContent-Type: image/jpeg'
+        )
     expected = (
         b"--"
         + boundary
@@ -379,9 +412,13 @@ class BlankRetry:
     """A local signal; VKQueue must independently consume the actual ticket."""
 
 
-def parse_upload(response):
-    fields, normalized, original = parse_temp(response.content)
+def parse_upload(response, *, album=False):
+    fields, normalized, original = parse_temp(response.content, album=album)
     ticket = current()
+    if ticket is not None and album != (
+        getattr(ticket.bound, "album_id", None) is not None
+    ):
+        raise ValueError("temporary upload route mismatch")
     if fields[0] in (7, 8, 9):
         decision = 2
     elif normalized is not None:

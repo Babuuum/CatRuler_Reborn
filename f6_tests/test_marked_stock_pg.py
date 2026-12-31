@@ -81,6 +81,7 @@ async def database(
     continuation_installed=True,
     daily_installed=True,
     ready_transfer_installed=False,
+    accepted_incident_installed=False,
 ):
     def engine(role):
         return create_async_engine(
@@ -101,6 +102,12 @@ async def database(
         ready_marker = "\n-- BEGIN STOCK READY TRANSFER V1"
         daily, ready = daily.split(ready_marker, 1)
         ready = ready_marker + ready
+        incident_marker = "\n-- BEGIN ACCEPTED INCIDENT ARCHIVE V1"
+        ready, incident = ready.split(incident_marker, 1)
+        incident = incident_marker + incident
+        assert not accepted_incident_installed or ready_transfer_installed
+        if accepted_incident_installed:
+            ready += incident
         migration = (SQL.parent / "stock-allowance-continuation-v1.sql").read_text()
         start = "\n-- BEGIN STOCK CONTINUATION V1"
         end = "-- END STOCK CONTINUATION V1\n"
@@ -226,6 +233,7 @@ class Fixture:
         publish_at=None,
         resume=False,
         host=None,
+        album_id=None,
     ):
         # T is comfortably in the future at provisioning. The fixture
         # repository moves its PG-observed clock there without waiting 90s.
@@ -238,6 +246,8 @@ class Fixture:
         )
         if host is not None:
             spec = replace(spec, host=host)
+        if album_id is not None:
+            spec = replace(spec, photo_album_id=album_id)
         p = dict(
             target=spec.target,
             due=spec.due,
@@ -979,6 +989,7 @@ def test_photo_retention_runner_catalog_guard(local_cluster, admin):
     "reply",
     [
         "exact",
+        "album_exact",
         "permuted",
         "lost_ack",
         pytest.param(
@@ -1001,8 +1012,17 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
     from f6_tests.test_vk_temp_blank_v5 import Stream
 
     async def scenario():
-        async with database(local_cluster) as db:
+        album_id = 23 if reply == "album_exact" else None
+        async with database(
+            local_cluster,
+            ready_transfer_installed=album_id is not None,
+            accepted_incident_installed=album_id is not None,
+        ) as db:
             daily = reply == "daily_exact"
+            grant_method = (
+                "photos.getUploadServer" if album_id else "photos.getWallUploadServer"
+            )
+            save_method = "photos.save" if album_id else "photos.saveWallPhoto"
             if daily:
                 from tools.catruler_queue_regrant import regrant
 
@@ -1064,7 +1084,9 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
                 )
             else:
                 job = await db.materialize(
-                    id=209710041, publish_at=datetime.now(UTC) - timedelta(seconds=1)
+                    id=209710041,
+                    publish_at=datetime.now(UTC) - timedelta(seconds=1),
+                    album_id=album_id,
                 )
                 spec = job.spec
             policy = spec.identity_policy()
@@ -1158,20 +1180,46 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
             async def serve(request):
                 method = request.url.path.rsplit("/", 1)[-1]
                 calls.append(method)
-                if method == "photos.getWallUploadServer":
+                if method == grant_method:
+                    if album_id:
+                        form = parse_qs((await request.aread()).decode())
+                        assert form["album_id"] == [str(album_id)] and form[
+                            "group_id"
+                        ] == [str(spec.group)]
                     data = {
                         "response": {
                             "upload_url": f"https://upload.vk.com/image?ordinal={calls.count(method)}"
                         }
                     }
+                    if album_id:
+                        data["response"]["album_id"] = album_id
+                        data["response"]["user_id"] = int(spec.photo_account)
                 elif method == "image":
                     assert request.headers["Content-Type"].startswith(
                         "multipart/form-data; boundary="
                     )
-                    assert frame(calls.count(method)) in await request.aread()
-                    data = {"photo": "synthetic", "server": 1, "hash": "synthetic"}
-                elif method == "photos.saveWallPhoto":
-                    data = {"response": [refs[calls.count(method) - 1]]}
+                    raw = await request.aread()
+                    assert frame(calls.count(method)) in raw
+                    if album_id:
+                        assert b'name="file1"' in raw
+                        data = {
+                            "photos_list": '[{"synthetic":1}]',
+                            "server": 1,
+                            "hash": "synthetic",
+                        }
+                    else:
+                        data = {"photo": "synthetic", "server": 1, "hash": "synthetic"}
+                elif method == save_method:
+                    reference = refs[calls.count(method) - 1]
+                    if album_id:
+                        form = parse_qs((await request.aread()).decode())
+                        assert (
+                            form["album_id"] == [str(album_id)]
+                            and "photos_list" in form
+                            and "photo" not in form
+                        )
+                        reference = reference | {"album_id": album_id}
+                    data = {"response": [reference]}
                 elif method == "wall.post":
                     args = parse_qs((await request.aread()).decode())
                     assert args["owner_id"] == ["-209710041"] and args["message"] == [
@@ -1217,6 +1265,14 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
                             )
                         ]
                     }
+                if album_id and method == "wall.getById":
+                    data = {
+                        "response": {
+                            "items": data["response"],
+                            "feed_session_id": "synthetic",
+                            "reaction_sets": [],
+                        }
+                    }
                 content = json.dumps(data).encode()
                 return httpx.Response(
                     200,
@@ -1241,7 +1297,12 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
             )
             wire = VKAdapter(
                 Platform(
-                    "vk", str(spec.group), "synthetic-wall", "synthetic-photo", True
+                    "vk",
+                    str(spec.group),
+                    "synthetic-wall",
+                    "synthetic-photo",
+                    True,
+                    album_id,
                 ),
                 30,
             )
@@ -1253,6 +1314,8 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
                 lambda: True,
                 blank_until=stop,
                 close_until=stop,
+                album_id=album_id,
+                photo_account=spec.photo_account if album_id else None,
             )
             reader = WallRead(
                 spec.group,
@@ -1281,9 +1344,9 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
                 "confirmed_unverified" if reply == "permuted" else "confirmed"
             )
             assert calls == [
-                "photos.getWallUploadServer",
+                grant_method,
                 "image",
-                "photos.saveWallPhoto",
+                save_method,
             ] * 4 + ["wall.post", "wall.getById"]
             if reply == "permuted":
                 before_retry = calls.copy()

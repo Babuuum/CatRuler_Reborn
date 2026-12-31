@@ -29,7 +29,7 @@ from f6_tests.test_admin_prep_pg import budget, scope
 from f6_tests.test_cloudflare_billing_evidence import BILLING_TOKEN
 from f6_tests.test_generation_adapter import ACCOUNT, TOKEN
 from f6_tests.test_runtime_queue import PHOTO, WALL
-from f6_tests.test_vk_durable import Fixture
+from f6_tests.test_vk_durable import Fixture, legacy_vk_schema
 from tools import catruler_queue_supervisor as supervisor
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -429,9 +429,7 @@ def test_one_exact_admin_real_supervisor_cli_pg_and_leaf(monkeypatch):
                     marker,
                 )
                 raw = await conn.get_raw_connection()
-                await raw.driver_connection.execute(
-                    (ROOT / "app/publication_queue/schema.sql").read_text()
-                )
+                await raw.driver_connection.execute(legacy_vk_schema())
             f = Fixture(engine, engine)
             await f.seed()
             config, state, trace, photo = setup_boundary(root, monkeypatch)

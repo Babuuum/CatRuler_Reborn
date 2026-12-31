@@ -295,29 +295,28 @@ def test_pg_identity_actual_worker(mode, cluster, caplog, capsys):  # noqa: F811
                         )
                     ).scalar_one()
                     observed = READ_REFS.get(mode, READ_REFS["exact"])
-                    body = json.dumps(
-                        {
-                            "response": [
-                                dict(
-                                    owner_id=-8 if mode == "wrong_group" else -7,
-                                    id=92 if mode == "wrong_post" else 91,
-                                    date=date,
-                                    text=(
-                                        PACK.caption
-                                        if mode != "malformed"
-                                        else "wrong caption"
-                                    ),
-                                    attachments=[
-                                        dict(
-                                            type="photo",
-                                            photo=dict(owner_id=owner, id=photo),
-                                        )
-                                        for owner, photo in observed
-                                    ],
-                                )
-                            ]
-                        }
-                    ).encode()
+                    items = [
+                        dict(
+                            owner_id=-8 if mode == "wrong_group" else -7,
+                            id=92 if mode == "wrong_post" else 91,
+                            date=date,
+                            text=(
+                                PACK.caption if mode != "malformed" else "wrong caption"
+                            ),
+                            attachments=[
+                                dict(type="photo", photo=dict(owner_id=owner, id=photo))
+                                for owner, photo in observed
+                            ],
+                        )
+                    ]
+                    # Reproduce the actual v5.199 envelope on the exact/remap
+                    # end-to-end paths without letting metadata affect identity.
+                    response = (
+                        dict(items=items, feed_session_id="synthetic", reaction_sets=[])
+                        if mode in ("exact", "remap")
+                        else items
+                    )
+                    body = json.dumps({"response": response}).encode()
                     return httpx.Response(
                         200,
                         headers={"content-length": str(len(body))},
@@ -718,7 +717,8 @@ def test_pg_identity_actual_worker(mode, cluster, caplog, capsys):  # noqa: F811
                 await conn.execute(text(statement), args)
         candidate = runtime.Runtime(successor, engine, None, None)
         async with engine.begin() as conn:
-            if invalid_read:
+            # Publication presence alone is insufficient for a new strict slot.
+            if mode != "exact":
                 with pytest.raises(runtime.RuntimeDeniedError):
                     await candidate._identity_preflight(
                         conn, successor, validate_catalog=True

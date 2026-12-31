@@ -325,3 +325,63 @@ $$;""",
                 )
 
     asyncio.run(scenario())
+
+
+def test_incident_retired_history_timezone(local_cluster):  # noqa: F811
+    """The new retirement projection must preserve existing UTC receipts in any session."""
+
+    async def scenario():
+        async with database(
+            local_cluster,
+            ready_transfer_installed=True,
+            accepted_incident_installed=True,
+        ) as db:
+            old = await missed_source(db)
+            due = datetime.now(UTC) + timedelta(minutes=30)
+            new = replace(
+                old, due=due, deadline=due + timedelta(minutes=3), occurrence=uuid4()
+            )
+            async with db.owner.begin() as conn:
+                await conn.execute(text("SET LOCAL timezone='UTC'"))
+                assert (
+                    await transfer(
+                        conn, db.owner, ADMIN, Plan(old, ()), Plan(new, ()), uuid4()
+                    )
+                    == "transferred"
+                )
+            query = text(
+                "SELECT target,due,plan_hash,occurrence FROM publication_f6.retired_control_valid WHERE target=:target"
+            )
+            for engine in (db.owner, db.worker):
+                for zone in ("UTC", "Europe/Moscow", "Asia/Tokyo"):
+                    async with engine.begin() as conn:
+                        await conn.execute(
+                            text("SELECT set_config('TimeZone',:zone,true)"),
+                            dict(zone=zone),
+                        )
+                        assert (
+                            await conn.execute(query, dict(target=old.target))
+                        ).one() == (
+                            old.target,
+                            old.due,
+                            old.plan_hash(),
+                            old.occurrence,
+                        )
+                        assert (
+                            await conn.execute(
+                                text("SELECT current_setting('TimeZone')")
+                            )
+                        ).scalar_one() == zone
+            async with db.worker.begin() as conn:
+                assert not (
+                    await conn.execute(
+                        text(
+                            "SELECT has_function_privilege(current_user,'publication_f6.accepted_incident_candidate_rows_v1()','EXECUTE')"
+                        )
+                    )
+                ).scalar_one()
+            assert await db.seen(
+                "SELECT spent,balance FROM publication_f6.stock_allowance"
+            ) == [(2410, 5770)]
+
+    asyncio.run(scenario())

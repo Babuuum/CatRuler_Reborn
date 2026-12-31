@@ -126,6 +126,23 @@ def cluster():
             run("pg_ctl", "-D", "data", "-m", "fast", "-w", "stop")
 
 
+def legacy_vk_schema():
+    """Historical bare VK/retention fixture, not the marked-stock recovery schema.
+
+    Marked stock and READY transfer use their own actual-PG fixtures. Installing
+    those incompatible catalog additions into historical admin or worker tests
+    would test the wrong deployment mode and correctly hit admission guards.
+    """
+    schema = (
+        Path(__file__).parents[1] / "app/publication_queue/schema.sql"
+    ).read_text()
+    end = "-- END PHOTO RETENTION V1\n"
+    assert schema.count(end) == 1
+    baseline = schema.split(end, 1)[0] + end
+    assert "CREATE TABLE publication_f6.stock_plan" not in baseline
+    return baseline
+
+
 async def scenario(cluster_config, check):
     url, marker = cluster_config
 
@@ -186,11 +203,7 @@ async def scenario(cluster_config, check):
         async with pair as c:
             # Irreversible boundary: no retry handler encloses this write.
             raw = await c.get_raw_connection()
-            await raw.driver_connection.execute(
-                (
-                    Path(__file__).parents[1] / "app/publication_queue/schema.sql"
-                ).read_text()
-            )
+            await raw.driver_connection.execute(legacy_vk_schema())
         schema_ready = True
         f = Fixture(engine, observer)
         await f.seed()

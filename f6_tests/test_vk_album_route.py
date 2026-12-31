@@ -1,0 +1,283 @@
+"""Synthetic-wire tests of the empirically verified group album alternative."""
+
+import asyncio
+import json
+from dataclasses import replace
+from datetime import UTC, datetime
+from urllib.parse import parse_qs
+from uuid import UUID
+
+import httpx
+import pytest
+
+from app.core.services.posters.poster import Platform, VKAdapter
+from app.core.services.posters.vk_auth import VKAuthError, verify_photo_rights
+from app.publication_queue import runtime_vk, vk_temp
+from app.publication_queue.domain import Material
+from app.publication_queue.stock_ticket import MARKER
+from app.publication_queue.vk_adapter import QueueVK
+from app.publication_queue.vk_contract import (
+    Attempt,
+    Committed,
+    KnownPost,
+    PhotoRef,
+    Saved,
+)
+from f6_tests.test_queue_supervisor import plans
+from tools.catruler_queue_run import parse_spec
+
+GROUP = 7
+ALBUM = 23
+IMAGES = tuple(b"\xff\xd8\xff" + bytes([i]) * 12 for i in range(1, 5))
+ATTEMPT = Attempt(UUID(int=3), GROUP, Material(IMAGES, "synthetic caption"))
+
+
+def descriptor(spec):
+    return {
+        k: str(v) if k in {"owner", "channel", "occurrence", "due", "deadline"} else v
+        for k, v in spec.protected_fields().items()
+    }
+
+
+def test_legacy_and_album_plan_binding():
+    original = plans(datetime.now(UTC), "catruler_queue_worker")[0].control
+    base = replace(
+        original,
+        stock_version=MARKER,
+        identity_policy_version=1,
+        identity_source_tree="a" * 40,
+    )
+    assert base.valid() and "photo_album_id" not in base.protected_fields()
+    assert parse_spec(descriptor(base)) == base
+    album = replace(base, photo_album_id=ALBUM)
+    assert album.valid() and parse_spec(descriptor(album)) == album
+    assert album.plan_hash() != base.plan_hash()
+    assert replace(album, photo_album_id=ALBUM + 1).plan_hash() != album.plan_hash()
+    assert not replace(album, stock_version=None).valid()
+    for value in (None, False, 0, -1, "23", 2**63):
+        data = descriptor(base) | {"photo_album_id": value}
+        with pytest.raises(ValueError):
+            parse_spec(data)
+
+
+@pytest.mark.parametrize(
+    "data", ["", "[]", "not JSON", "[null]", '[{"x":1},{"x":2}]', '[{"x":1,"x":2}]']
+)
+def test_album_invalid_media_list_never_authorizes_save(data):
+    _, body, _ = vk_temp.parse_temp(
+        json.dumps(dict(photos_list=data, server=1, hash="h")).encode(), album=True
+    )
+    assert body is None
+
+
+def test_album_actual_temp_response_field_binding():
+    payload = '[{"synthetic":1}]'
+    data = dict(photos_list=payload, server="1", hash="h")
+    fields, normalized, _ = vk_temp.parse_temp(json.dumps(data).encode(), album=True)
+    assert fields == (1, 7, 1, 2, 1) and normalized == dict(
+        photo=payload, server=1, hash="h"
+    )
+    assert vk_temp.parse_temp(json.dumps(data).encode())[1] is None
+    assert (
+        vk_temp.parse_temp(json.dumps(data | {"photo": "p"}).encode(), album=True)[1]
+        is None
+    )
+    assert (
+        vk_temp.parse_temp(json.dumps(data | {"error_code": 5}).encode(), album=True)[1]
+        is None
+    )
+
+
+def test_album_exact_multipart_field_and_mime():
+    async def scenario():
+        image = IMAGES[0]
+        req = httpx.Request(
+            "POST",
+            "https://upload.vk.com/synthetic",
+            files=vk_temp.strict_files(image, album=True),
+        )
+        assert await vk_temp.multipart_format(req, image, album=True) == 1
+        assert await vk_temp.multipart_format(req, image) == 0
+        wrong = httpx.Request(
+            "POST", "https://upload.vk.com/synthetic", files=vk_temp.strict_files(image)
+        )
+        assert await vk_temp.multipart_format(wrong, image, album=True) == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "grant_album",
+        "grant_user",
+        "grant_user_missing",
+        "save_owner",
+        "save_album",
+        "temp_shape",
+    ],
+)
+def test_single_durable_album_path(fault):
+    async def scenario():
+        calls = []
+        intents = []
+        count = 0
+
+        async def serve(req):
+            nonlocal count
+            method = req.url.path.split("/")[-1]
+            if req.url.host == "upload.vk.com":
+                calls.append("upload")
+                assert b'name="file1"' in await req.aread()
+                assert b"Content-Type: image/jpeg" in req.content
+                return httpx.Response(
+                    200,
+                    json=dict(
+                        photos_list=(
+                            "[]" if fault == "temp_shape" else '[{"fixture":1}]'
+                        ),
+                        server=1,
+                        hash="h",
+                    ),
+                )
+            form = parse_qs(req.content.decode())
+            calls.append(method)
+            if method == "photos.getUploadServer":
+                assert form["group_id"] == [str(GROUP)] and form["album_id"] == [
+                    str(ALBUM)
+                ]
+                return httpx.Response(
+                    200,
+                    json={
+                        "response": {
+                            "album_id": 24 if fault == "grant_album" else ALBUM,
+                            **(
+                                {}
+                                if fault == "grant_user_missing"
+                                else {"user_id": 9 if fault == "grant_user" else 8}
+                            ),
+                            "upload_url": f"https://upload.vk.com/{len(calls)}",
+                        }
+                    },
+                )
+            if method == "photos.save":
+                count += 1
+                assert (
+                    form["album_id"] == [str(ALBUM)]
+                    and form["group_id"] == [str(GROUP)]
+                    and form["photos_list"] == ['[{"fixture":1}]']
+                    and "photo" not in form
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "response": [
+                            dict(
+                                owner_id=8 if fault == "save_owner" else -GROUP,
+                                id=100 + count,
+                                album_id=24 if fault == "save_album" else ALBUM,
+                            )
+                        ]
+                    },
+                )
+            assert method == "wall.post"
+            assert form["attachments"] == [
+                ",".join(f"photo-{GROUP}_{100+i}" for i in range(1, 5))
+            ]
+            return httpx.Response(200, json={"response": {"post_id": 91}})
+
+        async def commit(intent):
+            intents.append(intent)
+            return Committed(intent)
+
+        wire = VKAdapter(
+            Platform(
+                "vk", str(GROUP), "synthetic-wall", "synthetic-photo", True, ALBUM
+            ),
+            30,
+        )
+        transport = runtime_vk.BoundVKTransport(
+            GROUP,
+            "synthetic-photo",
+            "synthetic-wall",
+            lambda: httpx.MockTransport(serve),
+            lambda: True,
+            album_id=ALBUM,
+            photo_account="8",
+        )
+        q = QueueVK(ATTEMPT, wire, transport, commit)
+        try:
+            first = await q.save(1)
+            if fault is not None:
+                assert first.value is None
+                assert "wall.post" not in calls
+                assert calls.count("photos.save") <= 1
+                if fault in {"grant_album", "grant_user", "grant_user_missing"}:
+                    assert calls == ["photos.getUploadServer"]
+                return
+            saved = [first.value] + [(await q.save(i)).value for i in range(2, 5)]
+            assert all(type(item) is Saved for item in saved)
+            wall = await q.wall(tuple(saved))
+            assert type(wall.value) is KnownPost
+            assert wall.value.refs == tuple(
+                PhotoRef(-GROUP, 100 + i) for i in range(1, 5)
+            )
+            assert calls == ["photos.getUploadServer", "upload", "photos.save"] * 4 + [
+                "wall.post"
+            ]
+            assert [x.stage for x in intents] == ["temp", "save"] * 4 + ["wall"]
+            assert (await q.wall(tuple(saved))).value is None
+            assert calls.count("wall.post") == 1
+        finally:
+            await transport.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("bad", [False, True])
+def test_album_ownership_preflight(bad):
+    calls = []
+
+    def respond(req):
+        method = req.url.path.split("/")[-1]
+        calls.append(method)
+        form = parse_qs(req.content.decode())
+        if method == "users.get":
+            return httpx.Response(200, json={"response": [{"id": 8}]})
+        if method == "photos.getAlbums":
+            assert form["owner_id"] == ["-7"] and form["album_ids"] == ["23"]
+            return httpx.Response(
+                200,
+                json={
+                    "response": {
+                        "count": 1,
+                        "items": [{"id": 23, "owner_id": 8 if bad else -7}],
+                    }
+                },
+            )
+        assert (
+            method == "photos.getUploadServer"
+            and form["group_id"] == ["7"]
+            and form["album_id"] == ["23"]
+        )
+        return httpx.Response(
+            200,
+            json={
+                "response": {
+                    "album_id": 23,
+                    "user_id": 8,
+                    "group_id": 7,
+                    "upload_url": "https://upload.vk.com/fixture",
+                }
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        if bad:
+            with pytest.raises(VKAuthError):
+                verify_photo_rights(client, "synthetic", "8", "7", album_id=23)
+            assert calls == ["users.get", "photos.getAlbums"]
+        else:
+            verify_photo_rights(client, "synthetic", "8", "7", album_id=23)
+            assert calls == ["users.get", "photos.getAlbums", "photos.getUploadServer"]

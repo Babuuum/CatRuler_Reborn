@@ -181,6 +181,83 @@ async def test_t07_positive_known_post_content_distinct(pairs):
         authority.consume(snapshot, ticket, receipt)
 
 
+def envelope(refs=EXPECTED, **metadata):
+    return {"response": {"items": wall(refs)["response"], **metadata}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"feed_session_id": "synthetic-session"},
+        {"reaction_sets": [{"id": 1}]},
+        {"feed_session_id": "synthetic-session", "reaction_sets": []},
+    ],
+)
+@pytest.mark.parametrize(
+    "refs", [EXPECTED, EXPECTED[::-1], ((-7, 501), (-7, 502), (-7, 503), (-7, 504))]
+)
+async def test_vk_live_envelope_preserves_exact_observation(metadata, refs):
+    snapshot, _, _, receipt, _ = await run_read(
+        json.dumps(envelope(refs, **metadata)).encode()
+    )
+    assert receipt.publication == "confirmed" and receipt.proof_bits == 15
+    assert receipt.refs == tuple(PhotoRef(*pair) for pair in refs)
+    assert (receipt.refs == snapshot[1].refs) == (refs == EXPECTED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        json.dumps(
+            envelope(feed_session_id="synthetic", error={"error_code": 5})
+        ).encode(),
+        json.dumps(envelope(reaction_sets=[], unknown={"items": []})).encode(),
+        json.dumps(envelope(feed_session_id="a" * (256 * 1024))).encode(),
+        json.dumps(envelope(reaction_sets=[[]] * 100001)).encode(),
+        json.dumps(envelope(reaction_sets={"nested": None}))
+        .encode()
+        .replace(b'"nested": null', b'"nested": null, "nested": null'),
+        json.dumps(envelope(feed_session_id="a"))
+        .encode()
+        .replace(
+            b'"feed_session_id": "a"', b'"feed_session_id": "a", "feed_session_id": "b"'
+        ),
+        json.dumps(envelope(reaction_sets=[]))
+        .encode()
+        .replace(
+            b'"reaction_sets": []',
+            b'"reaction_sets": ' + b"[" * 17 + b"null" + b"]" * 17,
+        ),
+    ],
+)
+async def test_vk_live_envelope_rejects_ambiguous_or_over_bound_metadata(body):
+    _, _, _, receipt, _ = await run_read(body)
+    assert receipt is not None and receipt.publication == "unverified"
+    assert receipt.refs is None and receipt.provider_date is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(owner_id=-8),
+        dict(id=194),
+        dict(text="wrong"),
+        dict(date=int(RESERVE.timestamp()) - 1),
+        dict(attachments=[]),
+        dict(attachments=wall((EXPECTED[0],) * 4)["response"][0]["attachments"]),
+    ],
+)
+async def test_vk_live_envelope_never_waives_identity_guard(change):
+    payload = envelope(feed_session_id="synthetic", reaction_sets=[])
+    payload["response"]["items"][0].update(change)
+    _, _, _, receipt, _ = await run_read(json.dumps(payload).encode())
+    assert receipt is not None and receipt.publication == "unverified"
+    assert receipt.refs is None and receipt.provider_date is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "body",
