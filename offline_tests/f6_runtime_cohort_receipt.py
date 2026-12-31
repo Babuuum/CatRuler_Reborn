@@ -6,7 +6,7 @@ from pathlib import Path
 
 from offline_tests import f6_ci_runtime_reporter as reporter
 
-_COUNTS = {"A": 243, "B": 41, "C": 40}
+_COUNTS = {"A": 273, "B": 41, "C": 40}
 _NATIVE = re.compile(r"(?:0|[1-9][0-9]{0,2})", re.ASCII)
 _PREFIX = "F6_RUNTIME_V1"
 _STAGE = r"[a-z0-9_]{1,48}"

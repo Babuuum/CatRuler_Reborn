@@ -184,11 +184,11 @@ if sys.argv[1] == "--dba-admin02-retirement-local-durable":
     minimum = {"f6_tests/test_admin02_retirement_local_pg.py": 5}
 if sys.argv[1] == "--runtime-durable":
     minimum = {
-        "f6_tests/test_runtime_queue.py": 37,
+        "f6_tests/test_runtime_queue.py": 50,
         "f6_tests/test_prepare_claim.py": 26,
         "f6_tests/test_shared_response_pg.py": 15,
         "f6_tests/test_deployment_resolver.py": 34,
-        "f6_tests/test_queue_supervisor.py": 34,
+        "f6_tests/test_queue_supervisor.py": 51,
         "f6_tests/test_expiry_reconcile.py": 14,
         "f6_tests/test_expiry_caption_composite.py": 13,
         "f6_tests/test_cloudflare_billing_evidence.py": 38,

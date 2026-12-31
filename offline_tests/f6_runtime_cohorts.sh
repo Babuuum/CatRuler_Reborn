@@ -52,7 +52,7 @@ for cohort in A B C; do
     printf 'F6_RUNTIME_LANE cohort=%s outcome=failed native_rc=%s\n' "$cohort" "$native"
   else
     case "$cohort" in
-      A) passed=$((passed + 243));;
+      A) passed=$((passed + 273));;
       B) passed=$((passed + 41));;
       C) passed=$((passed + 40));;
     esac
@@ -61,8 +61,8 @@ for cohort in A B C; do
 done
 token=unused
 if [[ -d "$lane/used" ]]; then token=consumed; fi
-if [[ "$rc" == 0 && "$passed" == 324 ]]; then
-  printf 'F6_RUNTIME_LANE outcome=pass ordinary_passed=324 elapsed_seconds=%s recovery_token=%s\n' "$SECONDS" "$token"
+if [[ "$rc" == 0 && "$passed" == 354 ]]; then
+  printf 'F6_RUNTIME_LANE outcome=pass ordinary_passed=354 elapsed_seconds=%s recovery_token=%s\n' "$SECONDS" "$token"
 else
   printf 'F6_RUNTIME_LANE outcome=failed completed_cohort_passed=%s elapsed_seconds=%s recovery_token=%s\n' "$passed" "$SECONDS" "$token"
   if [[ "$rc" == 0 ]]; then rc=1; fi

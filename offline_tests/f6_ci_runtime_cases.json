@@ -1,10 +1,10 @@
 {
   "files": {
-    "f6_tests/test_runtime_queue.py": "b87ed0dd1a0a5486d5b44c764f28c1dd3dff0748",
+    "f6_tests/test_runtime_queue.py": "f10251ffd0b9f1019aa6ddc2b7cb6d61d00aade0",
     "f6_tests/test_prepare_claim.py": "300003e47064dfb4ee74efa7b5cfd8772f1df6c0",
     "f6_tests/test_shared_response_pg.py": "067139fbbfee71b4af020e855c52812101504bd1",
-    "f6_tests/test_deployment_resolver.py": "e1a054dd09e2acef2120f23aa4bbd9b51b11c0d6",
-    "f6_tests/test_queue_supervisor.py": "929bb5d58ed0a814b11ed428ca84bff76f2d0caa",
+    "f6_tests/test_deployment_resolver.py": "6a6d4a1a7e3c8b5234eb01c33a883c29d489246e",
+    "f6_tests/test_queue_supervisor.py": "baecd80cf1f69e7a07bf636c57fa765715b744b1",
     "f6_tests/test_expiry_reconcile.py": "ff0d4e3222c4590f64a0280017dbb0d678ed6793",
     "f6_tests/test_expiry_caption_composite.py": "96539e2f1c65a54d59595dfdef1a4951f814ce7b",
     "f6_tests/test_cloudflare_billing_evidence.py": "c3876468b172d454bb1b7d2d7e09ac2555a806a0",
@@ -70,6 +70,58 @@
     [
       "f6_tests/test_runtime_queue.py::test_cli_default_and_unprotected_spec",
       "T014"
+    ],
+    [
+      "f6_tests/test_runtime_queue.py::test_generic_identity_proof_is_bounded_and_read_only[exact_ref_match-confirmed]",
+      "T677"
+    ],
+    [
+      "f6_tests/test_runtime_queue.py::test_generic_identity_proof_is_bounded_and_read_only[unverified-confirmed_unverified]",
+      "T678"
+    ],
+    [
+      "f6_tests/test_runtime_queue.py::test_generic_identity_proof_is_bounded_and_read_only[None-not_admitted]",
+      "T679"
+    ],
+    [
+      "f6_tests/test_runtime_queue.py::test_scoped_publish_requires_current_exact_report[confirmed-exact_ref_match-91-confirmed]",
+      "T680"
+    ],
+    [
+      "f6_tests/test_runtime_queue.py::test_scoped_publish_requires_current_exact_report[confirmed-unverified-91-confirmed_unverified]",
+      "T681"
+    ],
+    [
+      "f6_tests/test_runtime_queue.py::test_scoped_publish_requires_current_exact_report[confirmed_unverified-exact_ref_match-91-confirmed_unverified]",
+      "T682"
+    ],
+    [
+      "f6_tests/test_runtime_queue.py::test_scoped_publish_requires_current_exact_report[confirmed_unverified-unverified-91-confirmed_unverified]",
+      "T683"
+    ],
+    [
+      "f6_tests/test_runtime_queue.py::test_scoped_publish_requires_current_exact_report[confirmed-exact_ref_match-92-accepted_unverified]",
+      "T684"
+    ],
+    [
+      "f6_tests/test_runtime_queue.py::test_scoped_publish_requires_current_exact_report[confirmed_unverified-exact_ref_match-92-accepted_unverified]",
+      "T685"
+    ],
+    [
+      "f6_tests/test_runtime_queue.py::test_scoped_publish_requires_current_exact_report[confirmed-absent-None-accepted_unverified]",
+      "T686"
+    ],
+    [
+      "f6_tests/test_runtime_queue.py::test_scoped_publish_requires_current_exact_report[confirmed-stale-None-accepted_unverified]",
+      "T687"
+    ],
+    [
+      "f6_tests/test_runtime_queue.py::test_scoped_publish_requires_current_exact_report[confirmed_unverified-timeout-None-accepted_unverified]",
+      "T688"
+    ],
+    [
+      "f6_tests/test_runtime_queue.py::test_scoped_publish_requires_current_exact_report[accepted_unverified-unused-None-accepted_unverified]",
+      "T689"
     ],
     [
       "f6_tests/test_runtime_queue.py::test_real_cli_actual_routes[happy]",
@@ -596,8 +648,76 @@
       "T351"
     ],
     [
-      "f6_tests/test_queue_supervisor.py::test_publish_stage_never_checks_or_opens_billing_receipt",
+      "f6_tests/test_queue_supervisor.py::test_publish_stage_never_checks_or_opens_billing_receipt[confirmed-confirmed-confirmed]",
       "T352"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_publish_stage_never_checks_or_opens_billing_receipt[confirmed-confirmed_unverified-confirmed_unverified]",
+      "T690"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_publish_stage_never_checks_or_opens_billing_receipt[confirmed-accepted_unverified-accepted_unverified]",
+      "T691"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_publish_stage_never_checks_or_opens_billing_receipt[confirmed-not_admitted-child_unresolved]",
+      "T692"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_publish_stage_never_checks_or_opens_billing_receipt[confirmed_unverified-None-confirmed_unverified]",
+      "T693"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_publish_stage_never_checks_or_opens_billing_receipt[accepted_unverified-None-accepted_unverified]",
+      "T694"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_negative_publication_ipc[confirmed_unverified-run-once]",
+      "T695"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_negative_publication_ipc[confirmed_unverified-tick]",
+      "T696"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_negative_publication_ipc[confirmed_unverified-publication-proof]",
+      "T697"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_negative_publication_ipc[accepted_unverified-run-once]",
+      "T698"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_negative_publication_ipc[accepted_unverified-tick]",
+      "T699"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_negative_publication_ipc[accepted_unverified-publication-proof]",
+      "T700"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_admin_negative_publication_recovery_and_expiry[confirmed_unverified]",
+      "T701"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_admin_negative_publication_recovery_and_expiry[accepted_unverified]",
+      "T702"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_active_negative_publication_skips_expiry[confirmed_unverified-ordinary]",
+      "T703"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_active_negative_publication_skips_expiry[confirmed_unverified-admin]",
+      "T704"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_active_negative_publication_skips_expiry[accepted_unverified-ordinary]",
+      "T705"
+    ],
+    [
+      "f6_tests/test_queue_supervisor.py::test_active_negative_publication_skips_expiry[accepted_unverified-admin]",
+      "T706"
     ],
     [
       "f6_tests/test_expiry_reconcile.py::test_expiry_schema_migration_matches_fresh_append",

@@ -11,7 +11,7 @@ from offline_tests import f6_ci_runtime_reporter as reporter
 from offline_tests import f6_runtime_cohort_receipt as receipt
 
 ROOT = Path(__file__).resolve().parents[1]
-PAGES = {"A": 243, "B": 41, "C": 40}
+PAGES = {"A": 273, "B": 41, "C": 40}
 
 
 def test_partition_is_complete_ordered_and_module_contiguous():
@@ -56,7 +56,7 @@ def test_safe_complete_requires_native_zero_and_exact_owned_cleanup(cohort):
     assert not receipt.parse(_safe(cohort, after="changed"), cohort, 0)[1]
     assert not receipt.parse(_safe(cohort, cleanup="unverified"), cohort, 0)[1]
     assert not receipt.parse(
-        _safe(cohort, final="pass native_rc=0 expected=324 ordinary_passed=324"),
+        _safe(cohort, final="pass native_rc=0 expected=354 ordinary_passed=354"),
         cohort,
         0,
     )[1]
@@ -180,7 +180,7 @@ cohort=$3
 test ! -e active
 touch active
 printf '%s' "$cohort" >> order
-case "$cohort" in A) n=243;; B) n=41;; C) n=40;; esac
+case "$cohort" in A) n=273;; B) n=41;; C) n=40;; esac
 printf 'F6_RUNTIME_COHORT cohort=%s phase=before state=anchored\\n' "$cohort"
 printf '%s\\n' "F6_RUNTIME_V1 start" "F6_PG_RECOVERY gate=available used=0 outcome=clean"
 if [[ "$cohort" == "$FAIL" ]]; then out=failed; rc=37; p=0; pytest_rc=1
@@ -214,7 +214,7 @@ exit "$rc"
     ).exists()
     for later in "ABC"[len(runs) :]:
         assert f"cohort={later} outcome=not_run".encode() in command.stdout
-    assert (b"outcome=pass ordinary_passed=324" in command.stdout) is (rc == 0)
+    assert (b"outcome=pass ordinary_passed=354" in command.stdout) is (rc == 0)
     if rc:
         assert b"outcome=failed native_rc=37" in command.stdout
 

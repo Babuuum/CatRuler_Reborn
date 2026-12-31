@@ -12,12 +12,12 @@ from pathlib import Path
 from types import CodeType, FunctionType, ModuleType
 
 PREFIX = "F6_RUNTIME_V1"
-EXPECTED = 324
-COHORTS = {"A": (0, 243), "B": (243, 284), "C": (284, 324)}
+EXPECTED = 354
+COHORTS = {"A": (0, 273), "B": (273, 314), "C": (314, 354)}
 CAP = 16
-# Manifest source: canonical 8d630cf424d36aed4e768e1b814ab9dc6d58ce71,
-# tree 44f426471005eacfa538b36bb28ad71c2753a24a (not a future HEAD constraint).
-MAP_HASH = "d647eda4c48ad57f1c635e98d871f205c04b2eec8a236420e91f88d18ceec77f"
+# Manifest source: collected at c9a4d6c55f582f7be000994d6c2c606b8b2be3f9,
+# preserving existing aliases and assigning new ones to added cases.
+MAP_HASH = "a23bc85b4974972956e9bd0ce195bf1a23f5bb4e238cac2863cf9a1586537a5f"
 M = "f6_tests/pg_fixture_admission.py"
 V = "f6_tests/test_vk_durable.py"
 G = "f6_tests/test_generation_pg.py"
@@ -25,7 +25,7 @@ Q = "f6_tests/test_generation_quarantine.py"
 T = "f6_tests/test_pg_fixture_admission.py"
 EXTRA = {
     M: "62c401b275aa4dfaf60d38ee307ee50ef0ed245b",
-    V: "cf762ef328127ee63bdcdad920502fad4b26cb31",
+    V: "51228d7cfcad323249ac7ed756c3f7ad5ace592e",
     G: "1e99523f57637d2c806fee3c80c1ab1475b5e17f",
 }
 QN = "test_durable_sanitized_generation_failure_receipt"
@@ -224,7 +224,8 @@ def graph(root, items):
     ):
         raise ValueError("owner alias")
     qo, to = get(Q, QN, 323), get(T, TN, 294)
-    scenario = get(V, "scenario", 129)
+    scenario = get(V, "scenario", 146)
+    schema_helper = get(V, "legacy_vk_schema", 129)
     tc = _nested(to, "check", 298)
     return {
         "q_outer": qo,
@@ -238,8 +239,10 @@ def graph(root, items):
         "pair_enter": get(M, "__aenter__", 198, "Pair"),
         "pair_exit": get(M, "__aexit__", 201, "Pair"),
         "schema_offsets": _schema_offsets(scenario),
-        "verify": _nested(scenario, "verify_connection", 153),
-        "seed": get(V, "seed", 248, "Fixture"),
+        "schema_helper": schema_helper,
+        "schema_helper_offsets": _schema_offsets(schema_helper, helper=True),
+        "verify": _nested(scenario, "verify_connection", 170),
+        "seed": get(V, "seed", 261, "Fixture"),
         "setup": get(G, "setup", 26),
         "admit": get(M, "admit_pair", 219),
         "open": get(M, "open", 183, "Pair"),
@@ -261,20 +264,26 @@ def _span(line, spans):
 # These columns describe expressions in the anchored scenario source, not a
 # range of offsets, and match only original CPython 3.13 instructions. A failed
 # CALL or SEND identifies the attempted operation, not a server-side outcome.
-_PAIR_POSITION = (186, 186, 19, 23)
+_PAIR_POSITION = (203, 203, 19, 23)
 _AWAIT_OPS = frozenset({"GET_AWAITABLE", "SEND", "CLEANUP_THROW", "END_SEND"})
 _SCHEMA_EXPRS = {
     # position => (stage, exact operation allowlist)
-    (188, 188, 24, 46): ("schema_raw_checkout", frozenset({"CALL"})),
-    (188, 188, 18, 46): ("schema_raw_checkout", _AWAIT_OPS),
-    (192, 192, 18, 29): ("schema_file_read", frozenset({"CALL"})),
-    (189, 193, 18, 13): ("schema_ddl_execute", frozenset({"CALL"})),
-    (189, 193, 12, 13): ("schema_ddl_execute", _AWAIT_OPS),
-    (194, 194, 8, 20): ("schema_ready_flag", frozenset({"STORE_FAST"})),
+    (205, 205, 24, 46): ("schema_raw_checkout", frozenset({"CALL"})),
+    (205, 205, 18, 46): ("schema_raw_checkout", _AWAIT_OPS),
+    (206, 206, 48, 66): ("schema_setup_unresolved", frozenset({"CALL"})),
+    (206, 206, 18, 67): ("schema_ddl_execute", frozenset({"CALL"})),
+    (206, 206, 12, 67): ("schema_ddl_execute", _AWAIT_OPS),
+    (207, 207, 8, 20): ("schema_ready_flag", frozenset({"STORE_FAST"})),
 }
 
 
-def _schema_offsets(scenario):
+_SCHEMA_HELPER_EXPRS = {
+    # The read now lives in the exact anchored helper, not scenario itself.
+    (138, 138, 6, 17): ("schema_file_read", frozenset({"CALL"})),
+}
+
+
+def _schema_offsets(scenario, *, helper=False):
     if (
         sys.implementation.name != "cpython"
         or sys.version_info[:2] != (3, 13)
@@ -291,12 +300,12 @@ def _schema_offsets(scenario):
         if pos is None:
             continue
         location = (pos.lineno, pos.end_lineno, pos.col_offset, pos.end_col_offset)
-        if location == _PAIR_POSITION:
+        if not helper and location == _PAIR_POSITION:
             # CPython reuses this expression position for enter, normal exit
             # and exceptional exit. Only a verified child Pair method resolves it.
             result[ins.offset] = (pos.lineno, "pair_context_unresolved")
             continue
-        match = _SCHEMA_EXPRS.get(location)
+        match = (_SCHEMA_HELPER_EXPRS if helper else _SCHEMA_EXPRS).get(location)
         if match is not None and ins.opname in match[1]:
             result[ins.offset] = (pos.lineno, match[0])
     return result
@@ -307,7 +316,7 @@ def _schema_stage(owners, line, offset):
     return (
         match[1]
         if match is not None and match[0] == line
-        else "pair_context_unresolved" if line == 186 else "schema_setup_unresolved"
+        else "pair_context_unresolved" if line == 203 else "schema_setup_unresolved"
     )
 
 
@@ -322,7 +331,7 @@ def point(owners, frames):
     synthetic = owners["t_check"]
     branch = "unknown"
     for index, (code, line) in enumerate(frames):
-        if code is scenario and line == 184:
+        if code is scenario and line == 201:
             branch = (
                 "synthetic"
                 if any(c is synthetic and n == 358 for c, n in frames[:index])
@@ -360,7 +369,7 @@ def point(owners, frames):
             return "unwind", branch
         if code is owners["dispose"] and any(c is owners["unwind"] for c, _ in prior):
             return "unwind_dispose", branch
-        if code is owners["dispose"] and (scenario, 221) in prior:
+        if code is owners["dispose"] and (scenario, 234) in prior:
             return "fixture_dispose", branch
         if (
             code is owners["record"]
@@ -395,27 +404,39 @@ def point(owners, frames):
             )
             if match is not None and owners.get("schema_offsets", {}).get(
                 offsets[match]
-            ) == (186, "pair_context_unresolved"):
+            ) == (203, "pair_context_unresolved"):
                 if code is owners.get("pair_enter") and line == 199:
                     return "pair_enter", branch
                 if code is owners.get("pair_exit") and line == 202:
                     return "pair_exit", branch
-        if code is owners["verify"] and (scenario, 216) in prior:
+        if code is owners["verify"] and (scenario, 229) in prior:
             return "schema_cleanup_identity", branch
+        if code is owners.get("schema_helper"):
+            parent = index - 1
+            if (
+                parent >= 0
+                and frames[parent] == (scenario, 206)
+                and owners.get("schema_offsets", {}).get(offsets[parent])
+                == (206, "schema_setup_unresolved")
+            ):
+                match = owners.get("schema_helper_offsets", {}).get(offsets[index])
+                if match == (line, "schema_file_read"):
+                    return "schema_file_read", branch
+                return "schema_setup_unresolved", branch
         if code is scenario:
-            if 186 <= line <= 194:
+            if 203 <= line <= 207:
                 return _schema_stage(owners, line, offsets[index]), branch
             stage = _span(
                 line,
                 (
-                    (184, 184, "pair_admit"),
-                    (195, 196, "seed"),
-                    (197, 197, "scenario_invoke"),
-                    (198, 206, "postcondition"),
-                    (209, 209, "schema_cleanup"),
-                    # New role-resource cleanup has no prior diagnostic identity.
-                    (215, 217, "schema_cleanup"),
-                    (220, 221, "fixture_dispose"),
+                    (201, 201, "pair_admit"),
+                    (208, 209, "seed"),
+                    (210, 210, "scenario_invoke"),
+                    (211, 219, "postcondition"),
+                    (222, 222, "schema_cleanup"),
+                    # Role-resource cleanup has no schema-cleanup identity.
+                    (228, 230, "schema_cleanup"),
+                    (233, 234, "fixture_dispose"),
                 ),
             )
             return stage, branch
@@ -440,7 +461,7 @@ def point(owners, frames):
                 ),
                 branch,
             )
-        if code is owners["t_body"] and (scenario, 197) in prior:
+        if code is owners["t_body"] and (scenario, 210) in prior:
             return (
                 _span(
                     line,
@@ -451,7 +472,7 @@ def point(owners, frames):
                 ),
                 "synthetic",
             )
-        if code is owners["t_seed"] and (scenario, 196) in prior:
+        if code is owners["t_seed"] and (scenario, 209) in prior:
             return "synthetic_seed", "synthetic"
         if code is synthetic:
             return (
@@ -568,7 +589,7 @@ def cohort_plan(aliases, cohort):
     if len(source) != EXPECTED or cohort not in COHORTS:
         raise ValueError("cohort identity")
     parts = [source[lo:hi] for lo, hi in COHORTS.values()]
-    if sum(parts, []) != source or [len(part) for part in parts] != [243, 41, 40]:
+    if sum(parts, []) != source or [len(part) for part in parts] != [273, 41, 40]:
         raise ValueError("cohort partition")
     lo, hi = COHORTS[cohort]
     return source[lo:hi]
@@ -649,7 +670,7 @@ def run(out, root, arguments, event_revision, *, collect_only=False, cohort=None
                     raise ValueError("ordered case identity")
                 self.owners = graph(root, session.items)
                 if cohort is not None:
-                    # Audit authoritative 324 order/origins first, then select
+                    # Audit authoritative 354 order/origins first, then select
                     # the declared contiguous roster, not filename globs.
                     session.items[:] = [
                         item for item in session.items if item.nodeid in active_set
