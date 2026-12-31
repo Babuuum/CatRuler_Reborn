@@ -10,6 +10,7 @@ import structlog
 from app.core.services.posters.vk_auth import trusted_upload_url
 from app.core.services.posters.vk_logging import vk_event, vk_http_post, vk_scope
 from app.core.settings import get_settings
+from app.publication_queue import vk_temp
 from app.publication_queue.vk_diagnostics import Mark, Op, mark, observe_vk_error
 
 logger = structlog.get_logger(__name__)
@@ -518,6 +519,11 @@ class VKAdapter(BaseAdapter):
         """One fresh grant and at most one upload. No sleeping or looping."""
         png = image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
         name, mime = ("image.png", "image/png") if png else ("image.jpg", "image/jpeg")
+        files = (
+            vk_temp.strict_files(image_bytes)
+            if strict
+            else {"photo": (name, image_bytes, mime)}
+        )
         with diagnostic_scope(Op.GRANT) if diagnostic_scope else nullcontext():
             grant = await _vk_call(
                 client,
@@ -557,31 +563,37 @@ class VKAdapter(BaseAdapter):
                     client,
                     "upload",
                     upload_url,
-                    files={"photo": (name, image_bytes, mime)},
+                    files=files,
                     attempt=attempt,
                     on_start=on_start,
                 )
                 if strict and response.status_code in _TEMP_TRANSIENT:
                     # A body may contradict the status. Never replay ambiguous evidence.
+                    ticket = vk_temp.current()
                     if response.content:
+                        if ticket is not None:
+                            ticket.shape((0, 0, 0, 0, 0), 2)
                         return None
+                    if ticket is not None:
+                        ticket.shape((0, 0, 0, 0, 0), 3)
                     mark(Mark.RETRY)
                     return RetryUpload(response.status_code)
                 response.raise_for_status()
-                uploaded = _body(response, strict)
-                if strict and isinstance(uploaded, dict) and "error" in uploaded:
-                    return _payload(response, strict=True)
-                if strict and not (
-                    isinstance(uploaded, dict)
-                    and uploaded.keys() == {"photo", "server", "hash"}
-                    and isinstance(uploaded.get("photo"), str)
-                    and uploaded["photo"].strip() not in ("", "[]")
-                    and isinstance(uploaded.get("hash"), str)
-                    and uploaded["hash"].strip()
-                    and type(uploaded.get("server")) in (int,)
-                    and uploaded["server"] > 0
-                ):
-                    return None
+                if strict:
+                    fields, uploaded, original, decision = vk_temp.parse_upload(
+                        response
+                    )
+                    if fields[0] not in (7, 8, 9):
+                        mark(Mark.JSON_OK)
+                    if decision == 4:
+                        mark(Mark.RETRY)
+                        return vk_temp.BlankRetry()
+                    if isinstance(original, dict) and "error" in original:
+                        return _payload(response, strict=True)
+                    if uploaded is None:
+                        return None
+                else:
+                    uploaded = _body(response, strict)
                 mark(Mark.SHAPE_OK | Mark.OK)
                 return uploaded
             except httpx.HTTPStatusError as exc:

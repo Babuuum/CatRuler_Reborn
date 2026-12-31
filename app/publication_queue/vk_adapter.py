@@ -3,7 +3,7 @@
 import asyncio
 import math
 from collections.abc import Awaitable, Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from dataclasses import replace
 from time import monotonic
@@ -17,6 +17,7 @@ from app.core.services.posters.poster import (
     VKRejection,
 )
 
+from . import vk_temp
 from .runtime_vk import BoundVKTransport
 from .vk_contract import (
     Attempt,
@@ -128,6 +129,7 @@ class QueueVK:
         *,
         qualified: frozenset[tuple[str, int]] = frozenset(),
         diagnostic_lease=None,
+        temp_authority=None,
     ):
         platform = wire.platform
         if not (
@@ -151,6 +153,8 @@ class QueueVK:
         self._commit = commit
         self._qualified = qualified
         self._diagnostic_lease = diagnostic_lease
+        self._temp_authority = temp_authority
+        self._used_urls = set()
         self._started: set[int] = set()
         self._photos: dict[int, tuple[Saved, VKPhoto]] = {}
         self._closed = False
@@ -205,52 +209,81 @@ class QueueVK:
             return dispatch.stopped(Reason.BLOCKED)
         self._started.add(ordinal)
         attempt = self._attempt
-        used_urls = set()
         try:
             image = attempt.material.frames[ordinal - 1]
             base, params = self._wire._photo_target()
             async with self._client() as client:
                 for number in range(1, 4):
-                    if not await self._confirmed(
-                        Intent(
-                            attempt,
-                            "temp",
-                            ordinal,
+                    request = Intent(
+                        attempt, "temp", ordinal, number, prior=tuple(dispatch.prior)
+                    )
+                    if not await self._confirmed(request):
+                        return dispatch.stopped(Reason.UNCONFIRMED)
+                    strict_bound = (
+                        type(self._transport) is BoundVKTransport
+                        and self._temp_authority is not None
+                    )
+                    scope = (
+                        self._temp_authority.activate(
+                            self._diagnostic_lease, request, self._transport
+                        )
+                        if strict_bound
+                        else nullcontext()
+                    )
+                    with scope as ticket:
+                        if strict_bound and ticket is None:
+                            return dispatch.stopped(Reason.UNCONFIRMED)
+                        uploaded = await self._wire._temp_once(
+                            client,
+                            base,
+                            params,
+                            image,
                             number,
-                            prior=tuple(dispatch.prior),
+                            strict=True,
+                            on_start=dispatch.start,
+                            used_urls=self._used_urls,
+                            diagnostic_scope=lambda op: self._diagnostic(
+                                dispatch, op, ordinal, number
+                            ),
+                        )
+                    if (
+                        type(uploaded) is vk_temp.BlankRetry
+                        and number < 3
+                        and not self._transport.blank_retry_ready(
+                            self._diagnostic_lease
                         )
                     ):
-                        return dispatch.stopped(Reason.UNCONFIRMED)
-                    uploaded = await self._wire._temp_once(
-                        client,
-                        base,
-                        params,
-                        image,
-                        number,
-                        strict=True,
-                        on_start=dispatch.start,
-                        used_urls=used_urls,
-                        diagnostic_scope=lambda op: self._diagnostic(
-                            dispatch, op, ordinal, number
-                        ),
-                    )
-                    if isinstance(uploaded, RetryUpload):
-                        if number == 3:
-                            return dispatch.finish(
-                                Outcome.RETRYABLE_TEMP, Reason.TRANSIENT_HTTP
+                        # The proof was observed, but there is no time for another
+                        # acquisition. Do not present a retry decision or use its ticket.
+                        if ticket is not None:
+                            ticket.blank = False
+                        if dispatch.evidence is not None:
+                            dispatch.evidence.temp_v5 = replace(
+                                dispatch.evidence.temp_v5, decision=2
                             )
-                        dispatch.advance(
-                            Stage.GRANT, Outcome.RETRYABLE_TEMP, Reason.TRANSIENT_HTTP
+                            dispatch.evidence.marks &= ~Mark.RETRY
+                        return dispatch.failure()
+                    if type(uploaded) in (RetryUpload, vk_temp.BlankRetry):
+                        reason = (
+                            Reason.TEMP_BLANK
+                            if type(uploaded) is vk_temp.BlankRetry
+                            else Reason.TRANSIENT_HTTP
                         )
+                        if number == 3:
+                            return dispatch.finish(Outcome.RETRYABLE_TEMP, reason)
+                        dispatch.advance(Stage.GRANT, Outcome.RETRYABLE_TEMP, reason)
                         continue
                     if not isinstance(uploaded, dict):
                         return self._error(dispatch, uploaded)
                     break
                 dispatch.advance(Stage.SAVE)
-                if not await self._confirmed(
-                    Intent(attempt, "save", ordinal, prior=tuple(dispatch.prior))
-                ):
+                save_intent = Intent(
+                    attempt, "save", ordinal, prior=tuple(dispatch.prior)
+                )
+                if not await self._confirmed(save_intent):
                     return dispatch.stopped(Reason.UNCONFIRMED)
+                if type(self._transport) is BoundVKTransport:
+                    self._transport.bind_reuse_payload(save_intent, uploaded)
                 with self._diagnostic(dispatch, Op.SAVE, ordinal):
                     photo = await self._wire._save_once(
                         client,
@@ -303,12 +336,15 @@ class QueueVK:
         self._closed = True
         try:
             async with self._client() as client:
-                if not await self._confirmed(Intent(self._attempt, "wall", refs=refs)):
+                wall_intent = Intent(self._attempt, "wall", refs=refs)
+                if not await self._confirmed(wall_intent):
                     return dispatch.stopped(Reason.UNCONFIRMED)
                 with self._diagnostic(dispatch, Op.WALL):
                     attachments = ",".join(
                         self._photos[i][1].render() for i in range(1, 5)
                     )
+                    if type(self._transport) is BoundVKTransport:
+                        self._transport.bind_reuse_payload(wall_intent, attachments)
                     post = await self._wire._wall_once(
                         client,
                         self._attempt.material.caption,

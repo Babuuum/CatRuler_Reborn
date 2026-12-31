@@ -64,7 +64,7 @@ class Raw(httpx.AsyncByteStream):
         (
             "gzip",
             [("Content-Encoding", "GZIP")],
-            gzip.compress(PAYLOAD),
+            gzip.compress(PAYLOAD, mtime=0),
             2048,
             None,
             Encoding.GZIP,
@@ -80,7 +80,7 @@ class Raw(httpx.AsyncByteStream):
         (
             "bad_crc",
             [("Content-Encoding", "gzip")],
-            gzip.compress(PAYLOAD)[:-8] + bytes(8),
+            gzip.compress(PAYLOAD, mtime=0)[:-8] + bytes(8),
             2048,
             None,
             "caption_decode",
@@ -88,7 +88,7 @@ class Raw(httpx.AsyncByteStream):
         (
             "truncated",
             [("Content-Encoding", "gzip")],
-            gzip.compress(PAYLOAD)[:-1],
+            gzip.compress(PAYLOAD, mtime=0)[:-1],
             2048,
             None,
             "caption_decode",
@@ -96,7 +96,7 @@ class Raw(httpx.AsyncByteStream):
         (
             "junk",
             [("Content-Encoding", "gzip")],
-            gzip.compress(PAYLOAD) + b"x",
+            gzip.compress(PAYLOAD, mtime=0) + b"x",
             2048,
             None,
             "caption_decode",
@@ -104,7 +104,7 @@ class Raw(httpx.AsyncByteStream):
         (
             "two_members",
             [("Content-Encoding", "gzip")],
-            gzip.compress(PAYLOAD) * 2,
+            gzip.compress(PAYLOAD, mtime=0) * 2,
             2048,
             None,
             "caption_decode",
@@ -144,23 +144,23 @@ class Raw(httpx.AsyncByteStream):
         (
             "wire_exact",
             [("Content-Encoding", "gzip")],
-            gzip.compress(b"x"),
-            len(gzip.compress(b"x")),
+            gzip.compress(b"x", mtime=0),
+            len(gzip.compress(b"x", mtime=0)),
             None,
             Encoding.GZIP,
         ),
         (
             "wire_plus_one",
             [("Content-Encoding", "gzip")],
-            gzip.compress(b"x"),
-            len(gzip.compress(b"x")) - 1,
+            gzip.compress(b"x", mtime=0),
+            len(gzip.compress(b"x", mtime=0)) - 1,
             None,
             "caption_wire_cap",
         ),
         (
             "decode_exact",
             [("Content-Encoding", "gzip")],
-            gzip.compress(b"x" * 128),
+            gzip.compress(b"x" * 128, mtime=0),
             128,
             None,
             Encoding.GZIP,
@@ -168,7 +168,7 @@ class Raw(httpx.AsyncByteStream):
         (
             "decode_plus_one",
             [("Content-Encoding", "gzip")],
-            gzip.compress(b"x" * 129),
+            gzip.compress(b"x" * 129, mtime=0),
             128,
             None,
             "caption_decoded_cap",

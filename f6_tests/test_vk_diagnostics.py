@@ -610,7 +610,7 @@ async def test_poster_acceptance_does_not_arm_api_host_grant(diagnostic_scope):
                     "v": runtime_vk._VERSION,
                     "group_id": "42",
                 },
-                b"fixture",
+                b"\xff\xd8\xff" + b"fixture",
                 1,
                 strict=True,
                 diagnostic_scope=lambda op: operation(lease, op, 1),

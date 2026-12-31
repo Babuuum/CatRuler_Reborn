@@ -4,6 +4,8 @@ import asyncio
 import socket
 from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
@@ -509,7 +511,20 @@ def test_billing_receipt_survives_restart_and_rejects_wrong_identity(
         supervisor._claim_billing(different)
 
 
-def test_publish_stage_never_checks_or_opens_billing_receipt(monkeypatch):
+@pytest.mark.parametrize(
+    "worker,proof,expected",
+    [
+        ("confirmed", "confirmed", "confirmed"),
+        ("confirmed", "confirmed_unverified", "confirmed_unverified"),
+        ("confirmed", "accepted_unverified", "accepted_unverified"),
+        ("confirmed", "not_admitted", "child_unresolved"),
+        ("confirmed_unverified", None, "confirmed_unverified"),
+        ("accepted_unverified", None, "accepted_unverified"),
+    ],
+)
+def test_publish_stage_never_checks_or_opens_billing_receipt(
+    monkeypatch, worker, proof, expected
+):
     plan, _ = plans(datetime.now(UTC) - timedelta(hours=1))
     conf = {"billing_evidence": {"mode": "free_inferred_no_subscription"}}
     monkeypatch.setattr(supervisor, "read_json", lambda *args: conf)
@@ -523,12 +538,144 @@ def test_publish_stage_never_checks_or_opens_billing_receipt(monkeypatch):
         assert not billing_admitted and role_record is conf
         return {}, {41} if not preflight else {43}
 
+    child_modes = []
+
     def child(spec, stack, payload, fds, mode, *, fence=None):
         assert (mode, fds) in (("run-once", {41}), ("publication-proof", {43}))
-        return "confirmed"
+        child_modes.append(mode)
+        return worker if mode == "run-once" else proof
 
     monkeypatch.setattr(supervisor, "_claim_billing", prevent)
     monkeypatch.setattr(supervisor, "_provision", provision)
     monkeypatch.setattr(supervisor, "_run_child", child)
     monkeypatch.setattr(supervisor, "_check_effect_fence", lambda _: None)
-    assert supervisor.run_tick(plan.control) == "confirmed"
+    assert supervisor.run_tick(plan.control) == expected
+    assert child_modes == ["run-once"] + (["publication-proof"] if proof else [])
+
+
+@pytest.mark.parametrize("mode", ["run-once", "tick", "publication-proof"])
+@pytest.mark.parametrize("status", ["confirmed_unverified", "accepted_unverified"])
+def test_negative_publication_ipc(mode, status):
+    from app.publication_queue.child_protocol import decode_status, exit_code
+
+    output = f"{status}\n".encode()
+    assert exit_code(mode, status) == 1
+    assert decode_status(mode, output, 1) == status
+    assert decode_status(mode, output, 0) == "child_unresolved"
+    assert decode_status(mode, output * 2, 1) == "child_unresolved"
+    assert decode_status(mode, b"confirmed\n", 1) == "child_unresolved"
+    assert status in supervisor._TERMINAL
+
+
+@pytest.mark.parametrize("negative", ["confirmed_unverified", "accepted_unverified"])
+def test_admin_negative_publication_recovery_and_expiry(
+    monkeypatch, tmp_path, capsys, negative
+):
+    now = datetime.now(UTC)
+    plan, _ = plans(now - timedelta(hours=2))
+    (tmp_path / "admin-prep.json").touch()
+    monkeypatch.setattr(supervisor, "CONFIG", tmp_path)
+    monkeypatch.setattr(supervisor, "STATE", tmp_path)
+    monkeypatch.setattr(supervisor, "protected_path", lambda path: path)
+    orig_fstat = supervisor.os.fstat
+
+    def lock_stat(fd):
+        info = orig_fstat(fd)
+        return SimpleNamespace(st_mode=info.st_mode, st_nlink=info.st_nlink, st_uid=0)
+
+    monkeypatch.setattr(supervisor.os, "fstat", lock_stat)
+    monkeypatch.setattr(supervisor, "open_fd", lambda *_: None)
+    monkeypatch.setattr(supervisor, "load_plan", lambda _: plan)
+    monkeypatch.setattr(supervisor, "read_json", lambda *_: {})
+    monkeypatch.setattr(supervisor, "_admin_scope", lambda *_: object())
+    monkeypatch.setattr(supervisor, "_check_effect_fence", lambda _: None)
+    monkeypatch.setattr(supervisor, "_effect_fence", MagicMock())
+    monkeypatch.setattr(supervisor, "_control_receipt", lambda *_: True)
+    monkeypatch.setattr(supervisor, "_provision", lambda *_, **kw: ({}, ()))
+    proof_child = MagicMock(return_value=negative)
+    monkeypatch.setattr(supervisor, "_run_child", proof_child)
+    denied = MagicMock(side_effect=AssertionError("unexpected child"))
+    monkeypatch.setattr(supervisor, "run_expired", denied)
+
+    assert supervisor.run_tick(plan.control) == negative
+    assert proof_child.call_args.args[-1] == "publication-proof"
+    proof_child.reset_mock()
+    monkeypatch.setattr(supervisor, "run_tick", denied)
+    monkeypatch.setattr(supervisor, "_STOP", MagicMock(is_set=lambda: False))
+    assert supervisor.serve(clock=lambda: now) == supervisor._HALT
+    assert proof_child.call_count == 1
+    assert proof_child.call_args.args[-1] == "publication-proof"
+    assert capsys.readouterr().out == f"{plan.control.due.isoformat()} {negative}\n"
+    denied.assert_not_called()
+
+
+@pytest.mark.parametrize("admin", [False, True], ids=["ordinary", "admin"])
+@pytest.mark.parametrize("negative", ["confirmed_unverified", "accepted_unverified"])
+def test_active_negative_publication_skips_expiry(
+    monkeypatch, tmp_path, capsys, admin, negative
+):
+    control, pilot = plans(datetime.now(UTC))
+    plan = control if admin else pilot
+    active = control.control if admin else pilot.run[0]
+    successor = pilot.run[1]
+    if admin:
+        (tmp_path / "admin-prep.json").touch()
+    monkeypatch.setattr(supervisor, "CONFIG", tmp_path)
+    monkeypatch.setattr(supervisor, "STATE", tmp_path)
+    monkeypatch.setattr(supervisor, "protected_path", lambda path: path)
+    orig_fstat = supervisor.os.fstat
+
+    def lock_stat(fd):
+        info = orig_fstat(fd)
+        return SimpleNamespace(st_mode=info.st_mode, st_nlink=info.st_nlink, st_uid=0)
+
+    monkeypatch.setattr(supervisor.os, "fstat", lock_stat)
+    monkeypatch.setattr(supervisor, "open_fd", lambda *_: None)
+    monkeypatch.setattr(supervisor, "load_plan", lambda _: plan)
+    monkeypatch.setattr(supervisor, "read_json", lambda *_: {})
+    monkeypatch.setattr(
+        supervisor, "_admin_scope", lambda *_: object() if admin else None
+    )
+    monkeypatch.setattr(supervisor, "_check_effect_fence", lambda _: None)
+    monkeypatch.setattr(supervisor, "_effect_fence", MagicMock())
+    monkeypatch.setattr(supervisor, "_control_receipt", lambda *_: True)
+    monkeypatch.setattr(supervisor, "_provision", lambda *_, **kw: ({}, ()))
+    expired = MagicMock(return_value="expiry_untouched")
+    monkeypatch.setattr(supervisor, "run_expired", expired)
+    child_calls = []
+
+    def child(spec, stack, payload, fds, mode, **kwargs):
+        child_calls.append((spec.occurrence, mode))
+        if spec == successor:
+            return "idle"
+        return negative if len(child_calls) == 1 else "not_admitted"
+
+    monkeypatch.setattr(supervisor, "_run_child", child)
+    times = (
+        [active.due, active.deadline]
+        if admin
+        else [control.control.deadline, active.due, active.deadline, successor.due]
+    )
+    stop = MagicMock(is_set=MagicMock(side_effect=[False] * len(times) + [True]))
+    monkeypatch.setattr(supervisor, "_STOP", stop)
+    result = supervisor.serve(clock=iter(times).__next__)
+    lines = capsys.readouterr().out.splitlines()
+    negative_line = f"{active.due.isoformat()} {negative}"
+    if admin:
+        assert result == supervisor._HALT
+        assert lines == [negative_line]
+        assert child_calls == [(active.occurrence, "publication-proof")]
+        expired.assert_not_called()
+        stop.wait.assert_not_called()
+    else:
+        assert result is None
+        expired.assert_called_once_with(control.control)
+        assert child_calls == [
+            (active.occurrence, "run-once"),
+            (successor.occurrence, "run-once"),
+        ]
+        assert lines == [
+            f"{control.control.due.isoformat()} expiry_untouched",
+            negative_line,
+            f"{successor.due.isoformat()} idle",
+        ]

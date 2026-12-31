@@ -138,6 +138,7 @@ class Reason(StrEnum):
     AMBIGUOUS = "ambiguous"
     QUALIFIED = "qualified"
     TRANSIENT_HTTP = "transient_http"
+    TEMP_BLANK = "temp_blank"
 
 
 @dataclass(frozen=True, slots=True)

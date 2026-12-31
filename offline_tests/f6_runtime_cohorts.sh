@@ -3,6 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $# == 0 && "${REVIEW_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
+source offline_tests/f6_runtime_fixture_resources.sh
+f6_runtime_memory_ok </proc/meminfo || { echo F6_RUNTIME_MEMORY_HOLD >&2; exit 2; }
 pod=(podman --remote=false)
 test "$("${pod[@]}" info --format '{{.Host.Security.Rootless}}')" = true
 pinned=$("${pod[@]}" image inspect docker.io/library/postgres:16-alpine --format '{{.Id}}')

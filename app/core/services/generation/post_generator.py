@@ -6,6 +6,7 @@ from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -44,6 +45,15 @@ from app.core.services.generation.retry import (
     timeout_fields,
 )
 from app.services.model_usage import Blocker, ModelRoute, ModelUsage
+
+if TYPE_CHECKING:
+    from app.core.services.generation.credential_routes.modelscope_ranked import (
+        RankedModelScope,
+        RankedResult,
+    )
+    from app.core.services.generation.credential_routes.modelscope_submit import (
+        Dispatch,
+    )
 
 # --- Конфиг ---
 
@@ -385,6 +395,7 @@ class PostGenerator:
         self._timeout = timeout
         self._foundation_transport_factory = foundation_transport_factory
         self._daily_caption_rejected = None
+        self._daily_operation_budget = None
         self._daily_generation_rejected = None
         self._free_guard = FreeOnlyGuard()
         self._foundation_policy = FoundationFreePolicy()
@@ -494,6 +505,30 @@ class PostGenerator:
             )
 
         return image_bytes, image_config.provider
+
+    async def generate_ranked_images(
+        self,
+        prompt: str,
+        *,
+        dispatch: "Dispatch",
+        provider: "RankedModelScope",
+        _obs=None,
+    ) -> "RankedResult":
+        """Internal queue-only alternative; never mutates the selected default image route."""
+        # Import only on explicit private invocation. Normal stock construction and
+        # public text/image fallback must not load dormant provider modules.
+        from app.core.services.generation.credential_routes.modelscope_ranked import (
+            PROFILE as RANKED_IMAGE_PROFILE,
+        )
+        from app.core.services.generation.credential_routes.modelscope_ranked import (
+            RankedModelScope,
+        )
+
+        if type(provider) is not RankedModelScope:
+            raise credential_text.CredentialRouteError("generation_not_authorized")
+        return await provider.generate(
+            prompt, dispatch, profile=RANKED_IMAGE_PROFILE, _obs=_obs
+        )
 
     def registered_models(self):
         for image, registry in (
@@ -643,7 +678,9 @@ class PostGenerator:
         route = self._usage_route(config)
         record = _DispatchRecord()
         token = _DISPATCH_RECORD.set(record)
-        budget_token = _RETRY_BUDGET.set(RetryBudget(self._timeout))
+        budget_token = _RETRY_BUDGET.set(
+            self._daily_operation_budget or RetryBudget(self._timeout)
+        )
         try:
             return await handler(prompt, config, client)
         except GenerationTransportLimitError as exc:
@@ -732,7 +769,11 @@ class PostGenerator:
             try:
                 # The transport wait stops at response headers. The enclosing
                 # budget also caps body streaming, decode, and status polling.
-                async with asyncio.timeout(self._retry_budget().remaining):
+                async with asyncio.timeout(
+                    self._retry_budget().remaining
+                    if self._daily_operation_budget is None
+                    else None
+                ):
                     result = await registry.generate(
                         config.route_key,
                         prompt,

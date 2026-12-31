@@ -9,6 +9,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from .child_protocol import PrepTicket
+from .derivative_guard import DerivativeHoldError, derivative_key
 from .domain import (
     _WALL_EVENTS,
     Claim,
@@ -36,9 +37,87 @@ _PREDECESSOR = """(NOT EXISTS (
     WHERE prior.target=a.target AND prior.due=a.predecessor AND prior.state='confirmed'
 )))"""
 
+_IDENTITY_PREDECESSOR = """(NOT EXISTS (
+    SELECT 1 FROM publication_f6.appointment earlier
+    WHERE earlier.target=a.target AND earlier.due<a.due AND (
+      earlier.state<>'confirmed' OR (
+          EXISTS (SELECT 1 FROM publication_f6.vk_identity_policy p WHERE (p.target,p.due)=(earlier.target,earlier.due))
+          AND NOT EXISTS (SELECT 1 FROM publication_f6.vk_identity_confirmed ic WHERE (ic.target,ic.due,ic.known_post)=(earlier.target,earlier.due,earlier.post_id) AND ic.content_status='exact_ref_match')
+      ))
+      AND NOT EXISTS (SELECT 1 FROM publication_f6.retired_control_valid retired
+                      WHERE (retired.target,retired.due)=(earlier.target,earlier.due))
+) AND (a.predecessor IS NULL OR EXISTS (
+    SELECT 1 FROM publication_f6.appointment prior
+    WHERE prior.target=a.target AND prior.due=a.predecessor AND prior.state='confirmed'
+      AND (NOT EXISTS (SELECT 1 FROM publication_f6.vk_identity_policy p WHERE (p.target,p.due)=(prior.target,prior.due))
+           OR EXISTS (SELECT 1 FROM publication_f6.vk_identity_confirmed ic WHERE (ic.target,ic.due,ic.known_post)=(prior.target,prior.due,prior.post_id) AND ic.content_status='exact_ref_match'))
+)))"""
+
 
 class _ClaimBoundaryMovedError(Exception):
     """An atomic claim attempt must roll back without any quota debit."""
+
+
+async def _stock_exclusion(conn, *, allow_legacy=False):
+    marker, helper, can_read = (
+        await conn.execute(
+            text(
+                """
+        SELECT to_regclass('publication_f6.stock_plan') IS NOT NULL,
+               h.oid IS NOT NULL,
+               has_function_privilege(h.oid,'EXECUTE')
+        FROM (SELECT to_regprocedure('publication_f6.is_stock_key_v1(text,timestamp with time zone)') AS oid) h
+    """
+            )
+        )
+    ).one()
+    if marker != helper:
+        raise _ClaimBoundaryMovedError("incomplete stock marker")
+    if not marker:
+        return "FALSE"
+    if can_read is True:
+        return "publication_f6.is_stock_key_v1(a.target,a.due)"
+    if not allow_legacy:
+        raise _ClaimBoundaryMovedError("stock marker unavailable")
+    # Older roles may only see the immutable identity roster. Stock markers
+    # require a policy on insertion, so exclude all policy keys for those roles.
+    readable_policy = (
+        await conn.execute(
+            text(
+                """SELECT EXISTS (
+                    SELECT FROM pg_catalog.pg_class c
+                    WHERE c.oid=to_regclass('publication_f6.vk_identity_policy')
+                      AND c.relkind='r' AND NOT c.relrowsecurity
+                      AND has_column_privilege(c.oid,'target','SELECT')
+                      AND has_column_privilege(c.oid,'due','SELECT')
+                )"""
+            )
+        )
+    ).scalar_one()
+    if readable_policy is True:
+        return """EXISTS (SELECT FROM publication_f6.vk_identity_policy p
+                          WHERE (p.target,p.due)=(a.target,a.due))"""
+    raise _ClaimBoundaryMovedError("stock marker unavailable")
+
+
+async def stock_marked(conn, target, due, *, allow_legacy=False):
+    exclusion = await _stock_exclusion(conn, allow_legacy=allow_legacy)
+    if exclusion == "FALSE":
+        return False
+    marked = (
+        await conn.execute(
+            text(
+                f"""SELECT {exclusion} FROM (
+                    SELECT CAST(:target AS text) AS target,
+                           CAST(:due AS timestamptz) AS due
+                ) a"""
+            ),
+            dict(target=target, due=due),
+        )
+    ).scalar_one()
+    if marked is not True and marked is not False:
+        raise _ClaimBoundaryMovedError("invalid stock marker")
+    return marked
 
 
 class Queue:
@@ -147,7 +226,10 @@ class Queue:
         return await self._claim(e, prep_lease=lease)
 
     async def claim_send(self, e: Evidence) -> Claim | None:
-        return await self._claim(e, prep_lease=None)
+        try:
+            return await self._claim(e, prep_lease=None)
+        except _ClaimBoundaryMovedError:
+            return None
 
     async def _claim(
         self, e: Evidence, *, prep_lease: timedelta | None
@@ -182,6 +264,8 @@ class Queue:
                     SELECT FROM publication_f6.fixture_item i WHERE (i.target,i.due)=(a.target,a.due)
                     AND NOT i.completed)))))"""
             p = dict(target=e.target, now=now, epoch=e.epoch, group=e.group_id)
+            exclusion = await _stock_exclusion(conn, allow_legacy=True)
+            where += f" AND NOT ({exclusion})"
             if prep and self.exact_prep_due is not None:
                 p["exact_prep_due"] = self.exact_prep_due
                 where += " AND a.due=:exact_prep_due"
@@ -198,6 +282,8 @@ class Queue:
             )
             row = (await conn.execute(query, p)).mappings().one_or_none()
             if row is None:
+                return None
+            if await derivative_key(conn, e.target, row["due"]):
                 return None
             now = await self._now(conn)
             if utc(e.expires) <= now:
@@ -285,9 +371,15 @@ class Queue:
 
     async def claim_pending_prep(self, spec, e: Evidence):
         """One strict live claim; the return crosses the transaction ACK boundary."""
+        if not spec.stock() or spec.marked_stock():
+            return "not_admitted", None
         try:
             async with self.engine.begin() as conn:
                 await conn.execute(text("SET LOCAL lock_timeout='500ms'"))
+                if await stock_marked(conn, e.target, spec.due) or await derivative_key(
+                    conn, e.target, spec.due
+                ):
+                    return "not_admitted", None
                 now = await self._now(conn)
                 p = self._exact_prep_params(spec, e, now)
                 limit = await self._gate(conn, e, now)
@@ -326,7 +418,7 @@ class Queue:
                         p,
                     )
                 ).one_or_none()
-                if row is None:
+                if row is None or await derivative_key(conn, e.target, spec.due):
                     return "not_admitted", None
                 if row.state == "ready":
                     return "standby", None
@@ -382,6 +474,8 @@ class Queue:
             return result
         except _ClaimBoundaryMovedError:
             return "prep_busy", None
+        except DerivativeHoldError:
+            return "not_admitted", None
         except DBAPIError as exc:
             if getattr(exc.orig, "sqlstate", None) == "55P03":
                 return "prep_busy", None
@@ -391,13 +485,16 @@ class Queue:
         self, spec, e: Evidence, ticket: PrepTicket, *, started=False
     ):
         if (
-            type(ticket) is not PrepTicket
+            not spec.stock()
+            or type(ticket) is not PrepTicket
             or ticket.plan != spec.plan_hash()
             or ticket.owner is None
         ):
             return False
         async with self.engine.begin() as conn:
             await conn.execute(text("SET TRANSACTION READ ONLY"))
+            if await derivative_key(conn, e.target, spec.due):
+                return False
             now = utc(await self._now(conn))
             if not spec.prepare_at <= now < min(spec.due, ticket.lease, utc(e.expires)):
                 return False

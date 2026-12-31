@@ -1,10 +1,14 @@
 """Role-scoped VK wire and candidate admission for an explicitly armed run."""
 
 import asyncio
+import json
+import math
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from hmac import compare_digest
-from time import time
+from time import monotonic, time
 from urllib.parse import parse_qsl
 
 import httpx
@@ -14,14 +18,25 @@ from sqlalchemy import select, text
 from app.core.db.models.models import Channel, PlatformEnum, VKChannelConfig
 from app.core.services.posters.vk_auth import (
     TOKEN_PATTERN,
+    VKAuthError,
     trusted_upload_url,
     verify_photo_rights,
 )
 
+from . import vk_identity, vk_temp
 from .photo_broker import BrokerPhotoSource
 from .photo_grant_candidate import Active, Directory, Scope, _read
 from .vk_contract import Observation, PhotoRef, positive
-from .vk_diagnostics import Guard, Mark, denied, failed, mark, observe_vk_error
+from .vk_diagnostics import (
+    Guard,
+    Mark,
+    denied,
+    failed,
+    mark,
+    observe_vk_error,
+    temp_body,
+    temp_grant_armed,
+)
 
 _PHOTO_HOST = "api.vk.ru"
 _WALL_HOST = "api.vk.com"
@@ -31,6 +46,171 @@ _MAX_RESPONSE = 1024 * 1024
 
 class VKRoleError(Exception):
     pass
+
+
+class AuthAdmissionError(VKRoleError):
+    """Fixed vocabulary only; never retain remote bodies or exception text."""
+
+    def __init__(self, role, reason):
+        if role not in {"photo", "reader", "community"} or reason not in {
+            "denied",
+            "transport",
+            "format",
+            "config",
+            "stale",
+            "principal",
+            "rights",
+            "remote",
+            "timeout",
+        }:
+            raise ValueError("invalid admission diagnostic")
+        self.role, self.reason = role, reason
+        super().__init__(f"auth_{role}_{reason}")
+
+
+class CommunityAuthProbe:
+    """Read-only principal and named-rights proof, not publication authority.
+
+    The caller must supply reviewed applicable permission names. No mask bits
+    are inferred. An own-token lookup without identifiers must establish the
+    principal independently; unsupported or unknown reply shapes fail closed.
+    This helper deliberately has no upload, wall, provider or billing method.
+    """
+
+    def __init__(self, group, permissions, transport_factory, current):
+        if not (
+            positive(group)
+            and type(permissions) in (frozenset,)
+            and permissions
+            and all(type(name) in (str,) and name for name in permissions)
+            and callable(transport_factory)
+            and callable(current)
+        ):
+            raise AuthAdmissionError("community", "config")
+        self._group = group
+        self._permissions = permissions
+        self._transport_factory = transport_factory
+        self._current = current
+
+    def _fresh(self):
+        if self._current() is not True:
+            raise AuthAdmissionError("community", "stale")
+
+    async def verify(self, role, source, *, seconds):
+        """Bound the entire proof, including both calls and transport closure."""
+        try:
+            if type(seconds) not in (int, float) or not 0 < seconds <= 10:
+                raise AuthAdmissionError("community", "config")
+            token = role_secret(role, source)
+            self._fresh()
+            async with asyncio.timeout(seconds):
+                async with httpx.AsyncClient(
+                    transport=self._transport_factory(),
+                    trust_env=False,
+                    follow_redirects=False,
+                    timeout=httpx.Timeout(10, connect=5),
+                ) as client:
+
+                    async def call(method):
+                        self._fresh()
+                        async with client.stream(
+                            "POST",
+                            _endpoint(_WALL_HOST, method),
+                            headers={"accept-encoding": "identity"},
+                            data={"access_token": token, "v": _VERSION},
+                        ) as response:
+                            if response.status_code != 200:
+                                raise AuthAdmissionError("community", "transport")
+                            body = bytearray()
+                            async for chunk in response.aiter_bytes():
+                                if len(body) + len(chunk) > _MAX_RESPONSE:
+                                    raise AuthAdmissionError("community", "format")
+                                body.extend(chunk)
+                        self._fresh()
+
+                        def unique(pairs):
+                            result = {}
+                            for key, value in pairs:
+                                if key in result:
+                                    raise AuthAdmissionError("community", "format")
+                                result[key] = value
+                            return result
+
+                        data = json.loads(body, object_pairs_hook=unique)
+                        if type(data) not in (dict,):
+                            raise AuthAdmissionError("community", "format")
+                        if "error" in data:
+                            error = data["error"]
+                            if (
+                                data.keys() != {"error"}
+                                or type(error) not in (dict,)
+                                or type(error.get("error_code")) not in (int,)
+                            ):
+                                raise AuthAdmissionError("community", "format")
+                            raise AuthAdmissionError(
+                                "community",
+                                "denied" if error["error_code"] == 5 else "remote",
+                            )
+                        if data.keys() != {"response"}:
+                            raise AuthAdmissionError("community", "format")
+                        return data["response"]
+
+                    groups = await call("groups.getById")
+                    # v5.199 container only. Never accept a requested-group echo
+                    # as evidence of which community owns this token.
+                    if type(groups) not in (dict,) or type(
+                        groups.get("groups")
+                    ) not in (list,):
+                        raise AuthAdmissionError("community", "format")
+                    groups = groups["groups"]
+                    if not (
+                        len(groups) == 1
+                        and type(groups[0]) in (dict,)
+                        and type(groups[0].get("id")) in (int,)
+                        and groups[0]["id"] == self._group
+                    ):
+                        raise AuthAdmissionError("community", "principal")
+                    rights = await call("groups.getTokenPermissions")
+                    if not (
+                        type(rights) in (dict,)
+                        and type(rights.get("mask")) in (int,)
+                        and rights["mask"] >= 0
+                        and type(rights.get("permissions")) in (list,)
+                    ):
+                        raise AuthAdmissionError("community", "format")
+                    named = {}
+                    for item in rights["permissions"]:
+                        if not (
+                            type(item) in (dict,)
+                            and item.keys() == {"name", "setting"}
+                            and type(item["name"]) in (str,)
+                            and item["name"]
+                            and item["name"] not in named
+                            and type(item["setting"]) in (int,)
+                            and item["setting"] >= 0
+                        ):
+                            raise AuthAdmissionError("community", "format")
+                        named[item["name"]] = item["setting"]
+                    if not all(named.get(name, 0) > 0 for name in self._permissions):
+                        raise AuthAdmissionError("community", "rights")
+                    for name in self._permissions:
+                        setting = named[name]
+                        if setting > 1 and (
+                            setting & (setting - 1)
+                            or rights["mask"] & setting != setting
+                        ):
+                            raise AuthAdmissionError("community", "rights")
+                self._fresh()
+        except AuthAdmissionError:
+            raise
+        except (TimeoutError, httpx.TimeoutException):
+            raise AuthAdmissionError("community", "timeout") from None
+        except httpx.HTTPError:
+            raise AuthAdmissionError("community", "transport") from None
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            raise AuthAdmissionError("community", "format") from None
+        except VKRoleError:
+            raise AuthAdmissionError("community", "config") from None
 
 
 def check(ok, *, guard=Guard.NONE):
@@ -228,6 +408,14 @@ class CandidatePhoto:
                     self.scope,
                 )
                 return self._active
+            except VKAuthError as exc:
+                denied = exc.args in (
+                    ("users.get: VK error 5",),
+                    ("photos.getWallUploadServer: VK error 5",),
+                )
+                raise AuthAdmissionError(
+                    "photo", "denied" if denied else "remote"
+                ) from None
             except Exception:
                 return None
 
@@ -258,32 +446,47 @@ class VKPhotoVerifier:
 
 
 class _CloseObserver(httpx.AsyncByteStream):
-    def __init__(self, stream):
+    def __init__(self, stream, *, bounded=False, close_until=None):
         self.stream = stream
+        self.bounded = bounded
+        self.close_until = close_until
         self.close_failed = False
+        self.closed = False
 
     def __aiter__(self):
         return self.stream.__aiter__()
 
     async def aclose(self):
         try:
-            await self.stream.aclose()
+            if not self.bounded:
+                await self.stream.aclose()
+            else:
+                await vk_temp.bounded_close(self.stream.aclose, self.close_until)
         except BaseException as exc:
             self.close_failed = True
             mark(Mark.CLOSE_FAILED)
             failed(exc)
             raise
+        self.closed = True
         mark(Mark.CLOSE_OK)
 
 
-async def _bounded_response(response):
+async def _bounded_response(
+    response, ticket=None, *, close_only=False, close_until=None
+):
+    bounded = ticket is not None or close_only
+    close_until = ticket.close_until if ticket is not None else close_until
     stream = response.stream
     observer = (
-        _CloseObserver(stream) if isinstance(stream, httpx.AsyncByteStream) else None
+        _CloseObserver(stream, bounded=bounded, close_until=close_until)
+        if isinstance(stream, httpx.AsyncByteStream)
+        else None
     )
     if observer is not None:
         response.stream = observer
     try:
+        if ticket is not None:
+            vk_temp.observe_headers(ticket, response)
         check(not response.headers.get("content-encoding"))
         mark(Mark.ENCODING_OK)
         if response.is_stream_consumed:
@@ -297,6 +500,8 @@ async def _bounded_response(response):
                     size_denied = size > _MAX_RESPONSE
                     _check_size(size)
                     body.extend(chunk)
+                if ticket is not None:
+                    ticket.bits |= 2
             except BaseException as exc:
                 if not size_denied and not (observer and observer.close_failed):
                     mark(Mark.STREAM_FAILED)
@@ -304,16 +509,29 @@ async def _bounded_response(response):
                 raise
         _check_size(len(body))
         mark(Mark.BODY_OK)
+        temp_body(body)
         return httpx.Response(
             response.status_code, headers=response.headers, content=bytes(body)
         )
     finally:
+        primary = sys.exception()
         try:
-            await response.aclose()
+            if not bounded:
+                await response.aclose()
+            else:
+                await vk_temp.bounded_close(response.aclose, close_until)
+            if (
+                ticket is not None
+                and observer is not None
+                and observer.closed
+                and not observer.close_failed
+            ):
+                ticket.bits |= 4
         except BaseException as exc:
             mark(Mark.CLOSE_FAILED)
             failed(exc)
-            raise
+            if not bounded or primary is None:
+                raise
         finally:
             if observer is not None:
                 response.stream = stream
@@ -351,6 +569,11 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
         transport_factory,
         current,
         reader_current=lambda: True,
+        *,
+        blank_until=None,
+        close_until=None,
+        clock=lambda: datetime.now(UTC),
+        reuse_authority=None,
     ):
         check(
             positive(group) and photo and wall and photo != wall and callable(current)
@@ -360,6 +583,47 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
         self._reader_current = reader_current
         self._transport = None
         self._upload = None
+        self._armed_urls = set()
+        self._owned_gates = []
+        self._owned_leaves = []
+        self._shared_leaf = None
+        self._blank_until = blank_until
+        self._close_until = close_until
+        self._clock = clock
+        self._reuse_authority = reuse_authority
+
+    def bind_reuse_payload(self, intent, payload):
+        if self._reuse_authority is not None:
+            self._reuse_authority.bind_payload(intent, payload)
+
+    def blank_retry_ready(self, lease):
+        try:
+            now = asyncio.get_running_loop().time()
+            return (
+                type(self._blank_until) in (float,)
+                and math.isfinite(self._blank_until)
+                and now + 18 < self._blank_until
+                and self._clock() + timedelta(seconds=18) < lease.until
+            )
+        except Exception:
+            return False
+
+    def _temp_leaf(self, gate, inner, *, dedicated):
+        if dedicated:
+            if not (
+                any(gate is x for x in self._owned_gates)
+                and inner is not self._shared_leaf
+                and all(inner is not x for x in self._owned_leaves)
+            ):
+                raise vk_temp.AliasError("temporary transport alias")
+            self._owned_leaves.append(inner)
+        else:
+            if not (
+                all(inner is not x for x in self._owned_leaves)
+                and (self._shared_leaf is None or self._shared_leaf is inner)
+            ):
+                raise vk_temp.AliasError("shared transport alias")
+            self._shared_leaf = inner
 
     def matches(self, platform):
         return (
@@ -370,6 +634,9 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
         )
 
     async def handle_async_request(self, request):
+        ticket = vk_temp.current()
+        if ticket is not None:
+            check(ticket.bound is self)
         mark(Mark.BOUND)
         check(
             request.method == "POST"
@@ -382,6 +649,9 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
         grant = request.url == _endpoint(_PHOTO_HOST, "photos.getWallUploadServer")
         save = request.url == _endpoint(_PHOTO_HOST, "photos.saveWallPhoto")
         wall = request.url == _endpoint(_WALL_HOST, "wall.post")
+        if ticket is not None:
+            check(not (save or wall))
+            check(ticket.phase == ("" if grant else "grant_ready"))
         if grant or save or wall:
             form = _token_form(request)
             check(form.get("access_token") == (self._wall if wall else self._photo))
@@ -406,15 +676,65 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
                 ),
                 guard=Guard.NON_MULTIPART,
             )
+            if ticket is not None:
+                check(
+                    ticket.grant_fresh
+                    and ticket.grant_url == request.url
+                    and (not ticket.blank_successor() or ticket.grant_clear),
+                    guard=Guard.UPLOAD_CAPABILITY,
+                )
+                ticket.format = await vk_temp.multipart_format(
+                    request,
+                    ticket.lease.attempt.material.frames[ticket.intent.ordinal - 1],
+                )
+                check(ticket.format in (1, 2), guard=Guard.NON_MULTIPART)
+                ticket.bits |= 16
             self._upload = None
         mark(Mark.BOUND_OK)
         request.headers["accept-encoding"] = "identity"
-        if self._transport is None:
-            self._transport = self._transport_factory()
-        mark(Mark.DELEGATE)
-        response = await _bounded_response(
-            await self._transport.handle_async_request(request)
-        )
+        upload = not (grant or save or wall)
+        if upload and ticket is not None:
+            # One upload-only wrapper; retain identities to reject recycled wrappers
+            # or underlying leaves, even after their close.
+            owned = self._transport_factory()
+            check(
+                owned is not self._transport
+                and all(owned is not x for x in self._owned_gates)
+            )
+            self._owned_gates.append(owned)
+            ticket.begin(owned, request, "upload")
+            mark(Mark.DELEGATE)
+            try:
+                response = await _bounded_response(
+                    await owned.handle_async_request(request), ticket
+                )
+            finally:
+                primary = sys.exception()
+                try:
+                    await vk_temp.bounded_close(owned.aclose, ticket.close_until)
+                except BaseException as exc:
+                    failed(exc)
+                    if primary is None:
+                        raise
+                else:
+                    ticket.bits |= 8
+                    ticket.shape((0, 0, 0, 0, 0), 0)
+            ticket.response = response
+            ticket.phase = "upload_complete"
+        else:
+            if self._transport is None:
+                self._transport = self._transport_factory()
+                check(all(self._transport is not x for x in self._owned_gates))
+            if ticket is not None and grant:
+                ticket.begin(self._transport, request, "grant")
+            mark(Mark.DELEGATE)
+            response = await _bounded_response(
+                await self._transport.handle_async_request(request),
+                close_only=bool(
+                    ticket is not None and grant and ticket.blank_successor()
+                ),
+                close_until=ticket.close_until if ticket is not None else None,
+            )
         if grant and response.status_code == 200:
             try:
                 url = response.json()["response"]["upload_url"]
@@ -427,14 +747,27 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
                         and not parsed.path.startswith("/method/")
                     ):
                         self._upload = parsed
+                        if ticket is not None:
+                            ticket.grant_url = parsed
+                            ticket.grant_clear = vk_temp.grant_headers_clear(response)
+                            ticket.grant_fresh = parsed not in self._armed_urls
+                            self._armed_urls.add(parsed)
+                            ticket.phase = "grant_ready"
                         mark(Mark.GRANT_ARMED)
+                        temp_grant_armed(parsed)
             except (KeyError, ValueError, TypeError):
                 pass
         return response
 
     async def aclose(self):
-        if self._transport is not None:
-            await self._transport.aclose()
+        try:
+            if self._transport is not None:
+                await self._transport.aclose()
+        finally:
+            self._armed_urls.clear()
+            self._owned_gates.clear()
+            self._owned_leaves.clear()
+            self._shared_leaf = None
 
 
 class WallRead:
@@ -494,6 +827,11 @@ class WallRead:
                     and type(error.get("error_msg", "")) in (str,)
                 ):
                     observe_vk_error(error.get("error_code"))
+                    if (
+                        type(error.get("error_code")) in (int,)
+                        and error["error_code"] == 5
+                    ):
+                        raise AuthAdmissionError("reader", "denied") from None
             check(type(result) in (dict,) and set(result) == {"response"})
             posts = result["response"]
             if type(posts) in (dict,):
@@ -513,6 +851,8 @@ class WallRead:
             mark(Mark.VISIBLE)
             check(type(item.get("text")) in (str,))
             return item
+        except AuthAdmissionError:
+            raise
         except Exception as exc:
             failed(exc)
             raise VKRoleError("independent_wall_read_unverified") from None
@@ -546,3 +886,185 @@ class WallRead:
             )
         except Exception:
             raise VKRoleError("independent_wall_read_unverified") from None
+
+    async def read_identity(
+        self, ticket, *, wall_clock=lambda: datetime.now(UTC), mono_clock=monotonic
+    ):
+        """One exact known-ID read, with positive private transport receipt.
+
+        Never maps an apparent VK attachment count to content equivalence.
+        Legacy V3 verification marks are not used as authority here.
+        """
+        known = ticket.known
+        started = wall_clock()
+        start_mono = mono_clock()
+        refs = provider_date = None
+        transport = None
+        try:
+            check(ticket.read_start_at <= started < ticket.deadline)
+            check(known.attempt.group == self._group and positive(known.post))
+            check(
+                self._current is not None and self._current() is True,
+                guard=Guard.STALE_CURRENT,
+            )
+            transport = self._transport_factory()
+            with vk_identity.read_scope(ticket, transport, wall_clock, self._current):
+                try:
+                    async with asyncio.timeout_at(
+                        min(asyncio.get_running_loop().time() + 15, ticket.close_until)
+                    ):
+                        request = httpx.Request(
+                            "POST",
+                            _endpoint(_WALL_HOST, "wall.getById"),
+                            headers={"accept-encoding": "identity"},
+                            data={
+                                "posts": f"-{self._group}_{known.post}",
+                                "access_token": self._secret,
+                                "v": _VERSION,
+                            },
+                        )
+                        check(self._current() is True, guard=Guard.STALE_CURRENT)
+                        response = await transport.handle_async_request(request)
+                        check(isinstance(response, httpx.Response))
+                        body = await _bounded_identity_response(
+                            response, ticket.close_until
+                        )
+                        ticket.response_complete = True
+                        check(response.status_code == 200)
+                        refs, provider_date = _parse_identity_wall(body, known)
+                finally:
+                    await vk_temp.bounded_close(transport.aclose, ticket.close_until)
+                    ticket.transport_closed = True
+                    ticket.role_current = self._current() is True
+                check(ticket.role_current, guard=Guard.STALE_CURRENT)
+        except Exception as exc:
+            failed(exc)
+            refs = provider_date = None
+        # asyncio.CancelledError intentionally escapes; do not record a fake read.
+        return vk_identity.complete(
+            ticket,
+            started=started,
+            finished=wall_clock(),
+            elapsed=mono_clock() - start_mono,
+            refs=refs,
+            provider_date=provider_date,
+        )
+
+
+async def _bounded_identity_response(response, close_until):
+    iterator = None
+    try:
+        # The real inner leaf must supply a fresh streaming response; do not
+        # accept an already consumed in-memory response as transport evidence.
+        check(
+            not response.is_stream_consumed
+            and isinstance(response.stream, httpx.AsyncByteStream)
+        )
+        check(not response.headers.get("content-encoding"))
+        lengths = response.headers.get_list("content-length")
+        transfers = response.headers.get_list("transfer-encoding")
+        check(
+            (
+                len(lengths) == 1
+                and not transfers
+                and lengths[0].isascii()
+                and lengths[0].isdecimal()
+                and 0 < int(lengths[0]) <= _MAX_RESPONSE
+            )
+            or (not lengths and transfers == ["chunked"])
+        )
+
+        # Consume the actual raw leaf stream; explicitly close its iterator
+        # even on a body cap/error rather than abandoning a nested generator.
+        iterator = response.stream.__aiter__()
+        body = bytearray()
+        async for chunk in iterator:
+            check(type(chunk) in (bytes,))
+            _check_size(len(body) + len(chunk))
+            body.extend(chunk)
+        check(not lengths or len(body) == int(lengths[0]))
+    finally:
+        primary = sys.exception()
+        try:
+            if iterator is not None and hasattr(iterator, "aclose"):
+                await vk_temp.bounded_close(iterator.aclose, close_until)
+        except BaseException:
+            if primary is None:
+                raise
+        finally:
+            # Even oversized or cancelled reads close the owned response;
+            # cleanup errors can never authorize a positive observation.
+            await vk_temp.bounded_close(response.aclose, close_until)
+    check(response.is_closed)
+    return bytes(body)
+
+
+def _parse_identity_wall(raw, known):
+    """New policy strict JSON/typed single post. Raw bytes never leave this seam."""
+
+    def pairs(values):
+        result = dict(values)
+        check(len(result) == len(values))
+        return result
+
+    def constant(_):
+        raise VKRoleError("scoped_vk_role_denied")
+
+    check(type(raw) in (bytes,) and 0 < len(raw) <= _MAX_RESPONSE)
+    obj = json.loads(
+        raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant
+    )
+    check(type(obj) in (dict,) and set(obj) == {"response"})
+    posts = obj["response"]
+    if type(posts) in (dict,):
+        # VK supports list or items envelope; never accept an error-bearing
+        # or ambiguous wrapper simply because it also contains a plausible post.
+        check(
+            set(posts) <= {"items", "count", "profiles", "groups"} and "items" in posts
+        )
+        check(
+            "count" not in posts
+            or type(posts["count"]) in (int,)
+            and posts["count"] == 1
+        )
+        check(
+            all(
+                key not in posts or type(posts[key]) in (list,)
+                for key in ("profiles", "groups")
+            )
+        )
+        posts = posts["items"]
+    check(type(posts) in (list,) and len(posts) == 1 and type(posts[0]) in (dict,))
+    item = posts[0]
+    check(not item.keys() & {"error", "error_code", "error_msg", "response", "items"})
+    check(
+        type(item.get("owner_id")) in (int,)
+        and item["owner_id"] == -known.attempt.group
+    )
+    check(type(item.get("id")) in (int,) and item["id"] == known.post)
+    check(type(item.get("is_deleted", 0)) in (int,) and item.get("is_deleted", 0) == 0)
+    check(
+        type(item.get("is_archived", 0)) in (bool, int)
+        and item.get("is_archived", 0) in (False, 0)
+    )
+    check(
+        type(item.get("text")) in (str,)
+        and item["text"] == known.attempt.material.caption
+    )
+    date = item.get("date")
+    check(type(date) in (int,) and positive(date))
+    photos = item.get("attachments")
+    check(type(photos) in (list,) and len(photos) == 4)
+    check(
+        all(
+            type(a) in (dict,)
+            and a.get("type") == "photo"
+            and type(a.get("photo")) in (dict,)
+            for a in photos
+        )
+    )
+    refs = tuple(
+        PhotoRef(a["photo"].get("owner_id"), a["photo"].get("id")) for a in photos
+    )
+    check(len(set(refs)) == 4)
+    return refs, date

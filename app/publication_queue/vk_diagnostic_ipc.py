@@ -90,9 +90,11 @@ class Handoff:
         if received is None or received[1] != peer:
             return
         raw = received[0]
-        decode_capsule(
+        packet = decode_capsule(
             raw, occurrence=spec.occurrence, due=spec.due, invocation=self.invocation
         )
+        if packet.version in (4, 5):
+            raise ValueError("temp diagnostic is DB-only")
         with socket.socket(socket.AF_UNIX, _SOCKET_TYPE) as relay:
             relay.sendto(raw, SEND_FLAGS, str(destination))
 

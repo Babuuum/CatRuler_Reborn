@@ -408,8 +408,28 @@ async def assert_acl(f, spec):
 
 def test_composite_fresh_and_v2_migration_catalog_and_history(cluster):  # noqa: F811
     async def check(f):
+        import hashlib
+
         script = Path("app/publication_queue/schema.sql").read_text()
+        # This historical migration chain ends at V5, before identity/retention.
+        # Compare its entire catalog to a version-matched fresh V5 schema, not
+        # the latest schema. Latest identity/retention parity is tested separately.
+        seam = "-- BEGIN VK IDENTITY V1"
+        assert script.count(seam) == 1
+        fresh_v5 = script.split(seam, 1)[0].encode("utf-8")
+        assert len(fresh_v5) == 57597
+        assert (
+            hashlib.sha256(fresh_v5).hexdigest()
+            == "4d4eb10801f75395decddd84a85b218931add36f78cd30f01791b266e1283bd0"
+        )
         try:
+            async with f.engine.begin() as conn:
+                await conn.execute(text("DROP SCHEMA publication_f6 CASCADE"))
+                raw = (await conn.get_raw_connection()).driver_connection
+                await raw.execute(fresh_v5.decode("utf-8"))
+            await f.engine.dispose()
+            await f.observer.dispose()
+            await f.seed()
             fresh, _, _ = await provision(f)
             await assert_acl(f, fresh)
             gold = await catalog(f)
@@ -439,6 +459,8 @@ def test_composite_fresh_and_v2_migration_catalog_and_history(cluster):  # noqa:
                 "caption-admission-diagnostics.sql",
                 "queue-expiry-reconcile.sql",
                 "vk-intent-diagnostics-v1.sql",
+                "vk-temp-diagnostics-v4.sql",
+                "vk-temp-diagnostics-v5.sql",
             ):
                 async with f.engine.connect() as conn:
                     raw = (await conn.get_raw_connection()).driver_connection

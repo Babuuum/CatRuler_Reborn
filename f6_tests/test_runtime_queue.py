@@ -7,7 +7,7 @@ import socket
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs
 from uuid import UUID, uuid4
 
@@ -171,7 +171,23 @@ def test_cli_default_and_unprotected_spec(tmp_path):
         read_spec(file.fileno())
 
 
-async def provision(f, physical, *, seconds=2):
+async def grant_identity_fixture(f, role, identity_schema_expected):
+    # The explicit migration case rebuilds the historical V5 schema, where
+    # these new relations must remain absent. Require a coherent fixture pair.
+    identity = (
+        await f.sql(
+            """SELECT to_regclass('publication_f6.vk_identity_policy') IS NOT NULL,
+                      to_regclass('publication_f6.vk_identity_confirmed') IS NOT NULL"""
+        )
+    ).one()
+    assert tuple(identity) == (identity_schema_expected, identity_schema_expected)
+    if identity_schema_expected:
+        await f.sql(
+            f"GRANT SELECT ON publication_f6.vk_identity_policy,publication_f6.vk_identity_confirmed TO {role}"
+        )
+
+
+async def provision(f, physical, *, seconds=2, identity_schema_expected=True):
     # Diagnostic migration deliberately rejects schema-owner runtime. Keep
     # the fixture administrator for seed/readback, separate restricted login
     # for the existing runtime flow; observation is INSERT-only.
@@ -184,6 +200,7 @@ async def provision(f, physical, *, seconds=2):
         connect_args={"timeout": 3},
     )
     f.runtime_resources.append((role, engine))
+    await grant_identity_fixture(f, role, identity_schema_expected)
     for statement in (
         f"GRANT USAGE ON SCHEMA publication_f6 TO {role}",
         f"GRANT SELECT ON publication_f6.target,publication_f6.free_policy,publication_f6.runtime_arm,publication_f6.appointment,publication_f6.prep_budget,publication_f6.event,publication_f6.retired_control_valid,publication_f6.vk_run,publication_f6.vk_item,publication_f6.vk_intent,publication_f6.generation_item,publication_f6.generation_diagnostic,publication_f6.caption_attempt TO {role}",
@@ -298,6 +315,8 @@ async def cli(runtime, mode):
     # invocation exactly as the production child does, without a legacy observer.
     if mode == "preflight":
         return await runtime.preflight()
+    if mode == "publication-proof":
+        return await runtime.publication_proof()
     from app.publication_queue.vk_diagnostics import Collector, collect
 
     invocation = uuid4()
@@ -308,6 +327,144 @@ async def cli(runtime, mode):
         )
     ):
         return await runtime.once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        ("exact_ref_match", "confirmed"),
+        ("unverified", "confirmed_unverified"),
+        (None, "not_admitted"),
+    ],
+)
+async def test_generic_identity_proof_is_bounded_and_read_only(
+    monkeypatch, content, expected
+):
+    spec = SimpleNamespace(
+        target="fixture",
+        due=datetime.now(UTC),
+        prepare_at=datetime.now(UTC),
+        deadline=datetime.now(UTC),
+        epoch=3,
+        group=7,
+        occurrence=UUID(int=42),
+        source="a" * 40,
+        identity_source_tree="b" * 40,
+        image="sha256:" + "c" * 64,
+        identity_policy_version=1,
+        plan_hash=lambda: "d" * 64,
+    )
+    conn = SimpleNamespace(
+        execute=AsyncMock(
+            side_effect=[None, SimpleNamespace(scalar_one_or_none=lambda: content)]
+        )
+    )
+    engine = MagicMock()
+    engine.begin.return_value.__aenter__.return_value = conn
+    denied = MagicMock(side_effect=AssertionError("proof must not construct VK"))
+    rt = Runtime(spec, engine, None, None, transport_factory=denied)
+    preflight = AsyncMock()
+    monkeypatch.setattr(rt, "_preflight", preflight)
+    timeout = MagicMock(wraps=asyncio.timeout)
+    monkeypatch.setattr(asyncio, "timeout", timeout)
+
+    assert await cli(rt, "publication-proof") == expected
+
+    timeout.assert_called_once_with(5)
+    preflight.assert_awaited_once_with(enforce_window=False)
+    engine.begin.assert_called_once()
+    read_only, proof = conn.execute.await_args_list
+    assert str(read_only.args[0]) == "SET TRANSACTION READ ONLY"
+    assert "SELECT ic.content_status" in str(proof.args[0])
+    assert proof.args[1] == dict(
+        target="fixture",
+        due=spec.due,
+        prepare=spec.prepare_at,
+        deadline=spec.deadline,
+        epoch=3,
+        group=7,
+        digest="d" * 64,
+        occurrence=UUID(int=42),
+        source="a" * 40,
+        source_tree="b" * 40,
+        image="sha256:" + "c" * 64,
+        version=1,
+    )
+    denied.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "worker_status,report_status,post,expected",
+    [
+        ("confirmed", "exact_ref_match", 91, "confirmed"),
+        ("confirmed", "unverified", 91, "confirmed_unverified"),
+        ("confirmed_unverified", "exact_ref_match", 91, "confirmed_unverified"),
+        ("confirmed_unverified", "unverified", 91, "confirmed_unverified"),
+        ("confirmed", "exact_ref_match", 92, "accepted_unverified"),
+        ("confirmed_unverified", "exact_ref_match", 92, "accepted_unverified"),
+        ("confirmed", "absent", None, "accepted_unverified"),
+        ("confirmed", "stale", None, "accepted_unverified"),
+        ("confirmed_unverified", "timeout", None, "accepted_unverified"),
+        ("accepted_unverified", "unused", None, "accepted_unverified"),
+    ],
+)
+async def test_scoped_publish_requires_current_exact_report(
+    monkeypatch, worker_status, report_status, post, expected
+):
+    from app.publication_queue import derivative_reuse_r3 as reuse
+
+    spec = SimpleNamespace(
+        due=datetime.now(UTC),
+        group=7,
+        channel=UUID(int=5),
+        photo_account="42",
+        photo_source="photo",
+        wall_source="wall",
+        reader_source="reader",
+    )
+    scope = Scope("42", 7, str(spec.channel), "photo")
+    roles = RoleBindings(
+        None,
+        AsyncMock(return_value=PhotoRole("photo", PHOTO, lambda: True, scope)),
+        AsyncMock(return_value=RoleSecret("wall", WALL)),
+        AsyncMock(return_value=RoleSecret("reader", READER)),
+    )
+    denied = MagicMock(side_effect=AssertionError("no repeat wire"))
+    rt = Runtime(spec, None, None, roles, transport_factory=denied)
+    queue = MagicMock(spec=reuse._ReuseVKQueue)
+    queue._acknowledged_post = 91
+    worker = MagicMock()
+    worker.send_once = AsyncMock(return_value=worker_status)
+    monkeypatch.setattr(reuse, "VKWorker", MagicMock(return_value=worker))
+
+    async def report(_):
+        if report_status == "absent":
+            return None
+        if report_status == "stale":
+            raise reuse.BlockedError
+        if report_status == "timeout":
+            await asyncio.sleep(0)
+            pytest.fail("report was not cancelled")
+        return reuse.ReusePublicationReport("confirmed", post, report_status)
+
+    original_timeout = asyncio.timeout
+    timeout = MagicMock(
+        side_effect=lambda delay: original_timeout(
+            0 if report_status == "timeout" else delay
+        )
+    )
+    monkeypatch.setattr(asyncio, "timeout", timeout)
+    read_report = AsyncMock(side_effect=report)
+    assert await reuse._publish_scoped(rt, queue, read_report) == expected
+    worker.send_once.assert_awaited_once_with(spec.due)
+    if report_status == "unused":
+        read_report.assert_not_awaited()
+    else:
+        timeout.assert_called_once_with(5)
+        read_report.assert_awaited_once_with(rt)
+    denied.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -407,6 +564,19 @@ def test_real_cli_actual_routes(cluster, mode, monkeypatch):  # noqa: F811
         assert not calls
         assert await cli(runtime, "run-once") == "ready"
         assert len(calls) == 5
+        if mode in ("happy", "unknown", "ack"):
+            prep_events = (
+                await f.sql(
+                    "SELECT kind,at FROM publication_f6.event WHERE target='one' ORDER BY seq"
+                )
+            ).all()
+            assert [r.kind for r in prep_events] == [
+                "scheduled",
+                "preparing",
+                "prepare_started",
+                "ready",
+            ]
+            assert [r.at for r in prep_events] == sorted(r.at for r in prep_events)
         wait = (runtime.spec.due - datetime.now(UTC)).total_seconds()
         if wait > 0:
             await asyncio.sleep(wait + 0.01)
@@ -496,8 +666,32 @@ def test_real_cli_actual_routes(cluster, mode, monkeypatch):  # noqa: F811
                 record.marks & diag.Mark.MATCH
                 and not record.marks & diag.Mark.CONFIRMED
             )
+        if mode in ("happy", "unknown", "ack"):
+            publication_events = (
+                await f.sql(
+                    "SELECT kind,at FROM publication_f6.event WHERE target='one' ORDER BY seq"
+                )
+            ).all()
+            tail = {
+                "happy": [
+                    "uploading",
+                    "intent",
+                    "transport_started",
+                    "accepted",
+                    "confirmed",
+                ],
+                "unknown": ["uploading", "intent", "transport_started", "unknown"],
+                "ack": ["uploading", "intent"],
+            }[mode]
+            assert [r.kind for r in publication_events] == [
+                r.kind for r in prep_events
+            ] + tail
+            assert publication_events[: len(prep_events)] == prep_events
+            assert [r.at for r in publication_events] == sorted(
+                r.at for r in publication_events
+            )
         before_proof = len(calls)
-        assert await runtime.publication_proof() == (
+        assert await cli(runtime, "publication-proof") == (
             "confirmed" if mode == "happy" else "not_admitted"
         )
         assert len(calls) == before_proof
@@ -708,6 +902,8 @@ def test_ranked_runtime_caption_response_v3(
                 "caption-admission-diagnostics.sql",
                 "queue-expiry-reconcile.sql",
                 "vk-intent-diagnostics-v1.sql",
+                "vk-temp-diagnostics-v4.sql",
+                "vk-temp-diagnostics-v5.sql",
             ):
                 async with f.engine.connect() as conn:
                     raw = (await conn.get_raw_connection()).driver_connection
@@ -727,7 +923,9 @@ def test_ranked_runtime_caption_response_v3(
                 assert after["reason"] == "caption_shape" and not calls
                 return
 
-        runtime = await provision(f, physical, seconds=100)
+        runtime = await provision(
+            f, physical, seconds=100, identity_schema_expected=case != "migration"
+        )
         provider = runtime.roles.provider.side_effect
 
         async def ranked():

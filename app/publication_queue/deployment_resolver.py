@@ -25,6 +25,7 @@ from .photo_broker import BrokerPhotoSource
 from .photo_broker import binding as photo_binding
 from .photo_grant_candidate import Active, Directory, Scope
 from .prep_worker import DirectFreeAuthority
+from .provider_wire_trace import Phase, journal_send, make_trace
 from .runtime import (
     AdminPrepPhase,
     BillingEvidenceBlockedError,
@@ -276,6 +277,7 @@ def _identity(spec, provision, now):
         provision["plan_hash"] == spec.plan_hash()
         and (provision["source"], provision["image"], provision["host"])
         == (spec.source, spec.image, spec.host)
+        and provision.get("identity_source_tree") == spec.identity_source_tree
         and socket.gethostname() == spec.host
         and type(provision["restore_generation"]) in (int,)
         and provision["restore_generation"] >= spec.restore_floor
@@ -289,17 +291,27 @@ def _identity(spec, provision, now):
     return expires
 
 
-async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
+async def resolve_runtime(
+    spec,
+    provisioning_fd,
+    *,
+    preflight=False,
+    stock_authority=None,
+    auth_preflight=False,
+):
     """Only trusted explicit local provisioning. DB preflight is read-only."""
-    require(spec.valid() and spec.entry_source == RESOLVER)
+    require(spec.valid() and spec.stock() and spec.entry_source == RESOLVER)
     raw = json.loads(
         read_protected_fd(provisioning_fd, 16384), object_pairs_hook=_pairs
     )
+    if auth_preflight:
+        require(spec.marked_stock() and not preflight and stock_authority is None)
     fallback = type(raw) in (dict,) and "caption_fallback" in raw
     provision = _object(
         raw,
         "plan_hash source image host restore_generation old_publisher_disabled exclusive_authority verified_at valid_until queue_db app_db photo provider community_key_fd reader"
-        + (" caption_fallback" if fallback else ""),
+        + (" caption_fallback" if fallback else "")
+        + (" identity_source_tree" if spec.identity_policy_version is not None else ""),
     )
     _identity(spec, provision, datetime.now(UTC))
     queue_db = _db(provision["queue_db"])
@@ -344,6 +356,39 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             )
         )
     provider = _object(raw_provider, provider_fields)
+    if auth_preflight:
+        require(not fallback and brokered and live_billing)
+        require(
+            provider
+            == dict(
+                account=spec.generation_account,
+                token_fd=None,
+                direct_workers_ai=False,
+                hard_free_cap=None,
+                plan_change_controlled=False,
+                allow_unknown_headroom=False,
+                known_exhausted=None,
+                verified_at=provision["verified_at"],
+                valid_until=provision["valid_until"],
+                billing_mode=MODE,
+                billing_fd=None,
+            )
+        )
+    stock_prepare = stock_authority is not None and not preflight
+    if stock_prepare:
+        from .stock_authority import StockAuthorityClient
+
+        require(
+            type(stock_authority) is StockAuthorityClient
+            and stock_authority.spec == spec
+            and spec.marked_stock()
+            and live_billing
+            and provider["billing_fd"] is None
+            and not provider.get("protected_dotenv")
+            and not fallback
+        )
+    elif spec.marked_stock() and not preflight:
+        require(brokered)
     raw_reader = provision["reader"]
     shared_photo = type(raw_reader) in (dict,) and "shared_photo" in raw_reader
     reader = _object(
@@ -356,7 +401,7 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             and reader["group"] == 209710041
             and reader["anchor"] == 193
             and reader["token_fd"] is None
-            and (preflight or brokered)
+            and (preflight or brokered or stock_prepare)
         )
     require(
         type(reader["group"]) in (int,)
@@ -438,6 +483,7 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             True,
             True,
             expires,
+            provision.get("identity_source_tree"),
         )
 
     async def fresh():
@@ -483,6 +529,17 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             spec.plan_hash(),
             admit_billing,
             lambda: _secret(provider["billing_fd"]),
+            trace_factory=(
+                (
+                    lambda: make_trace(
+                        runtime.provider_wire_scope(),
+                        Phase.CF_BILLING_SUBSCRIPTIONS,
+                        sink=runtime._provider_trace_sink,
+                    )
+                )
+                if spec.identity_policy_version == 1
+                else None
+            ),
         )
 
     async def policy_proof():
@@ -490,11 +547,16 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             return await bill.cached()
         return await bill.get()
 
+    stock_billing = stock_authority is not None and not preflight
     policy = DailyWorkersFreePolicy(
         spec.generation_account,
         billing,
-        billing_proof=policy_proof if bill is not None else None,
-        plan_hash=spec.plan_hash() if bill is not None else None,
+        billing_proof=(
+            stock_authority.cached_billing
+            if stock_billing
+            else (policy_proof if bill is not None else None)
+        ),
+        plan_hash=spec.plan_hash() if bill is not None or stock_billing else None,
     )
     bootstrap_policy = DailyWorkersFreePolicy(
         spec.generation_account,
@@ -504,7 +566,7 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
     )
 
     async def phase_authority(phase):
-        require(not preflight)
+        require(not preflight and not auth_preflight)
         require(
             provider["account"] == spec.generation_account
             and provider["direct_workers_ai"] is True
@@ -521,7 +583,12 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
             require(type(phase) is AdminPrepPhase and live_billing)
         else:
             require(phase is None)
-        if live_billing:
+        if stock_billing:
+            proof = await stock_authority.cached_billing()
+            if proof is None or not (await policy.evidence()).allowed:
+                raise BillingEvidenceBlockedError("billing_evidence_unavailable")
+            expires = proof.expires
+        elif live_billing:
             require(bill is not None)
             boundary = await runtime._check_prep_candidate(phase=phase)
             checked_policy = (
@@ -557,7 +624,7 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
         )
 
     async def provider_role():
-        require(not preflight)
+        require(not preflight and not auth_preflight)
         await phase_authority(
             AdminPrepPhase.BOOTSTRAP if runtime._admin_prep is not None else None
         )
@@ -595,7 +662,7 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
 
     async def photo_role():
         nonlocal tracker, broker
-        require(not preflight)
+        require(not preflight and (not shared_photo or brokered))
         await fresh()
         if tracker is None:
             scope = Scope(
@@ -618,7 +685,7 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
         )
 
     async def read_role(candidate=None):
-        require(not preflight)
+        require(not preflight and (not shared_photo or brokered))
         await fresh()
         current = None
         if shared_photo:
@@ -674,5 +741,11 @@ async def resolve_runtime(spec, provisioning_fd, *, preflight=False):
         close=close,
         bind_photo=bind_photo if brokered else None,
         shared_photo=shared_photo,
+        provider_trace_sink=(
+            journal_send
+            if spec.identity_policy_version == 1 and not preflight
+            else None
+        ),
     )
+    runtime._stock_authority = stock_authority
     return runtime

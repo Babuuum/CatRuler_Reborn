@@ -8,6 +8,14 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 
+from app.publication_queue.provider_wire_trace import (
+    AuthorityOutcome,
+    ParserOutcome,
+    Reason,
+    Terminal,
+    transport_reason,
+)
+
 MODE = "free_inferred_no_subscription"
 TTL = timedelta(minutes=5)
 MAX_BODY = 16384
@@ -70,10 +78,41 @@ def canonical_empty(raw):
     )
 
 
+class _BillingTraceTransport(httpx.AsyncBaseTransport):
+    def __init__(self, inner, trace):
+        self._inner, self._trace = inner, trace
+
+    async def handle_async_request(self, request):
+        self._trace.enter()
+        try:
+            response = await self._inner.handle_async_request(request)
+        except BaseException as exc:
+            self._trace.failure(transport_reason(exc))
+            raise
+        self._trace.headers(response)
+        self._trace.wrap_response(response)
+        return response
+
+    async def aclose(self):
+        try:
+            await self._inner.aclose()
+        except BaseException as exc:
+            self._trace.failure(
+                Reason.CANCELLED
+                if isinstance(exc, asyncio.CancelledError)
+                else Reason.TRANSPORT_CLOSE
+            )
+            raise
+        else:
+            self._trace.transport_closed()
+
+
 class SubscriptionEvidence:
     """Single observation per admitted operation, including unsuccessful attempts."""
 
-    def __init__(self, account, plan_hash, admit, read_secret, *, clock=None):
+    def __init__(
+        self, account, plan_hash, admit, read_secret, *, clock=None, trace_factory=None
+    ):
         if not (
             re.fullmatch(r"[a-f0-9]{32}", account)
             and re.fullmatch(r"[a-f0-9]{64}", plan_hash)
@@ -85,28 +124,89 @@ class SubscriptionEvidence:
         self._lock = asyncio.Lock()
         self._attempted = False
         self._proof = None
+        self._trace_factory = trace_factory
 
     async def get(self):
         async with self._lock:
             if not self._attempted:
                 self._attempted = True
+                trace = None
+                if self._trace_factory is not None:
+                    try:
+                        trace = self._trace_factory()
+                    except Exception:
+                        pass
+                parser, authority, terminal = (
+                    ParserOutcome.NOT_RUN,
+                    AuthorityOutcome.UNKNOWN,
+                    Terminal.UNKNOWN,
+                )
                 try:
                     deadline = await self._admit()
                     if self._clock() >= deadline:
+                        if trace is not None:
+                            trace.failure(Reason.PRE_WIRE_DENIED)
+                        authority, terminal = AuthorityOutcome.DENIED, Terminal.DENIED
                         return None
                     secret = self._read_secret()
-                    async with asyncio.timeout(5):
-                        raw = await self._fetch(secret)
-                    if raw is not None and canonical_empty(raw):
+                    remaining = (deadline - self._clock()).total_seconds()
+                    if remaining <= 0:
+                        if trace is not None:
+                            trace.failure(Reason.PRE_WIRE_DENIED)
+                        authority, terminal = AuthorityOutcome.DENIED, Terminal.DENIED
+                        return None
+                    async with asyncio.timeout(min(5, remaining)):
+                        raw = await self._fetch(secret, deadline=deadline, trace=trace)
+                    try:
+                        cleared = raw is not None and canonical_empty(raw)
+                    except (ValueError, UnicodeError, RecursionError):
+                        parser, authority, terminal = (
+                            ParserOutcome.DENIED,
+                            AuthorityOutcome.DENIED,
+                            Terminal.DENIED,
+                        )
+                        if trace is not None:
+                            trace.failure(Reason.PARSE)
+                        return None
+                    if cleared:
+                        parser = ParserOutcome.ACCEPTED
                         now = self._clock()
                         expires = min(now + TTL, deadline)
                         if now < expires:
                             self._proof = BillingFreeProof(
                                 self.account, self.plan_hash, now, expires
                             )
+                            authority, terminal = (
+                                AuthorityOutcome.ACCEPTED,
+                                Terminal.ACCEPTED,
+                            )
+                        else:
+                            authority, terminal = (
+                                AuthorityOutcome.DENIED,
+                                Terminal.DENIED,
+                            )
+                    else:
+                        parser = (
+                            ParserOutcome.DENIED
+                            if raw is not None
+                            else ParserOutcome.UNKNOWN
+                        )
+                        authority, terminal = AuthorityOutcome.DENIED, Terminal.DENIED
+                        if trace is not None and raw is not None:
+                            trace.failure(Reason.PARSE)
+                except asyncio.CancelledError:
+                    if trace is not None:
+                        trace.failure(Reason.CANCELLED)
+                    raise
                 except Exception:
                     # No status body, URL diagnostics, or credential may leave this boundary.
                     return None
+                finally:
+                    if trace is not None:
+                        trace.finish(
+                            parser=parser, authority=authority, terminal=terminal
+                        )
+                        trace.emit_once()
             return self._current()
 
     def _current(self):
@@ -120,14 +220,20 @@ class SubscriptionEvidence:
         async with self._lock:
             return self._current()
 
-    async def _fetch(self, secret):
+    async def _fetch(self, secret, *, deadline, trace=None):
         transport = httpx.AsyncHTTPTransport(verify=True, trust_env=False, retries=0)
+        if trace is not None:
+            transport = _BillingTraceTransport(transport, trace)
         async with httpx.AsyncClient(
             follow_redirects=False,
             trust_env=False,
             timeout=httpx.Timeout(4),
             transport=transport,
         ) as client:
+            if self._clock() >= deadline:
+                if trace is not None:
+                    trace.failure(Reason.PRE_WIRE_DENIED)
+                return None
             async with client.stream(
                 "GET",
                 f"{_ROOT}/{self.account}/subscriptions",

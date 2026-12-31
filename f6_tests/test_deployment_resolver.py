@@ -159,7 +159,7 @@ def test_literal_cli_pg_and_mock_wire(
         f.runtime_resources.append((queue_role, queue_engine))
         for statement in (
             f"GRANT USAGE ON SCHEMA publication_f6 TO {queue_role}",
-            f"GRANT SELECT ON publication_f6.target,publication_f6.free_policy,publication_f6.runtime_arm,publication_f6.appointment,publication_f6.prep_budget,publication_f6.event,publication_f6.retired_control_valid,publication_f6.vk_run,publication_f6.vk_item,publication_f6.vk_intent,publication_f6.generation_item,publication_f6.generation_diagnostic,publication_f6.caption_attempt TO {queue_role}",
+            f"GRANT SELECT ON publication_f6.target,publication_f6.free_policy,publication_f6.runtime_arm,publication_f6.appointment,publication_f6.prep_budget,publication_f6.event,publication_f6.retired_control_valid,publication_f6.vk_identity_policy,publication_f6.vk_identity_confirmed,publication_f6.vk_run,publication_f6.vk_item,publication_f6.vk_intent,publication_f6.generation_item,publication_f6.generation_diagnostic,publication_f6.caption_attempt TO {queue_role}",
             f"GRANT INSERT ON publication_f6.appointment,publication_f6.prep_budget,publication_f6.event,publication_f6.vk_run,publication_f6.vk_item,publication_f6.vk_intent,publication_f6.generation_item,publication_f6.generation_diagnostic,publication_f6.caption_attempt,publication_f6.vk_verify_observation TO {queue_role}",
             f"GRANT UPDATE ON publication_f6.appointment,publication_f6.prep_budget,publication_f6.vk_item,publication_f6.vk_intent,publication_f6.generation_item,publication_f6.caption_attempt TO {queue_role}",
             f"GRANT USAGE ON ALL SEQUENCES IN SCHEMA publication_f6 TO {queue_role}",

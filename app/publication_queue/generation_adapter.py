@@ -1,5 +1,6 @@
 """Existing direct Workers Free generation; no ambient settings/bootstrap."""
 
+import asyncio
 import json
 import re
 import warnings
@@ -25,11 +26,19 @@ from app.core.services.generation.provider_foundation.routes import (
     MAX_IMAGE_SEED,
     ROUTES,
 )
+from app.core.services.generation.quota_denial import DefinitiveQuotaDeniedError
 from app.services.catruler_daily import cat_caption_prompt, cat_prompt, slot_image_seeds
 from app.services.catruler_workers_free import DAILY_PAIR, DailyWorkersFreePolicy
 from app.services.provider_account_billing import normalize_account
 
 from .domain import FRAME_LIMIT, digest, utc
+from .provider_wire_trace import (
+    ParserOutcome,
+    Phase,
+    Reason,
+    make_trace,
+    transport_reason,
+)
 
 
 @dataclass(frozen=True)
@@ -163,6 +172,8 @@ class GenerationObservation:
     # It does not imply the upstream received or accepted the request.
     handler_entered: bool = False
     http_status: int | None = None
+    body_complete: bool = False
+    response_closed: bool = False
     transport_reason: str | None = None
     caption_reason: str | None = None
     generation_reason: str | None = None
@@ -228,18 +239,22 @@ class _ObservedBody(httpx.AsyncByteStream):
         try:
             async for chunk in self._stream:
                 yield chunk
+            self._observation.body_complete = True
         except Exception as exc:
             self._observation.transport_failed(exc)
             raise
 
     async def aclose(self):
         await self._stream.aclose()
+        self._observation.response_closed = True
 
 
 class _ObservedGenerationTransport(httpx.AsyncBaseTransport):
-    def __init__(self, factory, before_wire, observation):
+    def __init__(self, factory, before_wire, observation, trace=None, operation=None):
         self._factory, self._before_wire = factory, before_wire
         self._observation, self._inner = observation, None
+        self._trace = trace
+        self._operation = operation
 
     async def handle_async_request(self, request):
         if self._observation.handler_entered:
@@ -248,7 +263,12 @@ class _ObservedGenerationTransport(httpx.AsyncBaseTransport):
             await self._before_wire()
         if self._inner is None:
             self._inner = self._factory()
+        if self._operation is not None:
+            await self._operation.fence(request)
+            self._operation.enter(request)
         self._observation.handler_entered = True
+        if self._trace is not None:
+            self._trace.enter()
         try:
             response = await self._inner.handle_async_request(request)
             if (
@@ -258,14 +278,41 @@ class _ObservedGenerationTransport(httpx.AsyncBaseTransport):
                 self._observation.http_status = response.status_code
             if not response.is_stream_consumed:
                 response.stream = _ObservedBody(response.stream, self._observation)
+            elif self._operation is not None and response.is_closed:
+                self._observation.body_complete = self._observation.response_closed = (
+                    True
+                )
+            if self._trace is not None:
+                self._trace.headers(response)
+                self._trace.wrap_response(response)
             return response
         except Exception as exc:
             self._observation.transport_failed(exc)
+            if self._trace is not None:
+                self._trace.failure(transport_reason(exc))
+            raise
+        except asyncio.CancelledError:
+            if self._trace is not None:
+                self._trace.failure(Reason.CANCELLED)
             raise
 
     async def aclose(self):
         if self._inner is not None:
-            await self._inner.aclose()
+            try:
+                await self._inner.aclose()
+            except BaseException as exc:
+                if self._operation is not None:
+                    self._observation.transport_failed(exc)
+                if self._trace is not None:
+                    self._trace.failure(
+                        Reason.CANCELLED
+                        if isinstance(exc, asyncio.CancelledError)
+                        else Reason.TRANSPORT_CLOSE
+                    )
+                raise
+            else:
+                if self._trace is not None:
+                    self._trace.transport_closed()
 
 
 class DailyGeneration:
@@ -278,6 +325,8 @@ class DailyGeneration:
         *,
         transport_factory=None,
         before_wire=None,
+        trace_scope=None,
+        trace_sink=None,
     ):
         if type(policy) not in (DailyWorkersFreePolicy,):
             raise ValueError("Exact direct Workers Free policy required")
@@ -289,6 +338,30 @@ class DailyGeneration:
         self._before_wire = before_wire
         self.observation = None
         self._busy = False
+        self._trace_scope, self._trace_sink = trace_scope, trace_sink
+        self._trace_owner = None
+        self._wire_trace = None
+        self._trace_parser = ParserOutcome.NOT_RUN
+
+    def bind_trace_claim(self, claim):
+        scope = self._trace_scope
+        if scope is None:
+            return
+        if (claim.due, claim.epoch) != (scope.due, scope.epoch) or (
+            self._trace_owner is not None and self._trace_owner != claim.owner
+        ):
+            self._trace_scope = None
+            self._trace_owner = None
+            return
+        self._trace_owner = claim.owner
+
+    def finish_wire_trace(self, authority, terminal):
+        trace, self._wire_trace = self._wire_trace, None
+        if trace is not None:
+            trace.finish(
+                parser=self._trace_parser, authority=authority, terminal=terminal
+            )
+            trace.emit_once()
 
     async def preflight(self, recipe):
         if (
@@ -334,17 +407,32 @@ class DailyGeneration:
             ):
                 raise ProviderError("Direct Workers Free route denied")
 
-    async def generate(self, recipe, ordinal, admit, *, wire_guard=None):
+    async def generate(
+        self, recipe, ordinal, admit, *, wire_guard=None, operation=None
+    ):
         if self._busy:
             raise ProviderError("Concurrent generation instance use denied")
         self._busy = True
         observation = GenerationObservation()
         self.observation = observation
+        scope = self._trace_scope
+        self._wire_trace = make_trace(
+            (
+                scope.for_claim(self._trace_owner, ordinal, 0 if ordinal == 0 else None)
+                if scope is not None
+                else None
+            ),
+            Phase.CF_CAPTION if ordinal == 0 else Phase.CF_IMAGE,
+            sink=self._trace_sink,
+        )
+        self._trace_parser = ParserOutcome.NOT_RUN
         called = False
         try:
             await self.preflight(recipe)
             kind, route, _, seed = recipe.item(ordinal)
             if await admit() is not True:
+                if self._wire_trace is not None:
+                    self._wire_trace.failure(Reason.PRE_WIRE_DENIED)
                 raise ProviderError("Generation dispatch not confirmed")
 
             async def before_wire():
@@ -359,10 +447,16 @@ class DailyGeneration:
                 text_model=DAILY_PAIR["text"],
                 image_model=DAILY_PAIR["image"],
                 foundation_transport_factory=lambda: _ObservedGenerationTransport(
-                    self._transport_factory, before_wire, observation
+                    self._transport_factory,
+                    before_wire,
+                    observation,
+                    self._wire_trace,
+                    operation,
                 ),
             )
             generator._bind_daily_workers_free(self.policy)
+            if operation is not None:
+                generator._daily_operation_budget = operation
             generator._daily_generation_rejected = lambda reason: setattr(
                 observation, "generation_reason", reason
             )
@@ -392,12 +486,46 @@ class DailyGeneration:
                 else:
                     observation.generation_reason = "generation_result_binding"
                 raise ProviderError("Generation result not bound to dispatch")
-            return item_bytes(ordinal, result, caption_version=recipe.caption_version)
+            data = item_bytes(ordinal, result, caption_version=recipe.caption_version)
+            if operation is not None and operation.remaining <= 0:
+                raise TimeoutError("stock attempt deadline")
+            self._trace_parser = ParserOutcome.ACCEPTED
+            return data
         except CaptionContractError as exc:
             observation.caption_reason = exc.reason
+            self._trace_parser = ParserOutcome.DENIED
+            if self._wire_trace is not None:
+                self._wire_trace.failure(Reason.PARSE)
             raise
         except ImagePayloadError as exc:
             observation.generation_reason = exc.reason
+            self._trace_parser = ParserOutcome.DENIED
+            if self._wire_trace is not None:
+                self._wire_trace.failure(Reason.PARSE)
+            raise
+        except DefinitiveQuotaDeniedError:
+            self._trace_parser = ParserOutcome.DENIED
+            raise
+        except asyncio.CancelledError:
+            if self._wire_trace is not None:
+                self._wire_trace.failure(Reason.CANCELLED)
+            self._trace_parser = ParserOutcome.UNKNOWN
+            raise
+        except Exception:
+            if observation.handler_entered:
+                self._trace_parser = ParserOutcome.UNKNOWN
+                if (
+                    (
+                        observation.caption_reason in REASONS
+                        or observation.generation_reason in GENERATION_REASONS
+                    )
+                    and observation.caption_reason
+                    not in ("caption_body_read", "caption_body_close")
+                    and observation.generation_reason not in ("body_read", "body_close")
+                ):
+                    self._trace_parser = ParserOutcome.DENIED
+                    if self._wire_trace is not None:
+                        self._wire_trace.failure(Reason.PARSE)
             raise
         finally:
             self._busy = False

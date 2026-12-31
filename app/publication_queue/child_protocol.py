@@ -44,6 +44,7 @@ _RUN_NEG = frozenset(
         "admin_prep_post_fence_denied",
         "admin_generation_unresolved",
         "accepted_unverified",
+        "confirmed_unverified",
         "no_known_receipt",
     }
 )
@@ -57,7 +58,28 @@ EXPIRY_OK = frozenset(
         "expiry_untouched",
     }
 )
+AUTH_FAILURES = frozenset({"not_admitted", "auth_unresolved"}) | frozenset(
+    f"auth_{role}_{reason}"
+    for role in ("photo", "reader", "community")
+    for reason in (
+        "denied",
+        "transport",
+        "format",
+        "config",
+        "stale",
+        "principal",
+        "rights",
+        "remote",
+        "timeout",
+    )
+)
+
 _TABLE = {
+    "recovered-ready-proof": (
+        frozenset({"recovered_ready", "recovery_absent"}),
+        frozenset({"not_admitted"}),
+    ),
+    "auth-preflight": (frozenset({"auth_ok"}), AUTH_FAILURES),
     None: (frozenset({"disabled"}), _RUN_NEG),
     "run-once": (_RUN_OK, _RUN_NEG),
     "tick": (_RUN_OK, _RUN_NEG),
@@ -84,7 +106,10 @@ _TABLE = {
         frozenset({"prep_unresolved", "not_admitted"}),
     ),
     "prepare-run": (_RUN_OK, _RUN_NEG),
-    "publication-proof": (frozenset({"confirmed"}), frozenset({"not_admitted"})),
+    "publication-proof": (
+        frozenset({"confirmed"}),
+        frozenset({"not_admitted", "confirmed_unverified", "accepted_unverified"}),
+    ),
     "expiry-reconcile": (
         EXPIRY_OK,
         frozenset(
@@ -182,7 +207,7 @@ def send_prep_ticket(sock, ticket):
     sock.shutdown(socket.SHUT_WR)
 
 
-def read_prep_ticket(sock):
+def read_prep_ticket(sock, *, codec=PrepTicket):
     if (
         sock.family != socket.AF_UNIX
         or sock.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_SEQPACKET
@@ -192,4 +217,4 @@ def read_prep_ticket(sock):
     raw, _, flags, _ = sock.recvmsg(_MAX_PREP_RECEIPT + 1)
     if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or sock.recv(1):
         raise ValueError("invalid prep receipt framing")
-    return PrepTicket.decode(raw)
+    return codec.decode(raw)

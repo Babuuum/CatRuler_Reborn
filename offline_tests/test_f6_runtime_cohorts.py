@@ -164,6 +164,9 @@ def test_parent_never_starts_next_after_native_failure_or_before_cleanup(
         "f6_ci_runtime_cases.json",
     ):
         shutil.copyfile(ROOT / "offline_tests" / name, local / name)
+    (local / "f6_runtime_fixture_resources.sh").write_text(
+        "f6_runtime_memory_ok() { cat >/dev/null; return 0; }\n"
+    )
     podman = bindir / "podman"
     podman.write_text(
         "#!/usr/bin/env bash\ncase \"$2\" in info) echo true;; image) printf '%064d\\n' 0;; *) exit 99;; esac\n"

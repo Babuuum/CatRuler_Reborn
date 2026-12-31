@@ -67,7 +67,7 @@ def _owner_read(directory):
         return _read(directory, live_vk_token=True)
 
 
-def serve(sock, peer, scope, deadline, directory, *, clock=time):
+def serve(sock, peer, scope, deadline, directory, *, clock=time, auth_only=False):
     """The root supervisor owns this effective-peer-checked connection."""
     original = attempt = None
     if not _SCOPE.fullmatch(scope):
@@ -119,7 +119,12 @@ def serve(sock, peer, scope, deadline, directory, *, clock=time):
                     os.close(fd)
             elif original is not None and (
                 (cmd == b"current" and key == (attempt or b"0" * 32))
-                or (cmd == b"bind" and attempt is None and key != b"0" * 32)
+                or (
+                    cmd == b"bind"
+                    and not auth_only
+                    and attempt is None
+                    and key != b"0" * 32
+                )
             ):
                 current = _owner_read(directory)
                 if (

@@ -146,6 +146,7 @@ jobs:
           run_fixture offline_tests/test_admin_prep.py
           run_fixture offline_tests/test_admin02_protocol.py
           run_fixture offline_tests/test_admin02_attestation.py
+          run_fixture offline_tests/test_f6_identity_fixture_resources.py
       - name: Verify the isolated private child handoff and persistent ownership
         run: |
           export FR6_PYTHON="$(poetry env info --executable)"

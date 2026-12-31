@@ -450,3 +450,261 @@ The DB-only expiry tool is not a way to bypass this launch fence.
 Apply `vk-intent-diagnostics-v1.sql` only as a separately authorized stopped-service migration authenticated as the exact existing schema/table owner (not a different DBA or SET ROLE) after a fresh verified backup/isolated restore and old attempt archive. Existing historical rows remain NULL; do not backfill. This additive schema changes catalog and full JSON digests; preserve historical receipts and compare the old explicit column projection. Old code remains compatible; new runtime must fail closed on missing schema or unsupported column-only grants before provider effects. The DBA must independently prove existing table-level worker UPDATE on `vk_intent` and INSERT on `event`, then separately authorize the exact existing worker's INSERT-only grant on `vk_verify_observation` (no role creation, SELECT/UPDATE/DELETE/REFERENCES/ownership). The migration itself grants nothing.
 
 The bounded typed capsule is 111 or 176 bytes, so it can settle with the stock intent atomically without extra critical SQL. Independent successful wall comparison accompanies the stock confirmed event; it is not proof of confirmation until that transaction is authoritative. Optional unmatched verification observations occupy at most eight slots per occurrence and one row per invocation. They are skipped unless the supervisor’s conservative monotonic deadline and both actual child timeouts leave at least three seconds of margin; optional DB checkout/lock/statement/commit is bounded to one second and never retried. Missing evidence, uncertain commit and killed processes remain unknown. Decode with independent target/occurrence/due/attempt/owner/epoch/stage/ordinal/sequence and known-post correlation; never use diagnostics to authorize a request, resend or restart. The payload is closed enums/ranged fields only, never provider body, URL, credentials or arbitrary exception strings. Do not equate missing evidence with no outbound call.
+
+### Temp upload diagnostic V4
+
+`vk-temp-diagnostics-v4.sql` is a separate forward-only stopped-service
+incumbent-owner migration after the exact V1 catalog has been verified, with
+separately approved current backup/isolated restore and explicit recovery
+scope. It changes only `vk_intent_diagnostic_v1` to also allow exact V4
+temp-intent capsules (one GRANT, or GRANT+UPLOAD; 117/188 bytes), preserves
+all historical V3 bytes and the other diagnostic constraints and grants.
+The new runtime readiness requires the exact new catalog; old/new mismatches
+hold before effects. No automatic rollback or repeated migration.
+
+The existing `diagnostic_v3` column intentionally carries either sealed V3 or
+temp-only V4 bytes. V4 adds categorical actual request method, trusted host
+family, invocation-local transport-armed grant URL equivalence (not proof of poster acceptance), bounded Allow and media type
+prefix-family classes (not full MIME parameter validation), and bounded already-read body shape; it contains no raw headers, URL,
+body, material, token, or provider text. The grant comparison is advisory only,
+not an assertion that the provider forbids URL reuse; it retains at most twelve 8 KiB URL paths in process memory until invocation exit and reports incomplete history as unknown. Body shape is not a
+parsed response or server reason. HTTP status remains separate; HTTP405
+is Method Not Allowed, not a proof of upstream cause or an authorization to
+change method, repeat an upload, or replay a publication. Absent evidence
+is unknown. Stock wire behavior, retry rules, settlement and the same atomic
+UPDATE remain unchanged. V3 still applies to save/wall/verification and legacy
+IPC.
+
+### Temp upload V5 and bounded blank acquisition
+
+The strict queue sends each original JPEG as one SDK-style binary multipart
+part named `photo` (filename `image.jpg`, `application/octet-stream`,
+`Content-Transfer-Encoding: binary`); PNG retains its existing single
+`image/png` part. The exact sealed bytes and outer Content-Length are checked
+before the last wire gate. Each strict temporary upload owns its separate
+transport and closes it before evaluating the response; grant/save/wall/read
+paths retain their original scope. No upload URL may be reused within the
+invocation.
+
+A normal temporary response must contain the three required fields. Only
+`photo`, `server` and `hash` are forwarded to save, with canonical positive
+integer/string server normalization. Malformed, duplicate, error/enveloped,
+invalid or empty handles stop. Extra benign fields are never forwarded or
+logged. The only newly permitted acquisition is a fully observed HTTP200 JSON
+object containing exactly those three fields, positive integer server and
+valid nonblank hash, with an empty/whitespace-only photo string. The actual
+private per-reservation transport receipt must prove exact capability
+consumption, inner entry, complete read, response close and owned transport
+close, and no restrictive headers; a fresh committed successor also requires
+the unchanged lease/runtime/supervisor time margin. It never uses an optional
+diagnostic marker alone or the same URL. This shares the existing limit of
+three grant/upload acquisitions per ordinal with the unchanged legacy empty
+HTTP404/500/502/503/504 policy (whose existing decision uses only the status
+and empty body). Only the new BLANK policy additionally rejects restrictive
+response headers. No nonempty HTTP405/500, empty HTTP405, unknown transport
+outcome, malformed success, HTTP401/403/429, save or wall failure gains new
+retry authority. A known HTTP response does not prove that no temporary
+object was created; a fresh grant can leave an orphan.
+
+The separate stopped-service V5 migration changes only the
+`vk_intent_diagnostic_v1` CHECK. Apply only as the authenticated exact current
+owner after separately authorized verified backup/restore and old-attempt
+reconciliation; no grants, columns, triggers, historical backfill or automatic
+rollback. New runtime requires the exact V5 catalog before effects. The
+existing `diagnostic_v3` bytea retains V3/V4 history and adds exact 206-byte
+temp-only V5 GRANT+UPLOAD capsules. V5 adds closed wire/shape/proof/restriction
+categories, not raw request/response data. The sole new durable reason
+`temp_blank` requires a valid correlated V5 and private one-use receipt before
+atomic prior settlement + new reservation. Lost ACK/rollback or missing proof
+never permits another effect. The third eligible failure is terminal. Save,
+wall and verification remain V3. Diagnostics remain advisory for operators;
+never use logged bytes alone to authorize a request. No deployment or live
+provider qualification is implied by isolated tests.
+
+### Publication identity v1: publication and content are separate
+
+The opt-in policy for a **newly approved exact plan** is
+`identity_policy_version=1` and `identity_source_tree=<40-hex source tree>`.
+Legacy plans omit both fields (or carry both null); their original plan hash
+and exact-ordered attachment verification are unchanged. A new approved plan
+covers both fields in its hash. The trusted native bundle seal for that
+policy also contains `source_tree` (in addition to source, image and files),
+which must equal the plan and be verified by the stopped deployment process.
+The supervisor passes that verified value in the sealed provisioning envelope;
+the runtime checks it with source, image, plan and installed database policy.
+
+The separate `vk-identity-ledger-v1.sql` forward migration is stopped-service
+only, under the exact existing schema owner, after a fresh independently
+verified backup and isolated restore. It does not backfill historic
+appointments, reinterpret V3/V4/V5 capsules or grant a new policy to an
+existing occurrence. The admin inserts the policy in the same transaction
+that first materializes the pending roster; subsequent materialization must
+read exactly the existing policy. Apply only the reviewed role grants and
+verify the complete PG16 catalog/constraints/functions/ownership and ACLs.
+The previous binary must not be used over the migrated catalog without a
+separate reviewed compatibility decision. Never remove the ledger to
+downgrade after observations exist.
+
+The stock worker still requires exactly four saved photos before a single
+wall dispatch. A positive wall ACK binds the known VK post ID exactly once,
+as before. The independent reader makes only the existing exact
+`wall.getById` request for that known post. No extra metadata, CDN or hash
+requests are made. It requires the correct group, post, visibility, exact
+caption, four distinct valid final photo refs and a provider post date
+between floor(wall reservation) and ceil(wall ACK finish). The bounded
+stream must be completely read and closed, its owned transport closed, and
+the role must remain current. Duplicate JSON keys, non-finite constants,
+malformed/incomplete framing, stale/late/clock-skewed responses, wrong
+group/post/caption/visibility/photo shape or unknown delivery cannot confirm.
+No replay and no new publication or predecessor release follows an unknown
+wall result or unqualified read.
+
+For a qualified known post, publication is `confirmed` even if VK has
+changed one or more attachment references. Content identity is
+`exact_ref_match` only for exact **ordered signed owner/positive photo ID**
+pairs; otherwise it is `unverified` (`refs_differ`). Neither a permutation,
+visual resemblance nor the number of images proves content equivalence.
+There is no byte-comparison or perceptual fallback in this version. Never
+infer a content contradiction or deletion from a missing source reference.
+Wrong independently observed group, caption, timestamp, visibility or
+invalid attachment shape is a failed publication proof, not an accepted
+substitute. The historical post 195 stays accepted/unverified; the separate
+archive mechanism, if needed, does not retroactively confirm it.
+
+The private one-use read ticket binds the original known post, lease,
+invocation and wall ACK timestamps. The queue checks the exact policy and
+bounded observation budget, atomically reserves the sole immutable START,
+and issues a private ticket only after the actual START transaction commit
+acknowledges. The reader clock must be at or after that DB START, and the
+lease, parent/runtime monotonic bound, current role and appointment deadline
+must still admit the actual inner request and its final recording. Only the
+exact authenticated `catruler_queue_worker` has the new routine authority.
+An accepted occurrence on restart never automatically acquires another read
+in either role configuration. The new receipt stores
+closed proof bits (actual inner entered, full body and response closed,
+owned transport closed, role current), wall/reader timing, ordered observed
+signed references or none, expected digest of four ordered big-endian
+signed 64-bit owner/photo pairs, exact caption digest and source/tree/build.
+The restricted worker has no direct ledger write or unrestricted SELECT;
+the scoped database routine validates the stored policy/run/wall ACK,
+expected digest and proof shape, then inserts the append-only receipt,
+accepted-to-confirmed CAS, event and immutable TERMINAL lifecycle marker in
+one locked transaction. Known unqualified outcomes may instead record a
+negative receipt or one typed no-receipt terminal; an unacknowledged START,
+unknown recorder dispatch/commit, expired lease or cancelled process can
+leave START-only unresolved and never authorizes another read or terminal
+guess. START is not evidence that the remote request entered. The database
+cannot cryptographically authenticate a VK response: trusted in-process
+reader custody is a mandatory additional gate. A lost commit ACK is not
+authority for another read or post. The new path never emits fake legacy
+`MATCH`, `PHOTOS_OK` or `CONFIRMED` capsule marks. Existing V5 temporary
+upload recovery, free caps and parent/runtime/lease deadlines are unchanged.
+
+For an approved split-policy slot the publication proof and predecessor
+checks require the matching authoritative ledger. The indexed promotion
+observation view describes historical observation only, never current
+eligibility or permission to send; absent/legacy evidence is not fabricated.
+
+Critical event evidence inventory for independent acceptance (not a line
+coverage metric): occurrence scheduling, preparation claim/start/ready,
+photo grant/temp/save intent reserve and exact close, wall intent reservation,
+actual wall entry, positive wall ACK or uncertainty, independent known-post
+committed read START, actual inner entry/full body/response close/transport close/current role, new ledger and terminal
+append, atomic confirmation CAS/event, predecessor release or denial, exact
+retirement dispatch/readback. Durable event/intent rows, V5/V3 capsules for
+their original meaning, the new proof bits/ledger and supervisor's closed
+result are correlated by occurrence/run/invocation. Require all critical
+classes and at least 90% of all enumerated expected emissions in the
+independent test matrix, including negative cases. A timeout/cancellation
+without a valid receipt is explicitly unverified, not fabricated proof.
+Neither tokens/access keys nor raw media/response/URLs/caption text belong
+in diagnostic logs; stored caption/reference data is restricted queue data.
+
+
+### Advisory provider wire trace v1
+
+Only the trusted non-preflight resolver for a slot explicitly approved with
+`identity_policy_version=1` enables the fixed local provider wire sink. Legacy
+and default runtimes do not send these supplemental records. Each record is
+one actual active-route phase: Cloudflare subscriptions, caption, image;
+GigaChat OAuth and completion; OpenRouter key, model and completion. No dormant
+route is enabled by tracing.
+
+A trace is scoped to the real occurrence, UTC due, epoch and plan hash; the
+invocation is included only when present. Billing starts before the claim and
+has no fabricated owner/ordinal/rank. After claim, the actual owner/ordinal/rank
+bind inference; OpenRouter key/model reads are separately marked rank admission
+and share only the actual client-close evidence. One local random trace nonce
+is not a provider, claim, or publication ID. The trace never authorizes a wire
+operation or substitutes for a durable reservation, receipt or history row.
+
+In-memory milestones describe actual inner entry, bounded HTTP metadata,
+natural body completion, successful underlying response/transport close and
+terminal parser/authority status. `business_decision` reports the existing
+operation decision; `terminal` is the effective evidence outcome and remains
+UNKNOWN for missing, contradictory, partial, interrupted or incomplete wire
+evidence. Only a proved pre-wire denial can be denied without observed entry.
+A prebuffered, abandoned or failing stream cannot fabricate completion.
+
+Only after the existing safe terminal decision (and observed DB acknowledgement
+where applicable) is one bounded canonical JSON record attempted through the
+fixed local nonblocking Unix datagram journal sink (`/run/systemd/journal/socket`,
+`SYSLOG_IDENTIFIER=catruler-provider-wire`, `PRIORITY=6`, maximum packet 8192 B).
+No retry, alternate sink, new provider request, extra body read/close, or detached
+cleanup is created. Drop/overflow/unavailable sink means supplemental evidence
+is missing, not permission to retry; a successful local datagram send is not
+proof of durable journald retention. Deployment must separately qualify effective
+read-only journal access and retention before claiming production delivery.
+Secrets, headers/URLs, provider bodies, prompts, captions, media and raw exception
+strings are never emitted. Existing free caps, route decisions, time budgets,
+queue transactions and authoritative publication policy remain unchanged.
+
+### Marked stock: VK admission before provider work
+
+For a marked slot the supervisor first checks the protected queue-only recovery
+receipt, then spends a separate root-private per-plan `auth-intent` before the
+bounded `auth-preflight` child. The latter gets the exact scoped photo broker,
+reader and community grants, not a provider/billing token or stock authority.
+It checks the photo principal/capability, reader anchor, and the community
+principal and named wall permission by read-only VK methods. It never uploads
+photo bytes or calls `wall.post`. A denied/stale/unclear result cannot claim a
+preparation ticket or debit generation. The durable intent is not a permission
+to retry: an existing marker after interruption requires a new separately
+admitted occurrence. The due child independently rechecks authorization;
+preflight success is not a guarantee of later valid credentials or publication.
+
+The designated manual token is still updated only by its owner, in the existing
+private `token.txt` file and with its existing path/owner/mode. No automatic VK
+ID rotation or fallback token is implicitly authorized by this queue.
+
+### Single-use recovery of an expired, fully prepared, unstarted marked slot
+
+The owner-only additive `stock-ready-transfer-v1.sql` migration and
+`tools/catruler_queue_ready_transfer.py` are for a **single explicit fresh
+occurrence** when the old source is `missed`, has exact elapsed expiry evidence,
+all five finalized ready materials and ordered unique frame/pixel hashes, and
+no VK intent, upload/save/run/read, accepted post or other ambiguous effect.
+This is not a retry of an `unknown` attempt. Do not recover a source with
+ambiguous history, missing material, a later competing slot or an already
+consumed transfer receipt.
+
+The owner transaction must bind the old and new exact plans, protected database
+identity, operation UUID, material digest and root ledger. It retires/disarms
+the source and seals the new marker-backed READY material without new generation
+rows, attempts, provider authority or debits. At claim the new worker must verify
+the exact receipt; all existing strict multipart and exact ordered source/wall
+reference checks remain required. An identical committed operation is readback
+only. Never repair an ambiguous commit by manually changing the plan or ledger.
+The one recovery destination receives an exact immutable `incident` retention
+hold (no destination generation rows exist); the ordinary retention cursor
+continues past it. No chained transfer or broadening of the old source's scope.
+
+This additive recovery mode is gated by independent exact catalog fingerprints
+for the bare queue mode; partial installations, unexpected grants/definitions,
+or unsupported recovery/admin combinations fail closed. Legacy bare/admin and
+ordinary stock modes preserve their existing catalog checks. Perform owner
+migration only on the separately reviewed exact target and after all workers
+are stopped. Preserve the existing old database and receipts. Actual release
+acceptance requires independent synthetic negative/positive tests, exact
+PostgreSQL catalog and ACL evidence and a single real verified publication after
+valid credentials and budget are independently established.

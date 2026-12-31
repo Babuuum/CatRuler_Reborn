@@ -107,6 +107,8 @@ def store_one(sock, db, *, peer_allowed=supervisor_peer):
         if not peer_allowed(peer):
             return False
         packet = decode_capsule(raw)
+        if packet.version in (4, 5):
+            return False
         with db:
             inserted = db.execute(
                 """

@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from hmac import compare_digest
+from uuid import uuid4
 
 import httpx
 
@@ -21,6 +22,13 @@ from .domain import digest
 from .generation_adapter import (
     _ObservedGenerationTransport,
     item_bytes,
+)
+from .provider_wire_trace import (
+    ParserOutcome,
+    Phase,
+    Reason,
+    make_trace,
+    transport_reason,
 )
 
 OPEN_MODEL = "z-ai/glm-5.3:free"
@@ -135,9 +143,50 @@ def _unique(values):
     return result
 
 
-async def _open_metadata(factory, token, role):
+class _MetadataTraceTransport(httpx.AsyncBaseTransport):
+    def __init__(self, inner, traces):
+        self._inner, self._traces = inner, traces
+        self._entered = []
+
+    async def handle_async_request(self, request):
+        phase = {KEY_URL: Phase.OR_KEY, MODEL_URL: Phase.OR_MODEL}.get(str(request.url))
+        trace = self._traces.get(phase)
+        if trace is not None:
+            self._entered.append(trace)
+            trace.enter()
+        try:
+            response = await self._inner.handle_async_request(request)
+        except BaseException as exc:
+            if trace is not None:
+                trace.failure(transport_reason(exc))
+            raise
+        if trace is not None:
+            trace.headers(response)
+            trace.wrap_response(response)
+        return response
+
+    async def aclose(self):
+        try:
+            await self._inner.aclose()
+        except BaseException as exc:
+            for trace in self._entered:
+                trace.failure(
+                    Reason.CANCELLED
+                    if isinstance(exc, asyncio.CancelledError)
+                    else Reason.TRANSPORT_CLOSE
+                )
+            raise
+        else:
+            for trace in self._entered:
+                trace.transport_closed()
+
+
+async def _open_metadata(factory, token, role, *, traces=None, parsers=None):
+    inner = factory()
+    if traces:
+        inner = _MetadataTraceTransport(inner, traces)
     async with httpx.AsyncClient(
-        transport=factory(),
+        transport=inner,
         trust_env=False,
         follow_redirects=False,
         timeout=httpx.Timeout(4),
@@ -167,7 +216,19 @@ async def _open_metadata(factory, token, role):
                     if len(raw) + len(part) > 32768:
                         raise CaptionDeniedError("openrouter_metadata")
                     raw.extend(part)
-                return json.loads(raw, object_pairs_hook=_unique)["data"]
+                phase = Phase.OR_KEY if url == KEY_URL else Phase.OR_MODEL
+                try:
+                    data = json.loads(raw, object_pairs_hook=_unique)["data"]
+                except Exception:
+                    if parsers is not None:
+                        parsers[phase] = ParserOutcome.DENIED
+                        trace = traces.get(phase)
+                        if trace is not None:
+                            trace.failure(Reason.PARSE)
+                    raise
+                if parsers is not None:
+                    parsers[phase] = ParserOutcome.ACCEPTED
+                return data
 
         key = await read(KEY_URL)
         counters = key["free_model_daily_requests"]
@@ -184,6 +245,11 @@ async def _open_metadata(factory, token, role):
         ):
             raise CaptionDeniedError("openrouter_zero_cap_unverified")
         if remaining == 0:
+            if traces is not None:
+                model_trace = traces.get(Phase.OR_MODEL)
+                if model_trace is not None:
+                    model_trace.failure(Reason.PRE_WIRE_DENIED)
+                    parsers[Phase.OR_MODEL] = ParserOutcome.NOT_RUN
             raise CaptionDeniedError(AdmissionReason.FREE_QUOTA_EMPTY)
         model = await read(MODEL_URL)
         if model.get("id") != OPEN_MODEL or not _zero_pricing(model.get("pricing")):
@@ -209,11 +275,26 @@ class CaptionChoice:
 
 
 class CaptionFallback:
-    def __init__(self, account, giga, openrouter, factory, before_wire, *, clock=None):
+    def __init__(
+        self,
+        account,
+        giga,
+        openrouter,
+        factory,
+        before_wire,
+        *,
+        clock=None,
+        trace_scope=None,
+        trace_sink=None,
+    ):
         self._roles = (None, giga, openrouter)
         self._factory = factory
         self._before_wire = before_wire
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._trace_scope, self._trace_sink = trace_scope, trace_sink
+        self._trace_owner = None
+        self._metadata_traces, self._metadata_parsers = {}, {}
+        self._inference_traces, self._inference_parsers = {}, {}
         self.choices = tuple(
             CaptionChoice(
                 rank,
@@ -250,6 +331,52 @@ class CaptionFallback:
             ).encode()
         )
 
+    def bind_trace_claim(self, claim):
+        scope = self._trace_scope
+        if scope is None:
+            return
+        if (claim.due, claim.epoch) != (scope.due, scope.epoch) or (
+            self._trace_owner is not None and self._trace_owner != claim.owner
+        ):
+            self._trace_scope = None
+            self._trace_owner = None
+            return
+        self._trace_owner = claim.owner
+
+    def _trace(self, phase, rank, *, admission=False, client_nonce=None):
+        scope = self._trace_scope
+        return make_trace(
+            (
+                scope.for_claim(self._trace_owner, 0, rank, admission=admission)
+                if scope is not None
+                else None
+            ),
+            phase,
+            client_nonce=client_nonce,
+            sink=self._trace_sink,
+        )
+
+    @staticmethod
+    def _finish_traces(traces, parsers, authority, terminal):
+        for phase, trace in traces.items():
+            if trace is not None:
+                trace.finish(
+                    parser=parsers.get(phase, ParserOutcome.UNKNOWN),
+                    authority=authority,
+                    terminal=terminal,
+                )
+                trace.emit_once()
+
+    def finish_admission_trace(self, authority, terminal):
+        traces, self._metadata_traces = self._metadata_traces, {}
+        parsers, self._metadata_parsers = self._metadata_parsers, {}
+        self._finish_traces(traces, parsers, authority, terminal)
+
+    def finish_inference_trace(self, authority, terminal):
+        traces, self._inference_traces = self._inference_traces, {}
+        parsers, self._inference_parsers = self._inference_parsers, {}
+        self._finish_traces(traces, parsers, authority, terminal)
+
     def deadline(self, claim):
         return min(self._clock() + CAPTION_BUDGET, claim.due - IMAGE_RESERVE)
 
@@ -278,7 +405,30 @@ class CaptionFallback:
         if rank == 2:
             try:
                 async with asyncio.timeout(7):
-                    await _open_metadata(self._factory, token, role)
+                    if self._trace_scope is not None and self._trace_sink is not None:
+                        # Telemetry allocation must not affect metadata admission.
+                        self._metadata_traces = {}
+                        self._metadata_parsers = {}
+                        try:
+                            client_nonce = uuid4()
+                            self._metadata_traces = {
+                                phase: self._trace(
+                                    phase, 2, admission=True, client_nonce=client_nonce
+                                )
+                                for phase in (Phase.OR_KEY, Phase.OR_MODEL)
+                            }
+                        except Exception:
+                            self._metadata_traces = {}
+                    if any(self._metadata_traces.values()):
+                        await _open_metadata(
+                            self._factory,
+                            token,
+                            role,
+                            traces=self._metadata_traces,
+                            parsers=self._metadata_parsers,
+                        )
+                    else:
+                        await _open_metadata(self._factory, token, role)
             except CaptionDeniedError as exc:
                 reason = (
                     AdmissionReason.FREE_QUOTA_EMPTY
@@ -303,6 +453,59 @@ class CaptionFallback:
     async def infer(
         self, choice, prompt, auth, deadline, observation, *, caption_version=1
     ):
+        phase = Phase.GIGA_COMPLETION if choice.rank == 1 else Phase.OR_COMPLETION
+        self._inference_traces = {phase: self._trace(phase, choice.rank)}
+        if choice.rank == 1:
+            self._inference_traces[Phase.GIGA_OAUTH] = self._trace(Phase.GIGA_OAUTH, 1)
+        self._inference_parsers = {}
+        try:
+            result = await self._infer(
+                choice,
+                prompt,
+                auth,
+                deadline,
+                observation,
+                caption_version=caption_version,
+            )
+            self._inference_parsers[phase] = ParserOutcome.ACCEPTED
+            return result
+        except CaptionContractError:
+            self._inference_parsers[phase] = ParserOutcome.DENIED
+            trace = self._inference_traces.get(phase)
+            if trace is not None:
+                trace.failure(Reason.PARSE)
+            raise
+        except credential_text.CredentialRouteError as exc:
+            actual_phase = (
+                phase
+                if observation.handler_entered or choice.rank != 1
+                else Phase.GIGA_OAUTH
+            )
+            # Only exact closed parser failures from the existing credential
+            # adapter are observed; no exception text leaves the process.
+            if exc.args in (
+                ("invalid_access_token",),
+                ("invalid_token_expiry",),
+                ("invalid_upstream_json",),
+                ("no_complete_text",),
+            ):
+                trace = self._inference_traces.get(actual_phase)
+                if trace is not None and trace.entered:
+                    self._inference_parsers[actual_phase] = ParserOutcome.DENIED
+                    trace.failure(Reason.PARSE)
+            raise
+        except asyncio.CancelledError:
+            for trace in self._inference_traces.values():
+                if trace is not None:
+                    trace.failure(Reason.CANCELLED)
+            raise
+        finally:
+            if choice.rank == 1 and observation.handler_entered:
+                self._inference_parsers[Phase.GIGA_OAUTH] = ParserOutcome.ACCEPTED
+
+    async def _infer(
+        self, choice, prompt, auth, deadline, observation, *, caption_version=1
+    ):
         token, proof_end = auth
         role = self._roles[choice.rank]
         seen = set()
@@ -313,6 +516,8 @@ class CaptionFallback:
                 choice.rank, self._clock()
             ):
                 raise CaptionDeniedError("caption_deadline")
+
+        oauth_trace = self._inference_traces.get(Phase.GIGA_OAUTH)
 
         class Fixed(_ObservedGenerationTransport):
             async def handle_async_request(self, request):
@@ -332,11 +537,30 @@ class CaptionFallback:
                     # OAuth metadata is not the actual inference handler.
                     await before()
                     inner = self._factory()
+                    if oauth_trace is not None:
+                        oauth_trace.enter()
                     try:
                         reply = await inner.handle_async_request(request)
-                    except BaseException:
-                        await inner.aclose()
+                    except BaseException as exc:
+                        if oauth_trace is not None:
+                            oauth_trace.failure(transport_reason(exc))
+                        try:
+                            await inner.aclose()
+                        except BaseException as close_exc:
+                            if oauth_trace is not None:
+                                oauth_trace.failure(
+                                    Reason.CANCELLED
+                                    if isinstance(close_exc, asyncio.CancelledError)
+                                    else Reason.TRANSPORT_CLOSE
+                                )
+                            raise
+                        else:
+                            if oauth_trace is not None:
+                                oauth_trace.transport_closed()
                         raise
+                    if oauth_trace is not None:
+                        oauth_trace.headers(reply)
+                        oauth_trace.wrap_response(reply)
                     # Keep same transport alive until the OAuth result has
                     # been consumed by the fixed credential adapter.
                     self._oauth_inner = inner
@@ -347,11 +571,30 @@ class CaptionFallback:
                 await super().aclose()
                 oauth = getattr(self, "_oauth_inner", None)
                 if oauth is not None:
-                    await oauth.aclose()
+                    try:
+                        await oauth.aclose()
+                    except BaseException as exc:
+                        if oauth_trace is not None:
+                            oauth_trace.failure(
+                                Reason.CANCELLED
+                                if isinstance(exc, asyncio.CancelledError)
+                                else Reason.TRANSPORT_CLOSE
+                            )
+                        raise
+                    else:
+                        if oauth_trace is not None:
+                            oauth_trace.transport_closed()
                     self._oauth_inner = None
 
         # The nested class owns an explicit parent-independent factory.
-        transport = Fixed(self._factory, before, observation)
+        transport = Fixed(
+            self._factory,
+            before,
+            observation,
+            self._inference_traces.get(
+                Phase.GIGA_COMPLETION if choice.rank == 1 else Phase.OR_COMPLETION
+            ),
+        )
         if choice.rank == 1:
             val = await credential_text.gigachat_text(
                 prompt,

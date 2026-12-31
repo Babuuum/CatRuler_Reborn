@@ -448,6 +448,21 @@ def test_one_exact_admin_real_supervisor_cli_pg_and_leaf(monkeypatch):
                 await asyncio.sleep((next_day - db_now).total_seconds() + 0.2)
             async with scope(f, 4) as (administrator, worker, _, spec, e, env):
                 role = spec.db_role
+                # Fresh composition has both independently installed schemas.
+                # Qualify the exact additive compatibility migration, rather than
+                # removing the historical admin fence to satisfy readiness.
+                compat = (
+                    ROOT / "deploy/catruler-queue/photo-retention-admin-compat-v1.sql"
+                ).read_text()
+                async with f.engine.begin() as conn:
+                    raw = await conn.get_raw_connection()
+                    await raw.driver_connection.execute(
+                        "\n".join(
+                            line
+                            for line in compat.splitlines()
+                            if line not in ("BEGIN;", "COMMIT;")
+                        )
+                    )
                 app_role = "app_" + uuid4().hex
                 app_password = uuid4().hex
                 key = Fernet.generate_key()
@@ -489,11 +504,65 @@ def test_one_exact_admin_real_supervisor_cli_pg_and_leaf(monkeypatch):
                     f"GRANT UPDATE(saved,photo_owner,photo_id,requires_access_key) ON publication_f6.vk_item TO {role}",
                     f"GRANT UPDATE ON publication_f6.vk_intent TO {role}",
                     f"REVOKE SELECT ON publication_f6.vk_verify_observation FROM {role}",
+                    f"REVOKE SELECT ON publication_f6.vk_identity_observation,publication_f6.vk_identity_read_lifecycle,publication_f6.vk_identity_promotion_observed FROM {role}",
+                    f"REVOKE SELECT ON publication_f6.photo_retention_scope,publication_f6.photo_retention_hold,publication_f6.photo_retention_receipt,publication_f6.photo_retention_confirmed_proof FROM {role}",
                     f"GRANT INSERT ON publication_f6.vk_verify_observation TO {role}",
                     f"GRANT INSERT ON publication_f6.generation_diagnostic TO {role}",
                 ):
                     await f.sql(statement)
                 async with worker.begin() as conn:
+                    from app.publication_queue.vk_queue import identity_schema_ready
+
+                    identity_grants = (
+                        await conn.execute(
+                            text(
+                                """SELECT
+                            current_user=session_user,
+                            has_table_privilege('publication_f6.vk_identity_policy','SELECT'),
+                            has_table_privilege('publication_f6.vk_identity_confirmed','SELECT'),
+                            has_table_privilege('publication_f6.vk_identity_observation','SELECT'),
+                            has_any_column_privilege('publication_f6.vk_identity_observation','SELECT'),
+                            has_table_privilege('publication_f6.vk_identity_read_lifecycle','SELECT'),
+                            has_any_column_privilege('publication_f6.vk_identity_read_lifecycle','SELECT'),
+                            has_table_privilege('publication_f6.vk_identity_promotion_observed','SELECT'),
+                            has_any_column_privilege('publication_f6.vk_identity_promotion_observed','SELECT')"""
+                            )
+                        )
+                    ).one()
+                    assert tuple(identity_grants) == (
+                        True,
+                        True,
+                        True,
+                        False,
+                        False,
+                        False,
+                        False,
+                        False,
+                        False,
+                    )
+                    assert (
+                        await conn.execute(text("SELECT current_user"))
+                    ).scalar_one() == role
+                    retention_grants = (
+                        await conn.execute(
+                            text(
+                                """SELECT c.relname,
+                            has_table_privilege(c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES'),
+                            has_any_column_privilege(c.oid,'SELECT,INSERT,UPDATE,REFERENCES')
+                            FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                            WHERE n.nspname='publication_f6' AND c.relname IN
+                              ('photo_retention_scope','photo_retention_hold','photo_retention_receipt','photo_retention_confirmed_proof')
+                            ORDER BY c.relname"""
+                            )
+                        )
+                    ).all()
+                    assert [tuple(row) for row in retention_grants] == [
+                        ("photo_retention_confirmed_proof", False, False),
+                        ("photo_retention_hold", False, False),
+                        ("photo_retention_receipt", False, False),
+                        ("photo_retention_scope", False, False),
+                    ]
+                    assert await identity_schema_ready(conn, require_writer=False)
                     grants = (
                         await conn.execute(
                             text(

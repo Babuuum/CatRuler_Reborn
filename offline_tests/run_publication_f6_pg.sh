@@ -6,11 +6,15 @@ py="${FR6_PYTHON:-python3.13}"
 if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --runtime-durable || "${1:-}" == --admin-prep-durable || "${1:-}" == --admin-unstarted-durable || "${1:-}" == --dba-retirement-local-durable || "${1:-}" == --admin02-retirement-durable || "${1:-}" == --dba-admin02-retirement-local-durable ]]; then
   reporter_args=()
   cohort= lane= anchor= boot=
-  pod=(podman --remote=false)
-  test "$("${pod[@]}" info --format '{{.Host.Security.Rootless}}')" = true
+  pgdata_size=256m
   if [[ "$1" == --runtime-durable ]]; then
+    source offline_tests/f6_runtime_fixture_resources.sh
+    f6_runtime_memory_ok </proc/meminfo || { echo F6_RUNTIME_MEMORY_HOLD >&2; exit 2; }
+    pgdata_size=512m
     source offline_tests/f6_pg_owner_proof.sh
   fi
+  pod=(podman --remote=false)
+  test "$("${pod[@]}" info --format '{{.Host.Security.Rootless}}')" = true
   if [[ "$1" == --runtime-durable && "${2:-}" == --safe-ci-cohort && $# == 5 ]]; then
     [[ "${REVIEW_SHA:-}" =~ ^[0-9a-f]{40}$ && "$3" =~ ^[ABC]$ ]]
     cohort=$3 image=$4 lane=$5
@@ -76,9 +80,12 @@ if [[ "${1:-}" == --vk-durable || "${1:-}" == --gen-durable || "${1:-}" == --run
   pass=$("$py" -B -c 'import secrets; print(secrets.token_hex(24))')
   marker=$("$py" -B -c 'import secrets; print(secrets.token_hex(24))')
   [[ "$pass" =~ ^[a-f0-9]{48}$ && "$marker" =~ ^[a-f0-9]{48}$ && "$pass" != "$marker" ]]
+  if [[ "$1" == --runtime-durable ]]; then
+    f6_runtime_memory_ok </proc/meminfo || { echo F6_RUNTIME_MEMORY_HOLD >&2; exit 2; }
+  fi
   POSTGRES_PASSWORD="$pass" timeout --kill-after=2 20 "${pod[@]}" run \
     --pull=never --detach --cidfile "$work/cid" --label io.catruler.test=vk-durable \
-    --tmpfs /var/lib/postgresql/data:rw,size=256m -p 127.0.0.1::5432 \
+    --tmpfs "/var/lib/postgresql/data:rw,size=$pgdata_size" -p 127.0.0.1::5432 \
     -e POSTGRES_DB=vk_test -e POSTGRES_USER=vk_owner -e POSTGRES_PASSWORD \
     "$image" >/dev/null
   cid=$(<"$work/cid")
@@ -143,6 +150,11 @@ from collections import Counter, defaultdict
 minimum = {
     "f6_tests/test_vk_durable.py": 25,
     "f6_tests/test_vk_diagnostic_db.py": 30,
+    "f6_tests/test_vk_temp_diagnostics_v4.py": 14,
+    "f6_tests/test_vk_temp_blank_v5.py": 26,
+    "f6_tests/test_vk_blank_db_v5.py": 8,
+    "f6_tests/test_vk_identity_v1.py": 58,
+    "f6_tests/test_vk_identity_db_composed.py": 4,
     "f6_tests/test_vk_adapter.py": 162,
     "tests/test_vk_upload_retry.py": 1,
     "offline_tests/test_vk_gallery_once.py": 1,
@@ -155,6 +167,10 @@ if sys.argv[1] == "--gen-durable":
         "f6_tests/test_caption_projection_v2.py": 11,
         "f6_tests/test_caption_body_v3.py": 30,
         "f6_tests/test_shared_response_body.py": 48,
+        "f6_tests/test_provider_wire_trace.py": 70,
+        "f6_tests/test_provider_wire_integration.py": 31,
+        "f6_tests/test_provider_wire_resolver.py": 4,
+        "f6_tests/test_provider_wire_pg.py": 5,
     }
 if sys.argv[1] == "--admin-prep-durable":
     minimum = {"f6_tests/test_admin_prep_pg.py": 16}
@@ -234,6 +250,25 @@ if sys.argv[1] == "--dba-retirement-local-durable" and len(collected) != 5:
     raise SystemExit("Local DBA UNIX fixture must collect exactly 5 required cases")
 if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_diagnostic_db.py"] != 30:
     raise SystemExit("Native VK diagnostic fixture must collect exactly 30 required cases")
+if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_temp_diagnostics_v4.py"] != 14:
+    raise SystemExit("Temp V4 diagnostic fixture must collect exactly 14 required cases")
+if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_temp_blank_v5.py"] != 26:
+    raise SystemExit("Temp V5 composed fixture must collect exactly 26 required cases")
+if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_blank_db_v5.py"] != 8:
+    raise SystemExit("Temp V5 DB fixture must collect exactly 8 required cases")
+if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_identity_v1.py"] != 58:
+    raise SystemExit("Identity V1 composed fixture must collect exactly 58 required cases")
+if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_identity_db_composed.py"] != 4:
+    raise SystemExit("Identity V1 DB composed fixture must collect exactly 4 required cases")
+if sys.argv[1] == "--gen-durable" and any(
+    counts[path] != expected for path, expected in {
+        "f6_tests/test_provider_wire_trace.py": 70,
+        "f6_tests/test_provider_wire_integration.py": 31,
+        "f6_tests/test_provider_wire_resolver.py": 4,
+        "f6_tests/test_provider_wire_pg.py": 5,
+    }.items()
+):
+    raise SystemExit("Provider wire trace fixture did not collect every required exact case")
 if (status or problems or len(collected) != len(set(collected))
         or set(counts) != set(minimum)
         or any(counts[path] < count for path, count in minimum.items())

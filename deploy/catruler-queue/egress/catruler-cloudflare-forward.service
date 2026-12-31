@@ -1,0 +1,21 @@
+[Unit]
+Description=Optional fixed Cloudflare reverse SSH forward (Fedora user)
+After=network-online.target
+Wants=network-online.target
+
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I -B %h/.config/catruler-egress/guard.py forward %h/.config/catruler-egress/forward.json %t/catruler-cloudflare-forward
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=10
+KillMode=control-group
+RuntimeDirectory=catruler-cloudflare-forward
+RuntimeDirectoryMode=0700
+NoNewPrivileges=yes
+UMask=0077
+StandardOutput=null
+StandardError=null

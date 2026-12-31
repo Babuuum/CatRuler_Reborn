@@ -1,0 +1,41 @@
+[Unit]
+Description=CatRuler durable publication queue (explicit bounded roster)
+After=network-online.target docker.service time-sync.target catruler-cloudflare.socket
+Requires=catruler-cloudflare.socket
+BindsTo=catruler-cloudflare.socket
+Wants=network-online.target time-sync.target
+ConditionPathExists=/etc/catruler-queue/plan.json
+
+[Service]
+Type=simple
+BindReadOnlyPaths=/etc/catruler-queue/egress/hosts:/etc/hosts
+ExecStartPre=/usr/bin/python3 -I -B /opt/catruler-queue/release/deploy/catruler-queue/egress/guard.py queue
+Group=root
+WorkingDirectory=/opt/catruler-queue/release
+ExecStart=/opt/catruler-queue/release/venv/bin/python -s -B -m tools.catruler_queue_supervisor
+RuntimeDirectory=catruler-queue
+LoadCredential=cloudflare-existing:/home/babuuum/.local/share/catruler-pilot-private-v1-generation/cloudflare.env
+RuntimeDirectoryMode=0700
+StateDirectory=catruler-queue
+StateDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+UMask=0077
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=10s
+TimeoutStopSec=10s
+KillMode=mixed
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=journal
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

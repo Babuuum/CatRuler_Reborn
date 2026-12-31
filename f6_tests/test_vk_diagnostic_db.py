@@ -407,7 +407,6 @@ def test_pg_additive_migration_idempotent_and_drift(cluster):  # noqa: F811
     from pathlib import Path
 
     from app.publication_queue.vk_queue import (
-        _DIAGNOSTIC_CATALOG_SHA,
         diagnostic_catalog_sha,
     )
     from f6_tests.test_vk_durable import scenario
@@ -439,7 +438,10 @@ def test_pg_additive_migration_idempotent_and_drift(cluster):  # noqa: F811
                 raw = (await conn.get_raw_connection()).driver_connection
                 await raw.execute(migration)
             async with f.engine.begin() as conn:
-                assert await diagnostic_catalog_sha(conn) == _DIAGNOSTIC_CATALOG_SHA
+                assert (
+                    await diagnostic_catalog_sha(conn)
+                    == "b8a07de04f855a432affcd6d91f7c3d338397a0d115a5cb9389ce4656febb600"
+                )
             assert (
                 await f.sql("SELECT seq,target,due,at,kind FROM publication_f6.event")
             ).all() == original
@@ -581,7 +583,6 @@ def test_pg_split_owner_migration_requires_incumbent(cluster):  # noqa: F811
     from sqlalchemy.ext.asyncio import create_async_engine
 
     from app.publication_queue.vk_queue import (
-        _DIAGNOSTIC_CATALOG_SHA,
         diagnostic_catalog_sha,
     )
     from f6_tests.test_vk_durable import scenario
@@ -634,7 +635,10 @@ def test_pg_split_owner_migration_requires_incumbent(cluster):  # noqa: F811
                 raw = (await conn.get_raw_connection()).driver_connection
                 await raw.execute(migration)
             async with incumbent.begin() as conn:
-                assert await diagnostic_catalog_sha(conn) == _DIAGNOSTIC_CATALOG_SHA
+                assert (
+                    await diagnostic_catalog_sha(conn)
+                    == "b8a07de04f855a432affcd6d91f7c3d338397a0d115a5cb9389ce4656febb600"
+                )
             assert (
                 await f.sql(
                     "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid='publication_f6.vk_verify_observation'::regclass"
@@ -714,10 +718,13 @@ def test_invalid_parent_hint_does_not_change_stock_child_token():
 @pytest.mark.asyncio
 async def test_inner_timeout_can_only_shorten_parent_observation_budget():
     import asyncio
+    from datetime import UTC, datetime
 
     from app.publication_queue.runtime import Runtime
+    from f6_tests.test_queue_supervisor import plans
 
-    runtime = Runtime(None, None, None, None)
+    legacy, _ = plans(datetime.now(UTC))
+    runtime = Runtime(legacy.control, None, None, None)
     observed = []
 
     async def stock_once(**kwargs):

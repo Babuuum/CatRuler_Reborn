@@ -1,0 +1,19 @@
+[Unit]
+Description=Fixed loopback Cloudflare relay
+Requires=catruler-cloudflare.socket
+After=catruler-cloudflare.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:18443
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+StandardOutput=null
+StandardError=null

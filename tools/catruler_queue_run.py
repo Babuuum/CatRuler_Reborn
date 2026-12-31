@@ -5,7 +5,7 @@ import asyncio
 import json
 import os
 import socket
-from datetime import datetime
+from datetime import UTC, datetime
 from time import monotonic_ns
 from uuid import UUID, uuid4
 
@@ -26,7 +26,9 @@ from app.publication_queue.deployment_resolver import (
     resolve_runtime,
 )
 from app.publication_queue.expiry import reconcile
-from app.publication_queue.runtime import Runtime, RuntimeSpec
+from app.publication_queue.runtime import DERIVATIVE_FIELDS, Runtime, RuntimeSpec
+from app.publication_queue.stock_ticket import MARKER, read_stock_ticket
+from app.publication_queue.stock_timing import remaining as stock_remaining
 from app.publication_queue.vk_diagnostics import Collector, capsule, collect
 
 _MAX_SPEC = 8192
@@ -46,13 +48,31 @@ def read_spec(fd):
 
 def parse_spec(fields):
     fields = dict(fields)
-    if set(fields) != set(RuntimeSpec.__dataclass_fields__):
+    expected = set(RuntimeSpec.__dataclass_fields__) - {"stock_version"}
+    marker = fields.pop("stock_version", None)
+    if marker is not None and marker != MARKER:
+        raise ValueError("invalid stock marker")
+    identity = {"identity_policy_version", "identity_source_tree"}
+    core = expected - identity - DERIVATIVE_FIELDS
+    if set(fields) not in (core, core | identity, core | DERIVATIVE_FIELDS, expected):
         raise ValueError("incomplete spec")
+    if DERIVATIVE_FIELDS <= fields.keys():
+        values = [fields[name] for name in DERIVATIVE_FIELDS]
+        if any(value is None for value in values) and not all(
+            value is None for value in values
+        ):
+            raise ValueError("incomplete derivative spec")
+        if all(value is not None for value in values):
+            for field in ("derivative_request_id", "derivative_approval_id"):
+                fields[field] = UUID(fields[field])
     for field in ("owner", "channel", "occurrence"):
         fields[field] = UUID(fields[field])
     for field in ("due", "deadline"):
         fields[field] = datetime.fromisoformat(fields[field])
-    return RuntimeSpec(**fields)
+    spec = RuntimeSpec(**fields, stock_version=marker)
+    if not spec.derivative_valid() or (marker is not None and not spec.valid()):
+        raise ValueError("invalid derivative spec")
+    return spec
 
 
 def _diagnostic_sender(args):
@@ -125,13 +145,25 @@ async def execute(args):
     ):
         return "not_admitted"
     runtime = None
+    stock_socket = None
     diagnostics = sender = None
     diagnostic_ready = False
     try:
+        # Preserve stock protected-FD diagnostic housekeeping even on an
+        # invalid descriptor; no runtime/role resolver is touched until parsed.
         handoff = _diagnostic_sender(args)
         if handoff is not None:
             sender, invocation = handoff
         spec = read_spec(args.spec_fd)
+        if not spec.stock():
+            return "not_admitted"
+        if args.mode == "auth-preflight" and (
+            not spec.marked_stock()
+            or args.claim_fd is not None
+            or getattr(args, "admin_fd", None) is not None
+            or getattr(args, "stock_authority_fd", None) is not None
+        ):
+            return "not_admitted"
         claim_fd = args.claim_fd
         admin_fd = getattr(args, "admin_fd", None)
         admin = None
@@ -144,6 +176,7 @@ async def execute(args):
                 not in (
                     "prepare-preflight",
                     "prepare-ready-proof",
+                    "recovered-ready-proof",
                     "prepare-claim",
                     "prepare-verify",
                     "prepare-run",
@@ -175,11 +208,33 @@ async def execute(args):
             and datetime.now(spec.due.tzinfo) < spec.due
         ):
             return "standby"
+        stock_client = None
+        stock_fd = getattr(args, "stock_authority_fd", None)
+        stock_effect = spec.marked_stock() and args.mode in (
+            "prepare-claim",
+            "prepare-run",
+        )
+        if stock_effect:
+            if (
+                admin is not None
+                or type(stock_fd) not in (int,)
+                or stock_fd <= 2
+                or stock_fd in (args.spec_fd, args.provision_fd, claim_fd, admin_fd)
+            ):
+                return "not_admitted"
+            from app.publication_queue.stock_authority import StockAuthorityClient
+
+            stock_socket = socket.socket(fileno=os.dup(stock_fd))
+            stock_client = StockAuthorityClient(stock_socket, spec)
+        elif stock_fd is not None:
+            return "not_admitted"
         ticket = None
         if args.mode in ("prepare-verify", "prepare-run"):
             with socket.socket(fileno=os.dup(claim_fd)) as claim_socket:
                 ticket = (
-                    read_prep_ticket if admin is None else read_admin_prep_ticket
+                    read_stock_ticket
+                    if spec.marked_stock()
+                    else (read_prep_ticket if admin is None else read_admin_prep_ticket)
                 )(claim_socket)
             if ticket.plan != spec.plan_hash() or ticket.owner is None:
                 return "prep_unresolved"
@@ -193,11 +248,14 @@ async def execute(args):
             runtime = await resolve_runtime(
                 spec,
                 args.provision_fd,
+                **({"stock_authority": stock_client} if stock_effect else {}),
+                **({"auth_preflight": True} if args.mode == "auth-preflight" else {}),
                 preflight=args.mode
                 in (
                     "preflight",
                     "prepare-preflight",
                     "prepare-ready-proof",
+                    "recovered-ready-proof",
                     "prepare-claim",
                     "prepare-verify",
                     "publication-proof",
@@ -207,6 +265,10 @@ async def execute(args):
             return "not_admitted"
         if admin is not None:
             runtime.bind_admin_prep(admin)
+        if args.mode == "auth-preflight":
+            return await runtime.auth_preflight()
+        if args.mode == "recovered-ready-proof":
+            return await runtime.recovered_ready_proof()
         if args.mode == "preflight":
             return await runtime.preflight()
         if args.mode == "prepare-preflight":
@@ -229,6 +291,13 @@ async def execute(args):
         if args.mode == "prepare-verify":
             return await runtime.verify_prepare_claim(ticket)
         if args.mode == "prepare-run":
+            if spec.identity_policy_version == 1:
+                runtime.bind_diagnostic_run(uuid4())
+            if spec.marked_stock():
+                async with asyncio.timeout(
+                    stock_remaining(spec, "child", datetime.now(UTC))
+                ):
+                    return await runtime.prepare_from_claim(ticket)
             return await runtime.prepare_from_claim(ticket)
         if args.mode == "publication-proof":
             return await runtime.publication_proof()
@@ -280,6 +349,8 @@ async def execute(args):
             diagnostic_ready = False
             raise
         finally:
+            if stock_socket is not None:
+                stock_socket.close()
             if sender is not None:
                 try:
                     with sender:
@@ -298,9 +369,11 @@ def parse(argv=None):
     parser.add_argument(
         "mode",
         choices=(
+            "auth-preflight",
             "preflight",
             "prepare-preflight",
             "prepare-ready-proof",
+            "recovered-ready-proof",
             "prepare-claim",
             "prepare-verify",
             "prepare-run",
@@ -315,6 +388,7 @@ def parse(argv=None):
     parser.add_argument("--provision-fd", type=int)
     parser.add_argument("--resolver")
     parser.add_argument("--claim-fd", type=int)
+    parser.add_argument("--stock-authority-fd", type=int)
     parser.add_argument("--admin-fd", type=int)
     parser.add_argument("--vk-diagnostic-fd", nargs="?")
     parser.add_argument("--vk-diagnostic-invocation", nargs="?")

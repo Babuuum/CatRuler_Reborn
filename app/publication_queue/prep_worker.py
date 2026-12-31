@@ -15,15 +15,17 @@ from app.core.services.generation.quota_denial import (
 )
 from app.services.catruler_workers_free import DAILY_PAIR
 
-from .caption_fallback import RANK_BUDGET_SECONDS, AdmissionReason
+from .caption_fallback import RANK_BUDGET_SECONDS, AdmissionReason, CaptionFallback
 from .domain import Material, digest, utc
 from .generation_adapter import (
+    DailyGeneration,
     GenerationObservation,
     ImagePayloadError,
     Recipe,
     image_fingerprint,
     item_bytes,
 )
+from .provider_wire_trace import AuthorityOutcome, Terminal
 from .repository import _MATCH, _PREDECESSOR, Queue
 
 
@@ -535,6 +537,20 @@ class PreparationWorker:
         self.before_fence = before_fence or self.evidence
         self.admin_phase_diagnostics = before_fence is not None
 
+    def _finish_generation_trace(self, authority, terminal):
+        if type(self.generator) is DailyGeneration:
+            self.generator.finish_wire_trace(authority, terminal)
+
+    def _finish_caption_trace(self, rank, authority, terminal):
+        if rank == 0:
+            self._finish_generation_trace(authority, terminal)
+        elif type(self.caption) is CaptionFallback:
+            self.caption.finish_inference_trace(authority, terminal)
+
+    def _finish_admission_trace(self, authority, terminal):
+        if type(self.caption) is CaptionFallback:
+            self.caption.finish_admission_trace(authority, terminal)
+
     async def _record_failure(
         self, claim, ordinal, *, storage=False, timed_out=False, quota=False
     ):
@@ -564,31 +580,48 @@ class PreparationWorker:
         for choice in chain.choices:
             auth = None
             if choice.rank:
-                admission = await chain.admission(choice.rank)
-                auth = admission.authorization
-                if auth is None:
-                    check(
-                        await self.queue.begin_caption(
-                            *(await context()),
-                            chain=chain,
-                            choice=choice,
-                            deadline=deadline,
-                            skip=True,
-                            reason=admission.reason,
+                try:
+                    admission = await chain.admission(choice.rank)
+                    auth = admission.authorization
+                    if auth is None:
+                        check(
+                            await self.queue.begin_caption(
+                                *(await context()),
+                                chain=chain,
+                                choice=choice,
+                                deadline=deadline,
+                                skip=True,
+                                reason=admission.reason,
+                            )
+                            is True
                         )
-                        is True
+                        self._finish_admission_trace(
+                            AuthorityOutcome.DENIED, Terminal.DENIED
+                        )
+                        continue
+                except BaseException:
+                    self._finish_admission_trace(
+                        AuthorityOutcome.UNKNOWN, Terminal.UNKNOWN
                     )
-                    continue
-            check(
-                await self.queue.begin_caption(
-                    *(await context()),
-                    chain=chain,
-                    choice=choice,
-                    deadline=deadline,
-                    rank0_atomic=choice.rank == 0,
+                    raise
+            try:
+                check(
+                    await self.queue.begin_caption(
+                        *(await context()),
+                        chain=chain,
+                        choice=choice,
+                        deadline=deadline,
+                        rank0_atomic=choice.rank == 0,
+                    )
+                    is True
                 )
-                is True
-            )
+            except BaseException:
+                self._finish_admission_trace(AuthorityOutcome.UNKNOWN, Terminal.UNKNOWN)
+                raise
+            else:
+                self._finish_admission_trace(
+                    AuthorityOutcome.ACCEPTED, Terminal.ACCEPTED
+                )
             trace = GenerationObservation()
             fate = "unknown"
             payload = None
@@ -626,6 +659,11 @@ class PreparationWorker:
                     payload = None
                     raise TimeoutError("caption_rank_deadline")
                 fate = "winner"
+            except asyncio.CancelledError:
+                self._finish_caption_trace(
+                    choice.rank, AuthorityOutcome.UNKNOWN, Terminal.UNKNOWN
+                )
+                raise
             except DefinitiveQuotaDeniedError as exc:
                 if choice.rank == 0 and (exc.provider, exc.scope, exc.pool) == (
                     "cloudflare",
@@ -645,15 +683,28 @@ class PreparationWorker:
                     if trace.transport_reason and not observed.transport_reason:
                         observed.transport_reason = trace.transport_reason
                     trace = observed
-            await self.queue.end_caption(
-                *(await context()),
-                chain=chain,
-                choice=choice,
-                deadline=deadline,
-                observation=trace,
-                result=fate,
-                data=payload,
-            )
+            try:
+                await self.queue.end_caption(
+                    *(await context()),
+                    chain=chain,
+                    choice=choice,
+                    deadline=deadline,
+                    observation=trace,
+                    result=fate,
+                    data=payload,
+                )
+            except BaseException:
+                self._finish_caption_trace(
+                    choice.rank, AuthorityOutcome.UNKNOWN, Terminal.UNKNOWN
+                )
+                raise
+            else:
+                trace_status = {
+                    "winner": (AuthorityOutcome.ACCEPTED, Terminal.ACCEPTED),
+                    "pool_exhausted": (AuthorityOutcome.DENIED, Terminal.DENIED),
+                    "unknown": (AuthorityOutcome.UNKNOWN, Terminal.UNKNOWN),
+                }[fate]
+                self._finish_caption_trace(choice.rank, *trace_status)
             if fate == "winner":
                 return "ready", payload
             if fate == "pool_exhausted":
@@ -672,6 +723,10 @@ class PreparationWorker:
                     claim = await self.queue.claim_prep(e, lease=timedelta(seconds=150))
                 if claim is None:
                     return "idle"
+                if type(self.generator) is DailyGeneration:
+                    self.generator.bind_trace_claim(claim)
+                if type(self.caption) is CaptionFallback:
+                    self.caption.bind_trace_claim(claim)
                 recipe = Recipe.from_due(
                     e.account, claim.due, caption_version=self.caption_version
                 )
@@ -710,10 +765,16 @@ class PreparationWorker:
                             "pool",
                             "cloudflare",
                         ):
+                            self._finish_generation_trace(
+                                AuthorityOutcome.UNKNOWN, Terminal.UNKNOWN
+                            )
                             return "prep_unresolved"
                         await self._record_failure(claim, n, quota=True)
                         storage = True
                         await self.queue.store_generation(*(await context()), n, None)
+                        self._finish_generation_trace(
+                            AuthorityOutcome.DENIED, Terminal.DENIED
+                        )
                         return "free_cap_exhausted"
                     storage = True
                     try:
@@ -727,6 +788,9 @@ class PreparationWorker:
                                 trace.generation_reason = exc.reason
                                 storage = False
                         raise
+                    self._finish_generation_trace(
+                        AuthorityOutcome.ACCEPTED, Terminal.ACCEPTED
+                    )
                     completed.append(data)
                     active = None
                 return (
@@ -734,6 +798,9 @@ class PreparationWorker:
                     if await self.queue.finish_generation(*(await context()), completed)
                     else "prep_unresolved"
                 )
+        except asyncio.CancelledError:
+            self._finish_generation_trace(AuthorityOutcome.UNKNOWN, Terminal.UNKNOWN)
+            raise
         except Exception as exc:
             if active is not None:
                 await self._record_failure(
@@ -748,4 +815,5 @@ class PreparationWorker:
                         )
                     ),
                 )
+            self._finish_generation_trace(AuthorityOutcome.UNKNOWN, Terminal.UNKNOWN)
             return stage if self.admin_phase_diagnostics else "prep_unresolved"

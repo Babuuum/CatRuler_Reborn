@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily bounded CatRuler photo-byte retention (UTC)
+After=time-sync.target
+Wants=time-sync.target
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 UTC
+AccuracySec=1min
+Persistent=true
+Unit=catruler-photo-retention.service
+
+[Install]
+WantedBy=timers.target
