@@ -38,7 +38,7 @@ code = pytest.main([
 ], plugins=[s])
 if code:
     raise SystemExit(int(code))
-if (s.bad or len(s.items) != 50 or len(set(s.items)) != 50
+if (s.bad or len(s.items) != 59 or len(set(s.items)) != 59
         or set(s.items) != set(s.phases)
         or any(phase != ["setup", "call", "teardown"] for phase in s.phases.values())):
     raise SystemExit("invalid protected handoff census")

@@ -49,6 +49,8 @@ from app.publication_queue.deployment_resolver import (
 from app.publication_queue.expiry import ROLE as EXPIRY_ROLE
 from app.publication_queue.photo_broker import (
     _source_owner,
+)
+from app.publication_queue.photo_broker import (
     binding as photo_binding,
 )
 from app.publication_queue.photo_broker import (
@@ -56,7 +58,7 @@ from app.publication_queue.photo_broker import (
 )
 from app.publication_queue.runtime import RuntimeDeniedError, RuntimeSpec, require
 from app.publication_queue.stock_ticket import StockTicket, read_stock_ticket
-from app.publication_queue.stock_timing import CLAIM_WINDOW
+from app.publication_queue.stock_timing import AUTH_PROCESS_SECONDS, CLAIM_WINDOW
 from app.publication_queue.stock_timing import remaining as stock_remaining
 from app.publication_queue.vk_diagnostic_ipc import open_handoff
 from app.services.cloudflare_billing_evidence import MODE
@@ -1673,7 +1675,7 @@ def _launch_owned(
     stock_until = None
     if mode == "auth-preflight":
         stock_until = monotonic() + min(
-            10,
+            AUTH_PROCESS_SECONDS,
             max(
                 0,
                 (

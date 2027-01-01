@@ -677,6 +677,32 @@ to retry: an existing marker after interruption requires a new separately
 admitted occurrence. The due child independently rechecks authorization;
 preflight success is not a guarantee of later valid credentials or publication.
 
+The photo proof uses cancellable async HTTP, with the same principal, album and
+upload-grant validation as the manual synchronous proof. The authorization work
+budget is 10 seconds; the parent process has a separate 15-second lifecycle
+bound, still clipped to the original 30-second claim aperture. The root
+supervisor has the minimal additional `CAP_KILL` required to reap its own
+distinct-UID child; the child gets no effective or permitted capabilities and
+runs with `NoNewPrivileges`. A stuck or unconfirmed child remains a fail-closed
+ownership hold. Release qualification includes a cross-UID SIGTERM/SIGKILL
+rehearsal under the actual capability profile, and cancellation of a stalled
+read-only response.
+
+For an expired auth-preflight-only interruption, the owner recovery boundary
+`tools.catruler_queue_recover_auth.recover_auth_continuation` may reuse the
+existing zero-spend continuation v1. The dedicated worker must be absent and
+the service stopped. It accepts only the exact old plan, protected auth-intent,
+inflight marker hash and separately reviewed new occurrence, bound to the
+current unit and database. The existing continuation transaction itself
+requires no stock attempts, probe, generation or VK effects, an untouched
+expired original daily allowance and a single new exact scope. Only after an
+independent durable continuation readback does the owner atomically archive
+the original marker under the exclusive effect lock; the auth-intent and
+marker bytes are retained. The committed operation is readback-only. This
+helper does not start the service, exchange configuration, mint a new daily
+allowance, or recover an interrupted generation/upload/publication. Never
+remove an ownership hold manually to force a new launch.
+
 The designated manual token is still updated only by its owner, in the existing
 private `token.txt` file and with its existing path/owner/mode. No automatic VK
 ID rotation or fallback token is implicitly authorized by this queue.

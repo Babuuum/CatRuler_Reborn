@@ -17,7 +17,8 @@ COHORTS = {"A": (0, 273), "B": (273, 314), "C": (314, 354)}
 CAP = 16
 # Manifest source: collected at c9a4d6c55f582f7be000994d6c2c606b8b2be3f9,
 # preserving existing aliases and assigning new ones to added cases.
-MAP_HASH = "a23bc85b4974972956e9bd0ce195bf1a23f5bb4e238cac2863cf9a1586537a5f"
+# Photo-proof fixture and exact cleanup capability updated together for async admission.
+MAP_HASH = "57128c58b14ca18e5659f5707312e9692a4252d064d107f770091331409522bf"
 M = "f6_tests/pg_fixture_admission.py"
 V = "f6_tests/test_vk_durable.py"
 G = "f6_tests/test_generation_pg.py"

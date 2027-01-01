@@ -477,8 +477,17 @@ def test_literal_cli_pg_and_mock_wire(
         monkeypatch.setattr(
             httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(physical)
         )
+        # Queue photo authorization is now truly asynchronous. Bind the
+        # actual verifier's own transport, not the general publication wire.
+        from app.publication_queue import deployment_resolver as resolver
+
+        real_photo_verifier = resolver.VKPhotoVerifier
         monkeypatch.setattr(
-            httpx, "HTTPTransport", lambda **kwargs: httpx.MockTransport(verify_photo)
+            resolver,
+            "VKPhotoVerifier",
+            lambda **kwargs: real_photo_verifier(
+                lambda: httpx.MockTransport(verify_photo), **kwargs
+            ),
         )
         try:
             actual_channel = uuid4() if mode == "wrong_channel" else channel

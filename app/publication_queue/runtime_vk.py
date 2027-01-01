@@ -21,7 +21,7 @@ from app.core.services.posters.vk_auth import (
     TOKEN_PATTERN,
     VKAuthError,
     trusted_upload_url,
-    verify_photo_rights,
+    verify_photo_rights_async,
 )
 
 from . import vk_identity, vk_temp
@@ -430,11 +430,11 @@ class VKPhotoVerifier:
         self._transport_factory = transport_factory
         self._album_id = album_id
 
-    def _verify(self, scope, token):
+    async def __call__(self, scope, token):
         factory = self._transport_factory or (
-            lambda: httpx.HTTPTransport(retries=0, verify=True, trust_env=False)
+            lambda: httpx.AsyncHTTPTransport(retries=0, verify=True, trust_env=False)
         )
-        with httpx.Client(
+        async with httpx.AsyncClient(
             transport=factory(),
             trust_env=False,
             follow_redirects=False,
@@ -443,13 +443,10 @@ class VKPhotoVerifier:
             kwargs = {"api_domain": _PHOTO_HOST}
             if self._album_id is not None:
                 kwargs["album_id"] = self._album_id
-            verify_photo_rights(
+            await verify_photo_rights_async(
                 client, token, scope.account, str(scope.group), **kwargs
             )
         return scope
-
-    async def __call__(self, scope, token):
-        return await asyncio.to_thread(self._verify, scope, token)
 
 
 class _CloseObserver(httpx.AsyncByteStream):

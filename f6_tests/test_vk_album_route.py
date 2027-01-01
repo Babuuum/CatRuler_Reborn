@@ -11,9 +11,14 @@ import httpx
 import pytest
 
 from app.core.services.posters.poster import Platform, VKAdapter
-from app.core.services.posters.vk_auth import VKAuthError, verify_photo_rights
+from app.core.services.posters.vk_auth import (
+    VKAuthError,
+    verify_photo_rights,
+    verify_photo_rights_async,
+)
 from app.publication_queue import runtime_vk, vk_temp
 from app.publication_queue.domain import Material
+from app.publication_queue.photo_grant_candidate import Scope
 from app.publication_queue.stock_ticket import MARKER
 from app.publication_queue.vk_adapter import QueueVK
 from app.publication_queue.vk_contract import (
@@ -236,7 +241,8 @@ def test_single_durable_album_path(fault):
 
 
 @pytest.mark.parametrize("bad", [False, True])
-def test_album_ownership_preflight(bad):
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_album_ownership_preflight(bad, asynchronous):
     calls = []
 
     def respond(req):
@@ -273,11 +279,69 @@ def test_album_ownership_preflight(bad):
             },
         )
 
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        if bad:
-            with pytest.raises(VKAuthError):
-                verify_photo_rights(client, "synthetic", "8", "7", album_id=23)
-            assert calls == ["users.get", "photos.getAlbums"]
+    async def verify_async():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            await verify_photo_rights_async(client, "synthetic", "8", "7", album_id=23)
+
+    def verify():
+        if asynchronous:
+            asyncio.run(verify_async())
         else:
-            verify_photo_rights(client, "synthetic", "8", "7", album_id=23)
-            assert calls == ["users.get", "photos.getAlbums", "photos.getUploadServer"]
+            with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+                verify_photo_rights(client, "synthetic", "8", "7", album_id=23)
+
+    if bad:
+        with pytest.raises(VKAuthError):
+            verify()
+        assert calls == ["users.get", "photos.getAlbums"]
+    else:
+        verify()
+        assert calls == ["users.get", "photos.getAlbums", "photos.getUploadServer"]
+
+
+@pytest.mark.parametrize("album_id", [None, 23])
+def test_runtime_photo_verifier_cancellation_closes_response_and_transport(album_id):
+    """Cancellation of the actual worker verifier must not wait on a thread."""
+
+    class SlowBody(httpx.AsyncByteStream):
+        def __init__(self):
+            self.entered = asyncio.Event()
+            self.closed = False
+
+        async def __aiter__(self):
+            self.entered.set()
+            await asyncio.Event().wait()
+            yield b"unreachable"
+
+        async def aclose(self):
+            self.closed = True
+
+    class Transport(httpx.AsyncBaseTransport):
+        def __init__(self):
+            self.body = SlowBody()
+            self.closed = False
+            self.calls = []
+
+        async def handle_async_request(self, request):
+            self.calls.append(request.url.path)
+            return httpx.Response(200, stream=self.body)
+
+        async def aclose(self):
+            self.closed = True
+
+    async def scenario():
+        wire = Transport()
+        scope = Scope("8", 7, "fixture", "photo")
+        task = asyncio.create_task(
+            runtime_vk.VKPhotoVerifier(lambda: wire, album_id=album_id)(
+                scope, "synthetic"
+            )
+        )
+        await asyncio.wait_for(wire.body.entered.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        assert wire.body.closed and wire.closed
+        assert wire.calls == ["/method/users.get"]
+
+    asyncio.run(scenario())

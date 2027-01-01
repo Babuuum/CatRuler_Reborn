@@ -33,6 +33,7 @@ from .runtime_vk import (
     role_secret,
 )
 from .stock_ticket import MARKER as STOCK_MARKER
+from .stock_timing import AUTH_WORK_SECONDS, CLAIM_WINDOW
 from .stock_timing import LEAD as STOCK_LEAD
 from .stock_timing import remaining as stock_remaining
 from .vk_diagnostics import (
@@ -683,8 +684,8 @@ class Runtime:
         spec = self.spec
         try:
             require(spec.marked_stock() and self._stock_authority is None)
-            end = min(spec.due, spec.prepare_at + timedelta(seconds=30))
-            seconds = min(10, (end - self.clock()).total_seconds())
+            end = min(spec.due, spec.prepare_at + timedelta(seconds=CLAIM_WINDOW))
+            seconds = min(AUTH_WORK_SECONDS, (end - self.clock()).total_seconds())
             require(seconds > 0)
             async with asyncio.timeout(seconds):
                 await self._preflight()

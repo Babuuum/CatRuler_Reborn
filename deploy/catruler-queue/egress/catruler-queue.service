@@ -32,7 +32,9 @@ PrivateTmp=yes
 PrivateDevices=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+# Root supervisor must reap its own distinct-UID worker after bounded failure;
+# NoNewPrivileges and explicit worker UID/GID keep the worker unprivileged.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 StandardOutput=journal
 StandardError=null

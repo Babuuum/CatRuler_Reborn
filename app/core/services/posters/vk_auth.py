@@ -100,6 +100,94 @@ def trusted_upload_url(value: object) -> bool:
         return False
 
 
+def _photo_proof_requests(user_id, group_id, album_id, api_domain):
+    """Single exact read-only proof protocol shared by synchronous and async callers."""
+    if album_id is not None and (
+        type(album_id) not in (int,) or not 0 < album_id < 2**63
+    ):
+        raise VKAuthError("Invalid VK album scope")
+    if api_domain not in {"api.vk.com", "api.vk.ru"}:
+        raise VKAuthError("Unsupported VK API domain")
+
+    people = yield "users.get", {}
+    if (
+        not isinstance(people, list)
+        or len(people) != 1
+        or str(people[0]["id"]) != user_id
+    ):
+        raise VKAuthError("VK user does not match the authorized account")
+    if album_id is None:
+        response = yield "photos.getWallUploadServer", {"group_id": group_id}
+    else:
+        albums = yield "photos.getAlbums", {
+            "owner_id": "-" + group_id,
+            "album_ids": str(album_id),
+        }
+        if not (
+            type(albums) in (dict,)
+            and type(albums.get("count")) in (int,)
+            and albums["count"] == 1
+            and type(albums.get("items")) in (list,)
+            and len(albums["items"]) == 1
+            and type(albums["items"][0]) in (dict,)
+        ):
+            raise VKAuthError("VK album ownership unresolved")
+        album = albums["items"][0]
+        if not (
+            type(album.get("id")) in (int,)
+            and album["id"] == album_id
+            and type(album.get("owner_id")) in (int,)
+            and album["owner_id"] == -int(group_id)
+        ):
+            raise VKAuthError("VK album ownership mismatch")
+        response = yield "photos.getUploadServer", {
+            "group_id": group_id,
+            "album_id": str(album_id),
+        }
+        if not (
+            type(response) in (dict,)
+            and type(response.get("album_id")) in (int,)
+            and response["album_id"] == album_id
+            and type(response.get("user_id")) in (int,)
+            and str(response["user_id"]) == user_id
+            and (
+                "group_id" not in response
+                or type(response["group_id"]) in (int,)
+                and str(response["group_id"]) == group_id
+            )
+        ):
+            raise VKAuthError("VK album upload grant mismatch")
+    if not trusted_upload_url(response["upload_url"]):
+        raise VKAuthError("VK did not provide a trusted photo upload address")
+
+
+def _photo_proof_response(method, response, raw):
+    if response.status_code != 200:
+        raise VKAuthError(f"{method}: HTTP {response.status_code}")
+    if raw is None:
+        data = response.json()
+    else:
+
+        def unique(pairs):
+            out = {}
+            for key, value in pairs:
+                if key in out:
+                    raise VKAuthError("VK album proof duplicate key")
+                out[key] = value
+            return out
+
+        data = json.loads(raw, object_pairs_hook=unique)
+        if type(data) not in (dict,) or set(data) not in ({"response"}, {"error"}):
+            raise VKAuthError("VK album proof envelope invalid")
+    error = data.get("error")
+    if isinstance(error, dict):
+        code = error.get("error_code")
+        raise VKAuthError(
+            f"{method}: VK error {code if isinstance(code, int) and not isinstance(code, bool) else 'unknown'}"
+        )
+    return data["response"]
+
+
 def verify_photo_rights(
     client: httpx.Client,
     token: str,
@@ -109,99 +197,71 @@ def verify_photo_rights(
     api_domain: str = "api.vk.com",
     album_id: int | None = None,
 ) -> None:
-    if album_id is not None and (
-        type(album_id) not in (int,) or not 0 < album_id < 2**63
-    ):
-        raise VKAuthError("Invalid VK album scope")
-    if api_domain not in {"api.vk.com", "api.vk.ru"}:
-        raise VKAuthError("Unsupported VK API domain")
-
-    def call(method: str, **params: str):
-        url = f"https://{api_domain}/method/{method}"
-        form = {"v": VERSION, "access_token": token, **params}
-        if album_id is None:
-            response = client.post(url, data=form)
-            if response.status_code != 200:
-                raise VKAuthError(f"{method}: HTTP {response.status_code}")
-            data = response.json()
-        else:
-            with client.stream(
-                "POST", url, data=form, headers={"accept-encoding": "identity"}
-            ) as response:
-                if response.status_code != 200:
-                    raise VKAuthError(f"{method}: HTTP {response.status_code}")
-                raw = bytearray()
-                for chunk in response.iter_bytes():
-                    if len(raw) + len(chunk) > 1024 * 1024:
-                        raise VKAuthError("VK album proof response too large")
-                    raw.extend(chunk)
-
-            def unique(pairs):
-                out = dict(pairs)
-                if len(out) != len(pairs):
-                    raise VKAuthError("VK album proof duplicate key")
-                return out
-
-            data = json.loads(raw, object_pairs_hook=unique)
-            if type(data) not in (dict,) or set(data) not in ({"response"}, {"error"}):
-                raise VKAuthError("VK album proof envelope invalid")
-        error = data.get("error")
-        if isinstance(error, dict):
-            code = error.get("error_code")
-            raise VKAuthError(
-                f"{method}: VK error {code if isinstance(code, int) and not isinstance(code, bool) else 'unknown'}"
-            )
-        return data["response"]
-
+    route = _photo_proof_requests(user_id, group_id, album_id, api_domain)
     try:
-        people = call("users.get")
-        if (
-            not isinstance(people, list)
-            or len(people) != 1
-            or str(people[0]["id"]) != user_id
-        ):
-            raise VKAuthError("VK user does not match the authorized account")
-        if album_id is None:
-            response = call("photos.getWallUploadServer", group_id=group_id)
-        else:
-            albums = call(
-                "photos.getAlbums", owner_id="-" + group_id, album_ids=str(album_id)
-            )
-            if not (
-                type(albums) in (dict,)
-                and type(albums.get("count")) in (int,)
-                and albums["count"] == 1
-                and type(albums.get("items")) in (list,)
-                and len(albums["items"]) == 1
-                and type(albums["items"][0]) in (dict,)
-            ):
-                raise VKAuthError("VK album ownership unresolved")
-            album = albums["items"][0]
-            if not (
-                type(album.get("id")) in (int,)
-                and album["id"] == album_id
-                and type(album.get("owner_id")) in (int,)
-                and album["owner_id"] == -int(group_id)
-            ):
-                raise VKAuthError("VK album ownership mismatch")
-            response = call(
-                "photos.getUploadServer", group_id=group_id, album_id=str(album_id)
-            )
-            if not (
-                type(response) in (dict,)
-                and type(response.get("album_id")) in (int,)
-                and response["album_id"] == album_id
-                and type(response.get("user_id")) in (int,)
-                and str(response["user_id"]) == user_id
-                and (
-                    "group_id" not in response
-                    or type(response["group_id"]) in (int,)
-                    and str(response["group_id"]) == group_id
+        method, params = next(route)
+        while True:
+            url = f"https://{api_domain}/method/{method}"
+            form = {"v": VERSION, "access_token": token, **params}
+            if album_id is None:
+                result = _photo_proof_response(
+                    method, client.post(url, data=form), None
                 )
-            ):
-                raise VKAuthError("VK album upload grant mismatch")
-        if not trusted_upload_url(response["upload_url"]):
-            raise VKAuthError("VK did not provide a trusted photo upload address")
+            else:
+                with client.stream(
+                    "POST", url, data=form, headers={"accept-encoding": "identity"}
+                ) as response:
+                    if response.status_code != 200:
+                        raise VKAuthError(f"{method}: HTTP {response.status_code}")
+                    raw = bytearray()
+                    for chunk in response.iter_bytes():
+                        if len(raw) + len(chunk) > 1024 * 1024:
+                            raise VKAuthError("VK album proof response too large")
+                        raw.extend(chunk)
+                result = _photo_proof_response(method, response, raw)
+            try:
+                method, params = route.send(result)
+            except StopIteration:
+                return
+    except (httpx.HTTPError, AttributeError, KeyError, TypeError, json.JSONDecodeError):
+        raise VKAuthError("Could not verify VK photo authorization") from None
+
+
+async def verify_photo_rights_async(
+    client: httpx.AsyncClient,
+    token: str,
+    user_id: str,
+    group_id: str,
+    *,
+    api_domain: str = "api.vk.com",
+    album_id: int | None = None,
+) -> None:
+    """Cancellable queue proof; never leave an executor thread waiting on HTTP."""
+    route = _photo_proof_requests(user_id, group_id, album_id, api_domain)
+    try:
+        method, params = next(route)
+        while True:
+            url = f"https://{api_domain}/method/{method}"
+            form = {"v": VERSION, "access_token": token, **params}
+            if album_id is None:
+                response = await client.post(url, data=form)
+                result = _photo_proof_response(method, response, None)
+            else:
+                async with client.stream(
+                    "POST", url, data=form, headers={"accept-encoding": "identity"}
+                ) as response:
+                    if response.status_code != 200:
+                        raise VKAuthError(f"{method}: HTTP {response.status_code}")
+                    raw = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(raw) + len(chunk) > 1024 * 1024:
+                            raise VKAuthError("VK album proof response too large")
+                        raw.extend(chunk)
+                result = _photo_proof_response(method, response, raw)
+            try:
+                method, params = route.send(result)
+            except StopIteration:
+                return
     except (httpx.HTTPError, AttributeError, KeyError, TypeError, json.JSONDecodeError):
         raise VKAuthError("Could not verify VK photo authorization") from None
 

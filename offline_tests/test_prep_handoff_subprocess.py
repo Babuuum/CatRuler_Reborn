@@ -913,3 +913,125 @@ def test_reaped_real_child_with_unjoined_broker_keeps_marker(
     finally:
         release.set()
         assert stopped.wait(timeout=3)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["wrong_mode", "missing_intent", "worker_busy", "db_fail", "readback_fail", "none"],
+)
+def test_expired_auth_recovery_preserves_marker_until_exact_commit(
+    subprocess_boundary, monkeypatch, fault
+):
+    """Actual protected marker/lock/rename; DB seam tested separately on PG."""
+    import asyncio
+    from dataclasses import replace
+    import hashlib
+
+    from app.publication_queue.runtime import RuntimeDeniedError
+    from app.publication_queue.stock_ticket import MARKER
+    from tools import catruler_queue_recover_auth as recover
+
+    now = datetime.now(UTC)
+    old = replace(
+        plans(now - timedelta(hours=2), worker="catruler_queue_worker")[0].control,
+        group=209710041,
+        deadline=now - timedelta(minutes=55),
+        stock_version=MARKER,
+        identity_policy_version=1,
+        identity_source_tree="a" * 40,
+        photo_album_id=23,
+    )
+    assert old.valid() and old.deadline < now
+    new = replace(
+        old,
+        occurrence=uuid4(),
+        due=now + timedelta(minutes=30),
+        deadline=now + timedelta(minutes=35),
+        source="f" * 40,
+        identity_source_tree="e" * 40,
+        image="sha256:" + "d" * 64,
+    )
+    old_grant = {"fixture": True}
+    raw = supervisor._inflight_record(
+        old, "run-once" if fault == "wrong_mode" else "auth-preflight"
+    )
+    with supervisor._effect_fence() as fence:
+        fd = fence.reserve(raw)
+        os.close(fd)
+    state = supervisor.BILLING_STATE
+    intent = state / ("auth-intent-" + old.plan_hash() + ".json")
+    if fault != "missing_intent":
+        intent.write_bytes(recover._intent_bytes(old))
+        intent.chmod(0o600)
+    monkeypatch.setattr(
+        recover.installer,
+        "continuation",
+        lambda *args: ({"receipt": True}, {"grant": True}),
+    )
+    monkeypatch.setattr(recover.installer, "_stopped", lambda *args: "c" * 64)
+
+    def no_workers():
+        if fault == "worker_busy":
+            raise RuntimeDeniedError("fixture")
+
+    monkeypatch.setattr(recover, "_no_worker_processes", no_workers)
+    monkeypatch.setattr(
+        recover.installer, "load_plan", lambda *args: recover.installer.Plan(old, ())
+    )
+    monkeypatch.setattr(supervisor, "open_fd", lambda *args: 0)
+    monkeypatch.setattr(supervisor, "read_json", lambda *args, **kwargs: old_grant)
+    monkeypatch.setattr(supervisor, "check_local", lambda *_args: None)
+    calls = []
+
+    async def transaction(*args, write, oid, probe=False):
+        assert (state / supervisor._INFLIGHT).exists() or fault == "none"
+        calls.append((write, probe))
+        if fault == "db_fail":
+            raise RuntimeError("fixture commit failure")
+        return not (probe and fault == "readback_fail")
+
+    monkeypatch.setattr(recover.installer, "_resume_transaction", transaction)
+    operation = uuid4()
+
+    async def run():
+        return await recover.recover_auth_continuation(
+            None,
+            {},
+            old,
+            new,
+            old_grant,
+            {},
+            operation,
+            "b" * 64,
+            oid=123,
+            unit_sha="c" * 64,
+            marker_sha=hashlib.sha256(raw).hexdigest(),
+        )
+
+    archive = state / recover._archive_name(old)
+    if fault == "none":
+        assert asyncio.run(run()) == ({"receipt": True}, {"grant": True})
+        assert calls == [(True, False), (False, True)]
+        assert not (state / supervisor._INFLIGHT).exists()
+        assert (
+            archive.read_bytes() == raw
+            and intent.read_bytes() == recover._intent_bytes(old)
+        )
+        with supervisor._effect_fence():
+            pass
+        calls.clear()
+        assert asyncio.run(run()) == ({"receipt": True}, {"grant": True})
+        assert calls == [(False, True)]
+        assert archive.read_bytes() == raw
+    else:
+        with pytest.raises((RuntimeDeniedError, RuntimeError, FileNotFoundError)):
+            asyncio.run(run())
+        assert (
+            state / supervisor._INFLIGHT
+        ).read_bytes() == raw and not archive.exists()
+        if fault in ("wrong_mode", "missing_intent", "worker_busy"):
+            assert not calls
+        elif fault == "db_fail":
+            assert calls == [(True, False)]
+        else:
+            assert calls == [(True, False), (False, True)]

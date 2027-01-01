@@ -32,7 +32,7 @@ def test_additive_schema_parity_and_root_service_implicit():
     assert "Group=root" in unit
     assert "NoNewPrivileges=yes" in unit and "ProtectSystem=strict" in unit
     assert len([line for line in unit if line.startswith("LoadCredential=")]) == 1
-    assert "CapabilityBoundingSet=CAP_SETUID CAP_SETGID" in unit
+    assert "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL" in unit
 
 
 async def seed(f, cluster_config, *, future=False, legacy=False):

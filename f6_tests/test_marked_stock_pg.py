@@ -1595,7 +1595,8 @@ def test_s4_cutoff_after_visible_probe_commit(local_cluster, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "cut", ["concurrent", "committed", "absent", "probe", "old_claim", "margin"]
+    "cut",
+    ["concurrent", "committed", "absent", "probe", "old_claim", "margin", "album_full"],
 )
 def test_resume_same_allowance_atomic_readback(local_cluster, cut):
     from app.publication_queue.runtime import RuntimeDeniedError
@@ -1607,7 +1608,11 @@ def test_resume_same_allowance_atomic_readback(local_cluster, cut):
     )
 
     async def scenario():
-        async with database(local_cluster) as db:
+        async with database(
+            local_cluster,
+            ready_transfer_installed=cut == "album_full",
+            accepted_incident_installed=cut == "album_full",
+        ) as db:
             now = datetime.now(UTC)
             old_at = now - timedelta(minutes=10)
             due = now + (
@@ -1620,7 +1625,11 @@ def test_resume_same_allowance_atomic_readback(local_cluster, cut):
             ).date():
                 pytest.skip("fixture needs both preparation windows on one UTC day")
             appt = await db.materialize(
-                id=209710041, balance=5770, publish_at=old_at, resume=True
+                id=209710041,
+                balance=5770,
+                publish_at=old_at,
+                resume=True,
+                album_id=312751487 if cut == "album_full" else None,
             )
             old = appt.spec
             new = replace(
@@ -1732,6 +1741,8 @@ def test_resume_same_allowance_atomic_readback(local_cluster, cut):
                 assert isinstance(results[1 - results.index(True)], RuntimeDeniedError)
                 if results[1] is True:
                     c, grant = other
+            elif cut == "album_full":
+                assert await submit(c, grant)
             else:
                 calls = []
 
