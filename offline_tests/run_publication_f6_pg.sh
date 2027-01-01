@@ -168,7 +168,7 @@ if sys.argv[1] == "--gen-durable":
         "f6_tests/test_caption_body_v3.py": 30,
         "f6_tests/test_shared_response_body.py": 48,
         "f6_tests/test_provider_wire_trace.py": 70,
-        "f6_tests/test_provider_wire_integration.py": 31,
+        "f6_tests/test_provider_wire_integration.py": 33,
         "f6_tests/test_provider_wire_resolver.py": 4,
         "f6_tests/test_provider_wire_pg.py": 5,
     }
@@ -263,7 +263,7 @@ if sys.argv[1] == "--vk-durable" and counts["f6_tests/test_vk_identity_db_compos
 if sys.argv[1] == "--gen-durable" and any(
     counts[path] != expected for path, expected in {
         "f6_tests/test_provider_wire_trace.py": 70,
-        "f6_tests/test_provider_wire_integration.py": 31,
+        "f6_tests/test_provider_wire_integration.py": 33,
         "f6_tests/test_provider_wire_resolver.py": 4,
         "f6_tests/test_provider_wire_pg.py": 5,
     }.items()
