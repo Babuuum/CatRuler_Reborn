@@ -679,8 +679,13 @@ preflight success is not a guarantee of later valid credentials or publication.
 
 The photo proof uses cancellable async HTTP, with the same principal, album and
 upload-grant validation as the manual synchronous proof. The authorization work
-budget is 10 seconds; the parent process has a separate 15-second lifecycle
-bound, still clipped to the original 30-second claim aperture. The root
+budget is 25 seconds; the parent process has a separate 35-second lifecycle
+bound. Both are clipped to the 90-second preparation claim aperture (not the
+publication window). This accommodates the measured 10.66-second complete
+read-only auth sequence and 14.98-second cold worker lifecycle in the actual
+Ubuntu profile, plus recovered-ready proof and atomic claim. Each community
+rights probe remains capped at 10 seconds. Image timeouts, staggering, retries,
+generation cutoffs, and the absolute publication deadline are unchanged. The root
 supervisor has the minimal additional `CAP_KILL` required to reap its own
 distinct-UID child; the child gets no effective or permitted capabilities and
 runs with `NoNewPrivileges`. A stuck or unconfirmed child remains a fail-closed

@@ -345,3 +345,123 @@ def test_runtime_photo_verifier_cancellation_closes_response_and_transport(album
         assert wire.calls == ["/method/users.get"]
 
     asyncio.run(scenario())
+
+
+def test_measured_cold_auth_chain_has_margin_without_loosening_rights():
+    """The seven real-profile preflight calls took >10s; do not model them as free."""
+    from datetime import timedelta
+    from time import time
+    from types import SimpleNamespace
+
+    from app.publication_queue.runtime import Runtime
+    from app.publication_queue.stock_timing import (
+        AUTH_COMMUNITY_SECONDS,
+        AUTH_PROCESS_SECONDS,
+        AUTH_WORK_SECONDS,
+        CLAIM_WINDOW,
+        LEAD,
+    )
+    from f6_tests.test_marked_stock_scheduler import stock_spec
+
+    async def scenario(near_cutoff):
+        spec = replace(
+            stock_spec(datetime.now(UTC) + timedelta(seconds=LEAD - 1)),
+            photo_album_id=ALBUM,
+        )
+        events = []
+        photo = runtime_vk.PhotoRole(
+            spec.photo_source,
+            "p" * 24,
+            lambda: True,
+            Scope(spec.photo_account, spec.group, str(spec.channel), spec.photo_source),
+        )
+        wall = runtime_vk.RoleSecret(spec.wall_source, "w" * 24)
+        reader = runtime_vk.VerifiedReadRole(
+            spec.reader_source, photo.secret, spec.group, 193, int(time()) + 600
+        )
+
+        async def preflight():
+            events.append("preflight")
+            await asyncio.sleep(1.5 if not near_cutoff else 0.1)
+
+        async def photo_role():
+            await preflight()
+            events.append("photo")
+            return photo
+
+        async def reader_role(candidate):
+            assert candidate is photo
+            await preflight()
+            events.append("reader")
+            await preflight()
+            return reader
+
+        async def community_role():
+            await preflight()
+            events.append("community")
+            return wall
+
+        def wire(request):
+            assert request.method == "POST"
+            form = parse_qs(request.content.decode())
+            assert form["access_token"] == [wall.secret]
+            method = request.url.path.rsplit("/", 1)[-1]
+            events.append(method)
+            if method == "groups.getById":
+                return httpx.Response(
+                    200, json={"response": {"groups": [{"id": GROUP}]}}
+                )
+            assert method == "groups.getTokenPermissions"
+            return httpx.Response(
+                200,
+                json={
+                    "response": {
+                        "mask": 1,
+                        "permissions": [{"name": "wall", "setting": 1}],
+                    }
+                },
+            )
+
+        rt = Runtime(
+            spec,
+            None,
+            None,
+            SimpleNamespace(
+                photo=photo_role, reader=reader_role, community=community_role
+            ),
+            transport_factory=lambda: httpx.MockTransport(wire),
+            clock=(
+                (lambda: spec.prepare_at + timedelta(seconds=CLAIM_WINDOW - 0.02))
+                if near_cutoff
+                else (lambda: datetime.now(UTC))
+            ),
+            shared_photo=True,
+        )
+        rt._preflight = preflight
+        result = await rt.auth_preflight()
+        if near_cutoff:
+            assert result == "auth_unresolved"
+            assert events == ["preflight"]
+        else:
+            assert result == "auth_ok"
+            assert events.count("preflight") == 7
+            assert events == [
+                "preflight",
+                "preflight",
+                "photo",
+                "preflight",
+                "reader",
+                "preflight",
+                "preflight",
+                "community",
+                "groups.getById",
+                "groups.getTokenPermissions",
+                "preflight",
+                "community",
+                "preflight",
+            ]
+
+    assert AUTH_COMMUNITY_SECONDS == 10
+    assert 10.66 < AUTH_WORK_SECONDS < AUTH_PROCESS_SECONDS < CLAIM_WINDOW < LEAD
+    asyncio.run(scenario(False))
+    asyncio.run(scenario(True))

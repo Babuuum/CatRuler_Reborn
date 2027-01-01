@@ -4,9 +4,16 @@ import asyncio
 from datetime import timedelta
 
 LEAD = 1320
-CLAIM_WINDOW = 30
-AUTH_WORK_SECONDS = 10
-AUTH_PROCESS_SECONDS = 15
+# The claim aperture includes recovered-proof, host provisioning, interpreter
+# startup, full role revalidation, and the final atomic claim. A measured
+# production-profile read-only rehearsal took 10.66s for auth work alone,
+# 14.98s for the worker lifecycle (old 10s/15s budgets).
+# No late catchup: all bounds remain clipped to prepare_at, and the separate
+# generation cutoffs and publication deadline are unchanged.
+CLAIM_WINDOW = 90
+AUTH_WORK_SECONDS = 25
+AUTH_PROCESS_SECONDS = 35
+AUTH_COMMUNITY_SECONDS = 10
 IMAGE_SECONDS = 300
 CAPTION_SECONDS = 58
 STAGGER = 60

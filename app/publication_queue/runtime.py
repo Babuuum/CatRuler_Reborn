@@ -33,7 +33,7 @@ from .runtime_vk import (
     role_secret,
 )
 from .stock_ticket import MARKER as STOCK_MARKER
-from .stock_timing import AUTH_WORK_SECONDS, CLAIM_WINDOW
+from .stock_timing import AUTH_COMMUNITY_SECONDS, AUTH_WORK_SECONDS, CLAIM_WINDOW
 from .stock_timing import LEAD as STOCK_LEAD
 from .stock_timing import remaining as stock_remaining
 from .vk_diagnostics import (
@@ -731,7 +731,11 @@ class Runtime:
                     self.transport_factory,
                     lambda: candidate.still_current() is True
                     and read.current(spec.group, int(time())),
-                ).verify(wall_role, spec.wall_source, seconds=seconds)
+                ).verify(
+                    wall_role,
+                    spec.wall_source,
+                    seconds=min(AUTH_COMMUNITY_SECONDS, seconds),
+                )
                 require(
                     role_secret(await self.roles.community(), spec.wall_source) == wall
                 )
