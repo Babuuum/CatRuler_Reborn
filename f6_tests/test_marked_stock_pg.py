@@ -105,6 +105,10 @@ async def database(
         incident_marker = "\n-- BEGIN ACCEPTED INCIDENT ARCHIVE V1"
         ready, incident = ready.split(incident_marker, 1)
         incident = incident_marker + incident
+        # The v3 migration is exercised explicitly against a populated v2
+        # database. Existing fixture lanes keep their original schema version.
+        unstarted_marker = "\n-- BEGIN STOCK UNSTARTED REGRANT V3"
+        incident, _ = incident.split(unstarted_marker, 1)
         assert not accepted_incident_installed or ready_transfer_installed
         if accepted_incident_installed:
             ready += incident
@@ -2088,5 +2092,504 @@ def test_preflight_actual_helper_worker_role(local_cluster, tmp_path):
                 "vk_run",
             ):
                 assert not await db.seen(f"SELECT * FROM publication_f6.{table}")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "case", ["direct", "restored_continuation", "dirty_probe", "race"]
+)
+def test_unstarted_regrant_v3_preserves_shared_root(local_cluster, case):
+    """Populate v2 first; apply owner-only v3; never mint a second daily root."""
+    import asyncpg
+    from sqlalchemy.exc import DBAPIError, NoResultFound
+
+    from app.publication_queue.runtime import RuntimeDeniedError
+    from app.publication_queue.stock_authority import validate_grant
+    from tools.catruler_queue_install import continuation
+    from tools.catruler_queue_regrant import regrant
+
+    async def scenario():
+        async with database(
+            local_cluster,
+            ready_transfer_installed=True,
+            accepted_incident_installed=True,
+        ) as db:
+
+            async def retired_count(occ):
+                # Full-schema view executes the protected worker function.
+                # The generic observer intentionally lacks EXECUTE; do not
+                # grant it new privileges for a test.
+                async with db.worker.begin() as conn:
+                    await conn.execute(text("SET TRANSACTION READ ONLY"))
+                    return (
+                        await conn.execute(
+                            text(
+                                "SELECT count(*) FROM publication_f6.retired_control_valid WHERE occurrence=:occ"
+                            ),
+                            dict(occ=occ),
+                        )
+                    ).scalar_one()
+
+            now = datetime.now(UTC)
+            if (now - timedelta(minutes=80)).date() != (
+                now + timedelta(minutes=40)
+            ).date():
+                pytest.skip("fixture requires single UTC day")
+            old = (
+                await db.materialize(
+                    id=209710041,
+                    balance=5770,
+                    resume=True,
+                    publish_at=now - timedelta(minutes=45),
+                    album_id=312751487,
+                )
+            ).spec
+            old_grant = db.old_grant
+            if case == "restored_continuation":
+                # Restore a historical exact continuation receipt using only
+                # fixture-owner seed logic, with current live clocks unchanged.
+                prior = replace(
+                    old,
+                    due=now - timedelta(minutes=8),
+                    deadline=now - timedelta(minutes=3),
+                    occurrence=uuid4(),
+                    source="d" * 40,
+                    identity_source_tree="e" * 40,
+                    image="sha256:" + "f" * 64,
+                )
+                observation = old.deadline + timedelta(seconds=1)
+                assert observation < prior.prepare_at < prior.deadline < now
+                history_evidence = {
+                    k: old_grant[k]
+                    for k in ("account", "provider", "pool", "balance", "day", "units")
+                } | {
+                    "coverage": "isolated",
+                    "spent": 0,
+                    "observed": observation.isoformat(),
+                    "expires": prior.deadline.isoformat(),
+                }
+                c, prior_grant = continuation(
+                    old, prior, old_grant, history_evidence, uuid4(), "e" * 64
+                )
+                vals = c | {
+                    "prepare": prior.prepare_at,
+                    "deadline": prior.deadline,
+                    "source": prior.source,
+                    "retired": observation,
+                }
+                async with db.owner.begin() as conn:
+                    # Historical-only restore, equivalent to the prior fixture
+                    # roster seeding in materialize(); all product guards are
+                    # enabled before the actual migration/regrant under test.
+                    await conn.execute(
+                        text(
+                            """
+                        INSERT INTO publication_f6.retired_control
+                          (target,due,plan_hash,occurrence,retired_at,reason)
+                        VALUES (:target,:old_due,:old_plan,:old_occurrence,:retired,'pre_dispatch_unstarted')
+                    """
+                        ),
+                        vals,
+                    )
+                    await conn.execute(
+                        text(
+                            """
+                        UPDATE publication_f6.runtime_arm SET enabled=false WHERE (target,due)=(:target,:old_due)
+                    """
+                        ),
+                        vals,
+                    )
+                    await conn.execute(
+                        text(
+                            """
+                        UPDATE publication_f6.appointment SET state='missed' WHERE (target,due)=(:target,:old_due)
+                    """
+                        ),
+                        vals,
+                    )
+                    guards = (
+                        ("vk_identity_policy", "vk_identity_policy_new_only"),
+                        ("stock_plan", "stock_plan_new"),
+                        ("stock_scope", "stock_scope_new"),
+                        ("stock_allowance_continuation", "stock_continuation_guard"),
+                    )
+                    for table, trigger in guards:
+                        await script(
+                            conn,
+                            f"ALTER TABLE publication_f6.{table} DISABLE TRIGGER {trigger}",
+                        )
+                    for sql in (
+                        """INSERT INTO publication_f6.appointment(target,due,prepare_at,deadline)
+                           VALUES (:target,:new_due,:prepare,:deadline)""",
+                        """INSERT INTO publication_f6.runtime_arm(target,due,plan_hash,enabled)
+                           VALUES (:target,:new_due,:new_plan,true)""",
+                        """INSERT INTO publication_f6.expiry_scope(target,due,prepare_at,deadline,plan_hash,epoch,occurrence)
+                           VALUES (:target,:new_due,:prepare,:deadline,:new_plan,1,:new_occurrence)""",
+                        """INSERT INTO publication_f6.vk_identity_policy(target,due,plan_hash,occurrence,
+                             policy_version,source_sha,source_tree,installed_oci)
+                           VALUES (:target,:new_due,:new_plan,:new_occurrence,1,:source,:new_tree,:new_image)""",
+                        """INSERT INTO publication_f6.stock_plan(target,due,plan_hash)
+                           VALUES (:target,:new_due,:new_plan)""",
+                        """INSERT INTO publication_f6.event(target,due,at,kind)
+                           VALUES (:target,:new_due,:prepare,'scheduled')""",
+                        """INSERT INTO publication_f6.stock_scope(target,due,plan_hash,occurrence,source_tree,
+                             installed_oci,provider,account,pool,utc_day,units,profile,allocation_digest,
+                             grant_digest,grant_expires)
+                           VALUES (:target,:new_due,:new_plan,:new_occurrence,:new_tree,:new_image,
+                             :provider,:account,:pool,:utc_day,:units,:new_profile,:continuation_digest,
+                             :grant_digest,:deadline)""",
+                    ):
+                        await conn.execute(text(sql), vals)
+                    await conn.execute(
+                        text(
+                            "INSERT INTO publication_f6.stock_allowance_continuation ("
+                            + ",".join(c)
+                            + ") VALUES ("
+                            + ",".join(":" + k for k in c)
+                            + ")"
+                        ),
+                        c,
+                    )
+                    for table, trigger in reversed(guards):
+                        await script(
+                            conn,
+                            f"ALTER TABLE publication_f6.{table} ENABLE TRIGGER {trigger}",
+                        )
+                assert await retired_count(old.occurrence) == 1
+                assert (
+                    await db.seen(
+                        """SELECT s.allocation_digest=x.allocation_digest
+                       FROM publication_f6.stock_scope s JOIN publication_f6.stock_allowance x
+                       USING(provider,account,pool,utc_day) WHERE s.occurrence=:occ""",
+                        occ=prior.occurrence,
+                    )
+                    == [(False,)]
+                )
+                old = prior
+                old_grant = prior_grant
+
+            root = await db.seen("SELECT * FROM publication_f6.stock_allowance")
+            prior_continuations = await db.seen(
+                "SELECT * FROM publication_f6.stock_allowance_continuation"
+            )
+            prior_regrants = await db.seen(
+                "SELECT * FROM publication_f6.stock_daily_regrant_v2"
+            )
+            prior_retired = await db.seen(
+                "SELECT * FROM publication_f6.retired_control"
+            )
+            migration = (SQL.parent / "stock-unstarted-regrant-v3.sql").read_text()
+            async with db.owner.connect() as conn:
+                oid = (
+                    await conn.execute(
+                        text(
+                            "SELECT oid FROM pg_database WHERE datname=current_database()"
+                        )
+                    )
+                ).scalar_one()
+                await conn.rollback()
+
+                def ddl(expected_oid):
+                    return (
+                        migration.replace(":'queue_database'", "'vk_test'")
+                        .replace(":'queue_oid'", f"'{expected_oid}'")
+                        .replace(":'queue_marker'", "'synthetic-stock-fixture'")
+                        .replace(":'queue_owner'", "'vk_owner'")
+                    )
+
+                with pytest.raises(asyncpg.RaiseError, match="identity denied"):
+                    await script(conn, ddl(oid + 1))
+                await script(conn, "ROLLBACK")
+                with pytest.raises(asyncpg.DivisionByZeroError):
+                    await script(
+                        conn, ddl(oid).replace("COMMIT;", "SELECT 1/0; COMMIT;")
+                    )
+                await script(conn, "ROLLBACK")
+                await script(conn, ddl(oid))
+                with pytest.raises(asyncpg.RaiseError, match="preimage denied"):
+                    await script(conn, ddl(oid))
+                await script(conn, "ROLLBACK")
+            assert await db.seen("SELECT * FROM publication_f6.stock_allowance") == root
+            assert (
+                await db.seen(
+                    "SELECT * FROM publication_f6.stock_allowance_continuation"
+                )
+                == prior_continuations
+            )
+            assert (
+                await db.seen("SELECT * FROM publication_f6.stock_daily_regrant_v2")
+                == prior_regrants
+            )
+            assert (
+                await db.seen("SELECT * FROM publication_f6.retired_control")
+                == prior_retired
+            )
+            if case == "dirty_probe":
+                async with db.owner.begin() as conn:
+                    await conn.execute(
+                        text(
+                            """
+                        INSERT INTO publication_f6.stock_probe(target,due,claim,probe_no,consumed_at)
+                        VALUES (:target,:due,:claim,1,clock_timestamp())
+                    """
+                        ),
+                        dict(target=old.target, due=old.due, claim=uuid4()),
+                    )
+            due = datetime.now(UTC) + timedelta(minutes=30)
+            new = replace(
+                old,
+                due=due,
+                deadline=due + timedelta(minutes=5),
+                occurrence=uuid4(),
+                source="9" * 40,
+                identity_source_tree="8" * 40,
+                image="sha256:" + "7" * 64,
+            )
+            evidence = {
+                k: old_grant[k]
+                for k in ("provider", "account", "pool", "balance", "day", "units")
+            } | {
+                "spent": 0,
+                "coverage": "isolated",
+                "observed": datetime.now(UTC).isoformat(),
+                "expires": new.deadline.isoformat(),
+                "absolute_ceiling": 5770,
+                "predecessor_mode": "unstarted_exact",
+            }
+            admin = dict(
+                database="vk_test", role="vk_owner", marker="synthetic-stock-fixture"
+            )
+
+            async def submit(op, spec=new, data=evidence):
+                return await regrant(
+                    db.owner, admin, Plan(old, ()), Plan(spec, ()), data, op
+                )
+
+            if case == "dirty_probe":
+                with pytest.raises(NoResultFound):
+                    await submit(uuid4())
+                assert (
+                    await db.seen("SELECT * FROM publication_f6.retired_control")
+                    == prior_retired
+                )
+                assert (
+                    await db.seen("SELECT * FROM publication_f6.stock_daily_regrant_v2")
+                    == prior_regrants
+                )
+                assert (
+                    await db.seen("SELECT * FROM publication_f6.stock_allowance")
+                    == root
+                )
+                return
+            op = uuid4()
+            if case == "race":
+                other_op = uuid4()
+                results = await asyncio.gather(
+                    submit(op), submit(other_op), return_exceptions=True
+                )
+                winners = [i for i, v in enumerate(results) if isinstance(v, dict)]
+                assert len(winners) == 1
+                assert isinstance(results[1 - winners[0]], Exception)
+                if winners[0] == 1:
+                    op = other_op
+                receipt = results[winners[0]]
+            else:
+                receipt = await submit(op)
+            assert receipt["receipt"]["predecessor_mode"] == "unstarted_exact"
+            assert (
+                receipt["receipt"]["opening_spent"] == 0
+                and receipt["receipt"]["absolute_ceiling"] == 5770
+            )
+            assert await submit(op) == receipt
+            with pytest.raises(RuntimeDeniedError):
+                await submit(uuid4())
+            assert await db.seen("SELECT * FROM publication_f6.stock_allowance") == root
+            assert (
+                await db.seen(
+                    "SELECT * FROM publication_f6.stock_allowance_continuation"
+                )
+                == prior_continuations
+            )
+            assert await db.seen(
+                "SELECT count(*) FROM publication_f6.stock_daily_regrant_v2"
+            ) == [(1,)]
+            assert await retired_count(old.occurrence) == 1
+            # Challenge the independent SQL trigger directly. BEFORE INSERT
+            # must reject a false proof even before duplicate-key enforcement.
+            with pytest.raises(
+                DBAPIError, match="daily regrant predecessor proof denied"
+            ):
+                async with db.owner.begin() as conn:
+                    row = (
+                        (
+                            await conn.execute(
+                                text(
+                                    "SELECT * FROM publication_f6.stock_daily_regrant_v2"
+                                )
+                            )
+                        )
+                        .mappings()
+                        .one()
+                    )
+                    bad = dict(row) | {
+                        "operation_id": uuid4(),
+                        "input_digest": "1" * 64,
+                        "proof_digest": "0" * 64,
+                    }
+                    await conn.execute(
+                        text(
+                            "INSERT INTO publication_f6.stock_daily_regrant_v2 ("
+                            + ",".join(bad)
+                            + ") VALUES ("
+                            + ",".join(":" + k for k in bad)
+                            + ")"
+                        ),
+                        bad,
+                    )
+            with pytest.raises(DBAPIError, match="daily regrant is immutable"):
+                async with db.owner.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "UPDATE publication_f6.stock_daily_regrant_v2 SET proof_digest=proof_digest"
+                        )
+                    )
+            assert await submit(op) == receipt
+            assert await db.seen(
+                "SELECT count(*) FROM publication_f6.runtime_arm WHERE enabled AND target=:t",
+                t=new.target,
+            ) == [(1,)]
+            async with db.worker.begin() as conn:
+                await conn.execute(text("SET TRANSACTION READ ONLY"))
+                scope, pg_now = await StockRepository(db.worker, new).bound(conn)
+                validate_grant(new, receipt["grant"], scope, pg_now)
+                assert (scope.spent, scope.balance, scope.absolute_ceiling) == (
+                    0,
+                    5770,
+                    5770,
+                )
+                assert not (
+                    await conn.execute(
+                        text(
+                            "SELECT has_table_privilege(current_user,'publication_f6.stock_daily_regrant_v2','INSERT,UPDATE,DELETE,TRUNCATE')"
+                        )
+                    )
+                ).scalar_one()
+
+    asyncio.run(scenario())
+
+
+def test_unstarted_v3_migration_preserves_populated_regrant(local_cluster):
+    """Existing successful v2 owner receipt and positive debits survive v3."""
+    from tools.catruler_queue_regrant import regrant
+
+    async def scenario():
+        async with database(
+            local_cluster,
+            ready_transfer_installed=True,
+            accepted_incident_installed=True,
+        ) as db:
+            now = datetime.now(UTC)
+            if (now - timedelta(minutes=45)).date() != (
+                now + timedelta(minutes=40)
+            ).date():
+                pytest.skip("fixture requires single UTC day")
+            job = await db.materialize(
+                id=209710041,
+                resume=True,
+                balance=5770,
+                publish_at=now - timedelta(minutes=10),
+                album_id=312751487,
+            )
+            await job.start()
+            await job.caption()
+            for ordinal in range(1, 5):
+                await job.finish(
+                    await job.attempt(ordinal),
+                    None,
+                    fate="unknown",
+                    reason="transport_error",
+                )
+            due = datetime.now(UTC) + timedelta(minutes=30)
+            successor = replace(
+                job.spec,
+                occurrence=uuid4(),
+                due=due,
+                deadline=due + timedelta(minutes=5),
+            )
+            admin = dict(
+                database="vk_test", role="vk_owner", marker="synthetic-stock-fixture"
+            )
+            op = uuid4()
+            evidence = dict(
+                provider="cloudflare",
+                account=ACCOUNT,
+                pool="fixture-pool",
+                day=job.spec.due.date().isoformat(),
+                units="native",
+                balance=5770,
+                spent=2410,
+                coverage="isolated",
+                observed=datetime.now(UTC).isoformat(),
+                expires=successor.deadline.isoformat(),
+                absolute_ceiling=5770,
+                predecessor_mode="marked_quarantined",
+            )
+            receipt = await regrant(
+                db.owner, admin, Plan(job.spec, ()), Plan(successor, ()), evidence, op
+            )
+            tables = (
+                "stock_allowance",
+                "stock_scope",
+                "stock_attempt",
+                "stock_daily_regrant_v2",
+                "retired_control",
+            )
+            before = [
+                await db.seen(f"SELECT * FROM publication_f6.{table}")
+                for table in tables
+            ]
+            assert await db.seen(
+                "SELECT spent,balance FROM publication_f6.stock_allowance"
+            ) == [(2410, 5770)]
+            async with db.owner.connect() as conn:
+                oid = (
+                    await conn.execute(
+                        text(
+                            "SELECT oid FROM pg_database WHERE datname=current_database()"
+                        )
+                    )
+                ).scalar_one()
+                await conn.rollback()
+                migration = (SQL.parent / "stock-unstarted-regrant-v3.sql").read_text()
+                migration = (
+                    migration.replace(":'queue_database'", "'vk_test'")
+                    .replace(":'queue_oid'", f"'{oid}'")
+                    .replace(":'queue_marker'", "'synthetic-stock-fixture'")
+                    .replace(":'queue_owner'", "'vk_owner'")
+                )
+                await script(conn, migration)
+            assert [
+                await db.seen(f"SELECT * FROM publication_f6.{table}")
+                for table in tables
+            ] == before
+            assert (
+                await regrant(
+                    db.owner,
+                    admin,
+                    Plan(job.spec, ()),
+                    Plan(successor, ()),
+                    evidence,
+                    op,
+                )
+                == receipt
+            )
+            async with db.worker.begin() as conn:
+                await conn.execute(text("SET TRANSACTION READ ONLY"))
+                from app.publication_queue.stock_authority import validate_grant
+
+                scope, pg_now = await StockRepository(db.worker, successor).bound(conn)
+                validate_grant(successor, receipt["grant"], scope, pg_now)
+                assert scope.spent == 2410 and scope.balance == 5770
 
     asyncio.run(scenario())

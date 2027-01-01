@@ -708,6 +708,20 @@ helper does not start the service, exchange configuration, mint a new daily
 allowance, or recover an interrupted generation/upload/publication. Never
 remove an ownership hold manually to force a new launch.
 
+When a subsequent slot genuinely expires before any claim or effect and the
+supervisor has already cleared its inflight marker, use the owner-only
+`stock-unstarted-regrant-v3.sql` migration and the existing daily regrant tool's
+`unstarted_exact` predecessor mode. This is not a second daily allocation:
+the shared root, cost/attempt ledger, absolute ceiling, old continuation and
+old regrant receipts remain unchanged. The transaction locks the old scope,
+archives/disarms only an exact expired unstarted predecessor, independently
+recomputes the no-effect digest in SQL, and installs one fresh successor.
+Never use this mode for a dirty probe, any claim, preparation, or an unknown
+external effect. The migration changes only the mode constraint and trigger
+function; it verifies the exact old PostgreSQL function definition, target
+and owner before changing anything. Existing `marked_quarantined` and
+`confirmed_exact` proof requirements are unchanged.
+
 The designated manual token is still updated only by its owner, in the existing
 private `token.txt` file and with its existing path/owner/mode. No automatic VK
 ID rotation or fallback token is implicitly authorized by this queue.

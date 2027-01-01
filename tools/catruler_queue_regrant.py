@@ -27,8 +27,10 @@ from app.publication_queue.stock_authority import (
     validate_grant,
 )
 from tools.catruler_queue_install import (
+    UNSTARTED,
     _admission,
     _materialize,
+    _retire_control,
     _retire_marked_control_v2,
     _sha_json,
     _stopped,
@@ -96,7 +98,10 @@ async def regrant(engine, admin, prior, successor, evidence, operation_id):
             "predecessor_mode",
         }
     )
-    require(evidence["predecessor_mode"] in ("marked_quarantined", "confirmed_exact"))
+    require(
+        evidence["predecessor_mode"]
+        in ("marked_quarantined", "confirmed_exact", "unstarted_exact")
+    )
     require(evidence["coverage"] in ("isolated", "all_consumers"))
     require(
         all(
@@ -264,6 +269,46 @@ async def regrant(engine, admin, prior, successor, evidence, operation_id):
                     FROM publication_f6.marked_retirement_v2 m
                     JOIN publication_f6.marked_retirement_valid_v2 v USING(target,due)
                     WHERE m.target=:target AND m.due=:old_due"""
+            elif p["predecessor_mode"] == "unstarted_exact":
+                # Hold the exact old scope through retirement and receipt insertion.
+                # No generation or publication authority was issued for this slot.
+                require(
+                    (
+                        await conn.execute(
+                            text(
+                                """
+                        SELECT 1 FROM publication_f6.stock_scope s
+                        WHERE (s.target,s.due,s.plan_hash,s.occurrence)=
+                            (:target,:old_due,:old_plan,:old_occurrence)
+                        AND s.claim IS NULL AND s.run IS NULL AND NOT s.held
+                        AND s.grant_expires<=clock_timestamp()
+                        FOR UPDATE OF s
+                    """
+                            ),
+                            p,
+                        )
+                    ).scalar_one_or_none()
+                    == 1
+                )
+                require(
+                    await _retire_control(conn, admin, prior, UNSTARTED) == "retired"
+                )
+                proof_sql = """SELECT encode(sha256(convert_to(jsonb_build_array(to_jsonb(r),to_jsonb(s))::text,'UTF8')),'hex')
+                    FROM publication_f6.retired_control r
+                    JOIN publication_f6.retired_control_valid v USING(target,due,plan_hash,occurrence)
+                    JOIN publication_f6.retire_control_candidate a USING(target,due)
+                    JOIN publication_f6.stock_scope s USING(target,due,plan_hash,occurrence)
+                    WHERE (r.target,r.due,r.plan_hash,r.occurrence)=(:target,:old_due,:old_plan,:old_occurrence)
+                    AND r.reason='pre_dispatch_unstarted' AND a.state='missed'
+                    AND r.retired_at>=a.deadline AND a.deadline<=:observed_at AND s.grant_expires<=:observed_at
+                    AND s.claim IS NULL AND s.run IS NULL AND NOT s.held
+                    AND NOT EXISTS (SELECT FROM publication_f6.stock_attempt x WHERE (x.target,x.due)=(s.target,s.due))
+                    AND NOT EXISTS (SELECT FROM publication_f6.stock_probe x WHERE (x.target,x.due)=(s.target,s.due))
+                    AND NOT EXISTS (SELECT FROM publication_f6.caption_attempt x WHERE (x.target,x.due)=(s.target,s.due))
+                    AND NOT EXISTS (SELECT FROM publication_f6.generation_diagnostic x WHERE (x.target,x.due)=(s.target,s.due))
+                    AND NOT EXISTS (SELECT FROM publication_f6.vk_verify_observation x WHERE (x.target,x.due)=(s.target,s.due))
+                    AND NOT EXISTS (SELECT FROM publication_f6.vk_identity_observation x WHERE (x.target,x.due)=(s.target,s.due))
+                    AND NOT EXISTS (SELECT FROM publication_f6.vk_identity_read_lifecycle x WHERE (x.target,x.due)=(s.target,s.due))"""
             else:
                 proof_sql = """SELECT encode(sha256(convert_to(jsonb_build_array(to_jsonb(c),to_jsonb(p))::text,'UTF8')),'hex')
                     FROM publication_f6.vk_identity_confirmed c
