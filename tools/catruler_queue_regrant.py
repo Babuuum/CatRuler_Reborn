@@ -100,7 +100,12 @@ async def regrant(engine, admin, prior, successor, evidence, operation_id):
     )
     require(
         evidence["predecessor_mode"]
-        in ("marked_quarantined", "confirmed_exact", "unstarted_exact")
+        in (
+            "marked_quarantined",
+            "confirmed_exact",
+            "unstarted_exact",
+            "prewall_closed",
+        )
     )
     require(evidence["coverage"] in ("isolated", "all_consumers"))
     require(
@@ -163,6 +168,7 @@ async def regrant(engine, admin, prior, successor, evidence, operation_id):
     try:
         async with engine.begin() as conn:
             await conn.execute(text("SET LOCAL synchronous_commit=on"))
+            await conn.execute(text("SET LOCAL timezone='UTC'"))
             await conn.execute(text("SET LOCAL lock_timeout='3s'"))
             await conn.execute(text("SET LOCAL statement_timeout='5s'"))
             await _check_db(conn, admin)
@@ -309,6 +315,64 @@ async def regrant(engine, admin, prior, successor, evidence, operation_id):
                     AND NOT EXISTS (SELECT FROM publication_f6.vk_verify_observation x WHERE (x.target,x.due)=(s.target,s.due))
                     AND NOT EXISTS (SELECT FROM publication_f6.vk_identity_observation x WHERE (x.target,x.due)=(s.target,s.due))
                     AND NOT EXISTS (SELECT FROM publication_f6.vk_identity_read_lifecycle x WHERE (x.target,x.due)=(s.target,s.due))"""
+            elif p["predecessor_mode"] == "prewall_closed":
+                # Close only an expired, durably terminal prewall occurrence.
+                # All original upload/generation records remain unchanged.
+                require(
+                    (
+                        await conn.execute(
+                            text(
+                                """
+                    INSERT INTO publication_f6.retired_control
+                        (target,due,plan_hash,occurrence,retired_at,reason)
+                    SELECT target,due,plan_hash,occurrence,clock_timestamp(),'prewall_closed_v1'
+                    FROM publication_f6.prewall_archive_candidate_v1
+                    WHERE (target,due,plan_hash,occurrence)=(:target,:old_due,:old_plan,:old_occurrence)
+                      AND greatest(deadline,lease_until,grant_expires)<=:observed_at
+                    """
+                            ),
+                            p,
+                        )
+                    ).rowcount
+                    == 1
+                )
+                require(
+                    (
+                        await conn.execute(
+                            text(
+                                """
+                    INSERT INTO publication_f6.prewall_archive_receipt_v1
+                       (target,due,plan_hash,occurrence,operation_id,source_digest,observed_at,retirement_binding)
+                    SELECT c.target,c.due,c.plan_hash,c.occurrence,:operation_id,c.source_digest,:observed_at,to_jsonb(r)
+                    FROM publication_f6.prewall_archive_candidate_v1 c
+                    JOIN publication_f6.retired_control r USING(target,due,plan_hash,occurrence)
+                    WHERE (c.target,c.due,c.plan_hash,c.occurrence)=(:target,:old_due,:old_plan,:old_occurrence)
+                    """
+                            ),
+                            p,
+                        )
+                    ).rowcount
+                    == 1
+                )
+                require(
+                    (
+                        await conn.execute(
+                            text(
+                                """
+                    UPDATE publication_f6.runtime_arm SET enabled=false
+                    WHERE (target,due,plan_hash)=(:target,:old_due,:old_plan) AND enabled
+                    """
+                            ),
+                            p,
+                        )
+                    ).rowcount
+                    == 1
+                )
+                proof_sql = """SELECT encode(sha256(convert_to(to_jsonb(i)::text,'UTF8')),'hex')
+                   FROM publication_f6.prewall_archive_receipt_v1 i
+                   JOIN publication_f6.prewall_archive_valid_v1 v USING(target,due,plan_hash,occurrence)
+                   WHERE (i.target,i.due,i.plan_hash,i.occurrence)=(:target,:old_due,:old_plan,:old_occurrence)
+                   AND i.observed_at<=:observed_at"""
             else:
                 proof_sql = """SELECT encode(sha256(convert_to(jsonb_build_array(to_jsonb(c),to_jsonb(p))::text,'UTF8')),'hex')
                     FROM publication_f6.vk_identity_confirmed c

@@ -176,6 +176,32 @@ _INCIDENT_ACL_SQL = """
   FROM pg_proc p CROSS JOIN ns WHERE p.pronamespace=ns.oid AND p.proname LIKE 'accepted_incident_%') IS TRUE
 """
 
+# V4 extends the exact incident catalog, retaining the old v1/v3 pins.
+PREWALL_DEFINITION_SQL = (
+    INCIDENT_DEFINITION_SQL.replace(
+        "OR c.relname LIKE 'accepted_incident_%')",
+        "OR c.relname LIKE 'accepted_incident_%' OR c.relname LIKE 'prewall_archive_%' OR c.relname='stock_daily_regrant_v2')",
+        1,
+    )
+    .replace(
+        "OR p.proname LIKE 'accepted_incident_%' OR p.proname IN",
+        "OR p.proname LIKE 'accepted_incident_%' OR p.proname LIKE 'prewall_archive_%' OR p.proname='stock_daily_regrant_guard_v2' OR p.proname IN",
+        1,
+    )
+    .replace(
+        "OR t.tgname LIKE 'accepted_incident_%' OR t.tgname IN",
+        "OR t.tgname LIKE 'accepted_incident_%' OR t.tgname LIKE 'prewall_archive_%' OR t.tgname IN",
+        1,
+    )
+)
+PREWALL_DEFINITION_SHA = (
+    "cb1f3bf345459a240446ab2f5176e1e057aefb09a8924a1e783cfa31acf0dda4"
+)
+_PREWALL_PRESENT_SQL = _INCIDENT_PRESENT_SQL.replace(
+    "accepted_incident_", "prewall_archive_"
+)
+_PREWALL_ACL_SQL = _INCIDENT_ACL_SQL.replace("accepted_incident_", "prewall_archive_")
+
 # A single scalar works with SQLAlchemy and asyncpg. Call under pg_catalog.
 # Presence is deliberately broader than the fingerprint's expected object set.
 RECOVERY_CATALOG_SQL = (
@@ -213,6 +239,8 @@ RECOVERY_CATALOG_SQL = (
     + """'
  AND ((NOT ("""
     + _INCIDENT_PRESENT_SQL
+    + """) AND NOT ("""
+    + _PREWALL_PRESENT_SQL
     + """) AND ("""
     + RECOVERY_DEFINITION_SQL.rstrip().removesuffix(";")
     + """)='"""
@@ -223,8 +251,21 @@ RECOVERY_CATALOG_SQL = (
     + INCIDENT_DEFINITION_SQL.rstrip().removesuffix(";")
     + """)='"""
     + INCIDENT_DEFINITION_SHA
+    + """' AND NOT ("""
+    + _PREWALL_PRESENT_SQL
+    + """)"""
+    + _INCIDENT_ACL_SQL
+    + """) OR (("""
+    + _INCIDENT_PRESENT_SQL
+    + """) AND ("""
+    + _PREWALL_PRESENT_SQL
+    + """) AND ("""
+    + PREWALL_DEFINITION_SQL.rstrip().removesuffix(";")
+    + """)='"""
+    + PREWALL_DEFINITION_SHA
     + """'"""
     + _INCIDENT_ACL_SQL
+    + _PREWALL_ACL_SQL
     + """))
  AND (SELECT count(*)=4 AND bool_and(
    r.relowner=ns.nspowner

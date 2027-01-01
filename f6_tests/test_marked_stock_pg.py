@@ -238,6 +238,7 @@ class Fixture:
         resume=False,
         host=None,
         album_id=None,
+        deadline_seconds=None,
     ):
         # T is comfortably in the future at provisioning. The fixture
         # repository moves its PG-observed clock there without waiting 90s.
@@ -252,6 +253,10 @@ class Fixture:
             spec = replace(spec, host=host)
         if album_id is not None:
             spec = replace(spec, photo_album_id=album_id)
+        if deadline_seconds is not None:
+            spec = replace(
+                spec, deadline=spec.due + timedelta(seconds=deadline_seconds)
+            )
         p = dict(
             target=spec.target,
             due=spec.due,
@@ -994,6 +999,7 @@ def test_photo_retention_runner_catalog_guard(local_cluster, admin):
     [
         "exact",
         "album_exact",
+        "album_blank",
         "permuted",
         "lost_ack",
         pytest.param(
@@ -1016,7 +1022,7 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
     from f6_tests.test_vk_temp_blank_v5 import Stream
 
     async def scenario():
-        album_id = 23 if reply == "album_exact" else None
+        album_id = 23 if reply in ("album_exact", "album_blank") else None
         async with database(
             local_cluster,
             ready_transfer_installed=album_id is not None,
@@ -1091,6 +1097,9 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
                     id=209710041,
                     publish_at=datetime.now(UTC) - timedelta(seconds=1),
                     album_id=album_id,
+                    resume=reply == "album_blank",
+                    balance=5770 if reply == "album_blank" else 100,
+                    deadline_seconds=20 if reply == "album_blank" else None,
                 )
                 spec = job.spec
             policy = spec.identity_policy()
@@ -1207,9 +1216,13 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
                     if album_id:
                         assert b'name="file1"' in raw
                         data = {
-                            "photos_list": '[{"synthetic":1}]',
+                            "photos_list": (
+                                "" if reply == "album_blank" else '[{"synthetic":1}]'
+                            ),
                             "server": 1,
                             "hash": "synthetic",
+                            "aid": album_id,
+                            "gid": spec.group,
                         }
                     else:
                         data = {"photo": "synthetic", "server": 1, "hash": "synthetic"}
@@ -1333,6 +1346,168 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
                 generic.claim_send(await evidence()),
             )
             assert competing is None
+            if reply == "album_blank":
+                from sqlalchemy.exc import DBAPIError, NoResultFound
+
+                from app.publication_queue.retention_catalog import (
+                    PREWALL_DEFINITION_SHA,
+                    PREWALL_DEFINITION_SQL,
+                )
+                from tools.catruler_queue_regrant import regrant
+
+                assert result == "upload_unknown"
+                assert calls == [grant_method, "image"]
+                assert await db.seen(
+                    "SELECT spent,balance FROM publication_f6.stock_allowance"
+                ) == [(2410, 5770)]
+                old = spec
+                async with db.owner.connect() as conn:
+                    oid = (
+                        await conn.execute(
+                            text(
+                                "SELECT oid FROM pg_database WHERE datname=current_database()"
+                            )
+                        )
+                    ).scalar_one()
+                    await conn.rollback()
+                    for name in (
+                        "stock-unstarted-regrant-v3.sql",
+                        "stock-prewall-regrant-v4.sql",
+                    ):
+                        sql = (SQL.parent / name).read_text()
+                        for k, value in dict(
+                            queue_database="vk_test",
+                            queue_oid=str(oid),
+                            queue_marker="synthetic-stock-fixture",
+                            queue_owner="vk_owner",
+                        ).items():
+                            sql = sql.replace(f":'{k}'", f"'{value}'")
+                        await script(conn, sql)
+                    await conn.execute(text("SET LOCAL search_path=pg_catalog"))
+                    assert (
+                        await conn.execute(text(PREWALL_DEFINITION_SQL))
+                    ).scalar_one() == PREWALL_DEFINITION_SHA
+                    assert (
+                        await conn.execute(
+                            text(
+                                "SELECT count(*) FROM publication_f6.prewall_archive_candidate_v1"
+                            )
+                        )
+                    ).scalar_one() == 1
+                    await conn.rollback()
+                root = await db.seen("SELECT * FROM publication_f6.stock_allowance")
+                intents = await db.seen(
+                    "SELECT * FROM publication_f6.vk_intent ORDER BY stage,ordinal,seq"
+                )
+                items = await db.seen(
+                    "SELECT * FROM publication_f6.generation_item ORDER BY ordinal"
+                )
+                admin = dict(
+                    database="vk_test",
+                    role="vk_owner",
+                    marker="synthetic-stock-fixture",
+                )
+                next_due = datetime.now(UTC) + timedelta(minutes=30)
+                new = replace(
+                    old,
+                    due=next_due,
+                    deadline=next_due + timedelta(minutes=3),
+                    occurrence=uuid4(),
+                )
+
+                def facts():
+                    return dict(
+                        provider="cloudflare",
+                        account=ACCOUNT,
+                        pool="fixture-pool",
+                        day=old.due.date().isoformat(),
+                        units="native",
+                        balance=5770,
+                        spent=2410,
+                        coverage="isolated",
+                        observed=datetime.now(UTC).isoformat(),
+                        expires=new.deadline.isoformat(),
+                        absolute_ceiling=5770,
+                        predecessor_mode="prewall_closed",
+                    )
+
+                if datetime.now(UTC) < old.deadline:
+                    with pytest.raises((RuntimeDeniedError, DBAPIError, NoResultFound)):
+                        await regrant(
+                            db.owner,
+                            admin,
+                            Plan(old, ()),
+                            Plan(new, ()),
+                            facts(),
+                            uuid4(),
+                        )
+                await asyncio.sleep(
+                    max(0, (old.deadline - datetime.now(UTC)).total_seconds()) + 0.2
+                )
+                op = uuid4()
+                evidence = facts()
+                result = await regrant(
+                    db.owner, admin, Plan(old, ()), Plan(new, ()), evidence, op
+                )
+                assert result["receipt"]["predecessor_mode"] == "prewall_closed"
+                assert (
+                    await regrant(
+                        db.owner, admin, Plan(old, ()), Plan(new, ()), evidence, op
+                    )
+                    == result
+                )
+                with pytest.raises((RuntimeDeniedError, DBAPIError, NoResultFound)):
+                    await regrant(
+                        db.owner, admin, Plan(old, ()), Plan(new, ()), evidence, uuid4()
+                    )
+                assert (
+                    await db.seen("SELECT * FROM publication_f6.stock_allowance")
+                    == root
+                )
+                assert (
+                    await db.seen(
+                        "SELECT * FROM publication_f6.vk_intent ORDER BY stage,ordinal,seq"
+                    )
+                    == intents
+                )
+                assert (
+                    await db.seen(
+                        "SELECT * FROM publication_f6.generation_item ORDER BY ordinal"
+                    )
+                    == items
+                )
+                async with db.worker.begin() as conn:
+                    assert (
+                        await conn.execute(
+                            text(
+                                "SELECT count(*) FROM publication_f6.retired_control_valid WHERE occurrence=:v"
+                            ),
+                            dict(v=old.occurrence),
+                        )
+                    ).scalar_one() == 1
+                async with db.owner.begin() as conn:
+                    assert (
+                        await conn.execute(
+                            text(
+                                "SELECT count(*) FROM publication_f6.prewall_archive_valid_v1"
+                            )
+                        )
+                    ).scalar_one() == 1
+                    assert (
+                        await conn.execute(
+                            text(
+                                "SELECT a.state,r.enabled FROM publication_f6.appointment a JOIN publication_f6.runtime_arm r USING(target,due) ORDER BY a.due"
+                            )
+                        )
+                    ).all() == [("upload_unknown", False), ("pending", True)]
+                with pytest.raises(DBAPIError):
+                    async with db.owner.begin() as conn:
+                        await conn.execute(
+                            text(
+                                "UPDATE publication_f6.prewall_archive_receipt_v1 SET source_digest=repeat('a',64)"
+                            )
+                        )
+                return
             if reply == "lost_ack":
                 assert result != "confirmed"
                 await VKWorker(queue, wire, sender, reader).send_once(spec.due)

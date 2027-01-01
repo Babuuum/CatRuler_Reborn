@@ -385,3 +385,103 @@ def test_incident_retired_history_timezone(local_cluster):  # noqa: F811
             ) == [(2410, 5770)]
 
     asyncio.run(scenario())
+
+
+def test_prewall_v4_catalog_and_acl(local_cluster):  # noqa: F811
+    from app.publication_queue.retention_catalog import (
+        PREWALL_DEFINITION_SHA,
+        PREWALL_DEFINITION_SQL,
+        RECOVERY_CATALOG_SQL,
+        RECOVERY_RAW_RETENTION_SHA,
+    )
+    from app.publication_queue.vk_queue import retention_catalog_sha
+
+    async def scenario():
+        async with database(
+            local_cluster,
+            ready_transfer_installed=True,
+            accepted_incident_installed=True,
+        ) as db:
+
+            async def apply(sql):
+                async with db.owner.begin() as conn:
+                    await script(conn, sql)
+
+            acl = Path("deploy/catruler-queue/photo-retention-acl-v1.sql").read_text()
+            await apply(
+                "\n".join(
+                    line
+                    for line in acl.splitlines()
+                    if line not in {"BEGIN;", "COMMIT;"}
+                )
+            )
+            try:
+                await apply(
+                    "REVOKE ALL ON publication_f6.stock_ready_transfer_v1,publication_f6.ready_transfer_candidate_v1,publication_f6.ready_transfer_retired_valid_v1,publication_f6.ready_transfer_valid_v1,publication_f6.accepted_incident_v1,publication_f6.accepted_incident_candidate_v1,publication_f6.accepted_incident_valid_v1 FROM stock_observer"
+                )
+
+                async def catalog():
+                    async with db.worker.begin() as conn:
+                        await conn.execute(text("SET LOCAL search_path=pg_catalog"))
+                        assert (
+                            await retention_catalog_sha(conn)
+                            == RECOVERY_RAW_RETENTION_SHA
+                        )
+                        return (
+                            await conn.execute(text(RECOVERY_CATALOG_SQL))
+                        ).scalar_one()
+
+                assert await catalog() == "recovery"
+                async with db.owner.connect() as conn:
+                    oid = (
+                        await conn.execute(
+                            text(
+                                "SELECT oid FROM pg_database WHERE datname=current_database()"
+                            )
+                        )
+                    ).scalar_one()
+                    await conn.rollback()
+                    for name in (
+                        "stock-unstarted-regrant-v3.sql",
+                        "stock-prewall-regrant-v4.sql",
+                    ):
+                        sql = Path("deploy/catruler-queue", name).read_text()
+                        for k, value in dict(
+                            queue_database="vk_test",
+                            queue_oid=str(oid),
+                            queue_marker=ADMIN["marker"],
+                            queue_owner=ADMIN["role"],
+                        ).items():
+                            sql = sql.replace(f":'{k}'", f"'{value}'")
+                        await script(conn, sql)
+                    await conn.execute(text("SET LOCAL search_path=pg_catalog"))
+                    assert (
+                        await conn.execute(text(PREWALL_DEFINITION_SQL))
+                    ).scalar_one() == PREWALL_DEFINITION_SHA
+                    await conn.rollback()
+                assert await catalog() == "recovery"
+                await apply(
+                    "GRANT SELECT ON publication_f6.prewall_archive_receipt_v1 TO catruler_queue_worker"
+                )
+                assert await catalog() == "hold"
+                await apply(
+                    "REVOKE SELECT ON publication_f6.prewall_archive_receipt_v1 FROM catruler_queue_worker"
+                )
+                assert await catalog() == "recovery"
+                await apply(
+                    "ALTER TABLE publication_f6.prewall_archive_receipt_v1 DISABLE TRIGGER prewall_archive_guard"
+                )
+                assert await catalog() == "hold"
+                await apply(
+                    "ALTER TABLE publication_f6.prewall_archive_receipt_v1 ENABLE TRIGGER prewall_archive_guard"
+                )
+                assert await catalog() == "recovery"
+            finally:
+                await apply(
+                    """
+                    DROP OWNED BY catruler_photo_retention_runner,catruler_photo_retention_owner CASCADE;
+                    DROP ROLE IF EXISTS catruler_photo_retention_runner,catruler_photo_retention_owner;
+                """
+                )
+
+    asyncio.run(scenario())
