@@ -220,8 +220,15 @@ def photo(req):
     assert method=="photos.getWallUploadServer"
     return httpx.Response(200,json={"response":{"upload_url":"https://up.vk.com/fixture"}})
 
+# Both production routes now use async HTTP. Keep the read-only capability
+# probe separate from the effect-producing wire fixture by injecting the
+# actual verifier's transport factory, not by guessing from a shared VK URL.
 httpx.AsyncHTTPTransport=lambda **kw:httpx.MockTransport(wire)
-httpx.HTTPTransport=lambda **kw:httpx.MockTransport(photo)
+from functools import partial
+from app.publication_queue import deployment_resolver
+from app.publication_queue.runtime_vk import VKPhotoVerifier
+deployment_resolver.VKPhotoVerifier=partial(
+    VKPhotoVerifier, transport_factory=lambda:httpx.MockTransport(photo))
 runpy.run_module("tools.catruler_queue_run",run_name="__main__")
 '''
 
