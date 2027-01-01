@@ -465,3 +465,58 @@ def test_measured_cold_auth_chain_has_margin_without_loosening_rights():
     assert 10.66 < AUTH_WORK_SECONDS < AUTH_PROCESS_SECONDS < CLAIM_WINDOW < LEAD
     asyncio.run(scenario(False))
     asyncio.run(scenario(True))
+
+
+def test_album_delivery_normalization_bounds_and_actual_multipart():
+    from io import BytesIO
+    from random import Random
+
+    from PIL import Image
+
+    from app.publication_queue.domain import ALBUM_FRAME_LIMIT, FRAME_LIMIT
+    from app.publication_queue.generation_adapter import (
+        ImagePayloadError,
+        album_delivery_frame,
+        image_fingerprint,
+    )
+
+    def frame(seed, quality, size):
+        with Image.frombytes(
+            "RGB", (size, size), Random(seed).randbytes(size * size * 3)
+        ) as im:
+            output = BytesIO()
+            im.save(output, "JPEG", quality=quality)
+            return output.getvalue()
+
+    original = frame(17, 90, 1024)
+    other = frame(19, 90, 1024)
+    assert ALBUM_FRAME_LIMIT < len(original) <= FRAME_LIMIT
+    small = frame(21, 80, 128)
+    assert album_delivery_frame(small) == small
+    first = album_delivery_frame(original)
+    second = album_delivery_frame(other)
+    assert 0 < len(first) <= ALBUM_FRAME_LIMIT
+    assert 0 < len(second) <= ALBUM_FRAME_LIMIT
+    assert first == album_delivery_frame(original)
+    assert image_fingerprint(first) != image_fingerprint(second)
+    with Image.open(BytesIO(first)) as im:
+        im.load()
+        assert im.format == "JPEG" and im.width == im.height
+        assert im.width >= 800
+    with pytest.raises(ImagePayloadError):
+        album_delivery_frame(original[:-2])
+    with pytest.raises(ValueError):
+        vk_temp.strict_files(original, album=True)
+    # Legacy wall path remains backward compatible with existing frames.
+    assert vk_temp.strict_files(original)
+
+    async def exact():
+        url = "https://upload.vk.com/synthetic"
+        req = httpx.Request("POST", url, files=vk_temp.strict_files(first, album=True))
+        assert await vk_temp.multipart_format(req, first, album=True) == 1
+        bad = httpx.Request(
+            "POST", url, files={"file1": ("image.jpg", original, "image/jpeg")}
+        )
+        assert await vk_temp.multipart_format(bad, original, album=True) == 0
+
+    asyncio.run(exact())

@@ -10,7 +10,12 @@ import httpx
 from app.core.services.generation.quota_denial import DefinitiveQuotaDeniedError
 
 from .domain import Claim, digest
-from .generation_adapter import DailyGeneration, Recipe, image_fingerprint
+from .generation_adapter import (
+    DailyGeneration,
+    Recipe,
+    album_delivery_frame,
+    image_fingerprint,
+)
 from .prep_worker import check
 from .provider_wire_trace import AuthorityOutcome, Terminal
 from .stock_repository import StockAttempt, StockRepository
@@ -154,6 +159,8 @@ async def prepare_marked(runtime, ticket):
                             data = await generator.generate(
                                 recipe, ordinal, reserve, operation=operation
                             )
+                            if ordinal and spec.photo_album_id is not None:
+                                data = album_delivery_frame(data)
                             pixels = image_fingerprint(data) if ordinal else None
                             fate, reason = "winner", "complete"
                         except DefinitiveQuotaDeniedError as exc:

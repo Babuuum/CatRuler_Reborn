@@ -9,7 +9,7 @@ from io import BytesIO
 from zoneinfo import ZoneInfo
 
 import httpx
-from PIL import Image, ImageFile
+from PIL import Image, ImageFile, ImageOps
 
 from app.core.services.generation.post_generator import APIConfig, PostGenerator
 from app.core.services.generation.provider_foundation.adapters import ProviderError
@@ -31,7 +31,7 @@ from app.services.catruler_daily import cat_caption_prompt, cat_prompt, slot_ima
 from app.services.catruler_workers_free import DAILY_PAIR, DailyWorkersFreePolicy
 from app.services.provider_account_billing import normalize_account
 
-from .domain import FRAME_LIMIT, digest, utc
+from .domain import ALBUM_FRAME_LIMIT, FRAME_LIMIT, digest, utc
 from .provider_wire_trace import (
     ParserOutcome,
     Phase,
@@ -161,6 +161,41 @@ def image_fingerprint(value):
                                 4, "big"
                             )
                             return digest(dimensions + rgba.tobytes())
+    except Exception:
+        raise ImagePayloadError("image_decode_or_bounds") from None
+    raise ImagePayloadError("image_decode_or_bounds")
+
+
+def album_delivery_frame(value):
+    """Bound the *stored* delivery material before its durable winner hashes.
+
+    Keep already small verified bytes unchanged. For large provider frames,
+    preserve dimensions/quality first; shrink only if compression alone fails.
+    Does not change the provider request, accounting or historic material.
+    """
+    image_fingerprint(value)
+    if len(value) <= ALBUM_FRAME_LIMIT:
+        return value
+    try:
+        with Image.open(BytesIO(value)) as source:
+            oriented = ImageOps.exif_transpose(source)
+            with oriented.convert("RGBA") as rgba:
+                rgb = Image.new("RGB", rgba.size, "white")
+                rgb.paste(rgba, mask=rgba.getchannel("A"))
+            if oriented is not source:
+                oriented.close()
+        with rgb:
+            width, height = rgb.size
+            for scale in (1, 0.9, 0.8, 0.65, 0.5, 0.35):
+                size = (max(1, int(width * scale)), max(1, int(height * scale)))
+                with rgb.resize(size, Image.Resampling.LANCZOS) as frame:
+                    for quality in (92, 88, 84, 80, 76, 70, 60):
+                        out = BytesIO()
+                        frame.save(out, "JPEG", quality=quality, optimize=True)
+                        data = out.getvalue()
+                        if len(data) <= ALBUM_FRAME_LIMIT:
+                            image_fingerprint(data)
+                            return data
     except Exception:
         raise ImagePayloadError("image_decode_or_bounds") from None
     raise ImagePayloadError("image_decode_or_bounds")

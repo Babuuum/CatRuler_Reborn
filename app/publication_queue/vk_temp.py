@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from . import vk_diagnostics as diag
-from .domain import FRAME_LIMIT
+from .domain import ALBUM_FRAME_LIMIT, FRAME_LIMIT
 
 _MAX_TEXT = 1024 * 1024
 _POSITIVE_STRING = re.compile(r"[1-9][0-9]{0,18}", re.ASCII)
@@ -185,7 +185,7 @@ async def bounded_close(close, until=None):
 
 def strict_files(image, *, album=False):
     kind = image_format(image)
-    if not kind:
+    if not kind or (album and len(image) > ALBUM_FRAME_LIMIT):
         raise ValueError("invalid strict VK frame")
     if album:
         return {
@@ -210,7 +210,12 @@ def strict_files(image, *, album=False):
 async def multipart_format(request, image, *, album=False):
     """Inspect precisely the prepared HTTPX body, never its logging representation."""
     kind = image_format(image)
-    if not kind or request.method != "POST" or "transfer-encoding" in request.headers:
+    if (
+        not kind
+        or (album and len(image) > ALBUM_FRAME_LIMIT)
+        or request.method != "POST"
+        or "transfer-encoding" in request.headers
+    ):
         return 0
     match = re.fullmatch(
         r"multipart/form-data; boundary=([a-f0-9]{32})",

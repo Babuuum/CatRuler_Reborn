@@ -8,6 +8,9 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 FRAME_LIMIT = 1024 * 1024
+# Conservative album route limit: 293617 and 496855 bytes uploaded in the
+# production profile; 940573 bytes returned a blank photos_list. Not a VK API limit.
+ALBUM_FRAME_LIMIT = 384 * 1024
 
 
 def digest(data: bytes) -> str:
