@@ -12,7 +12,10 @@ import httpx
 from PIL import Image, ImageFile, ImageOps
 
 from app.core.services.generation.post_generator import APIConfig, PostGenerator
-from app.core.services.generation.provider_foundation.adapters import ProviderError
+from app.core.services.generation.provider_foundation.adapters import (
+    MAX_IMAGE_BYTES,
+    ProviderError,
+)
 from app.core.services.generation.provider_foundation.caption_body import BODY_REASONS
 from app.core.services.generation.provider_foundation.caption_contract import (
     REASONS,
@@ -127,7 +130,11 @@ def image_fingerprint(value):
     opaque suffixes may travel with the original provider bytes. No second stream
     is decoded, and metadata or suffixes never contribute to identity.
     """
-    if type(value) not in (bytes,) or not 0 < len(value) <= FRAME_LIMIT:
+    return _bounded_image_fingerprint(value, FRAME_LIMIT)
+
+
+def _bounded_image_fingerprint(value, byte_limit):
+    if type(value) not in (bytes,) or not 0 < len(value) <= byte_limit:
         raise ImagePayloadError("image_decode_or_bounds")
     if value.startswith(b"\x89PNG\r\n\x1a\n") and value.endswith(
         b"\x00\x00\x00\x00IEND\xaeB`\x82"
@@ -174,7 +181,9 @@ def album_delivery_frame(value):
     preserve dimensions/quality first; shrink only if compression alone fails.
     Does not change the provider request, accounting or historic material.
     """
-    image_fingerprint(value)
+    # Provider input may exceed the *delivery* limit. Its existing wire cap
+    # and the decoder's pixel/dimension/frame bounds still apply.
+    _bounded_image_fingerprint(value, MAX_IMAGE_BYTES)
     if len(value) <= ALBUM_FRAME_LIMIT:
         return value
     try:
@@ -363,7 +372,11 @@ class DailyGeneration:
         before_wire=None,
         trace_scope=None,
         trace_sink=None,
+        album_delivery=False,
     ):
+        if type(album_delivery) is not bool:
+            raise ValueError("Exact album delivery mode required")
+        self._album_delivery = album_delivery
         if type(policy) not in (DailyWorkersFreePolicy,):
             raise ValueError("Exact direct Workers Free policy required")
         self.policy = policy
@@ -522,7 +535,11 @@ class DailyGeneration:
                 else:
                     observation.generation_reason = "generation_result_binding"
                 raise ProviderError("Generation result not bound to dispatch")
-            data = item_bytes(ordinal, result, caption_version=recipe.caption_version)
+            data = (
+                album_delivery_frame(result)
+                if ordinal and self._album_delivery
+                else item_bytes(ordinal, result, caption_version=recipe.caption_version)
+            )
             if operation is not None and operation.remaining <= 0:
                 raise TimeoutError("stock attempt deadline")
             self._trace_parser = ParserOutcome.ACCEPTED

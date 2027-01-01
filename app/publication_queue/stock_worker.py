@@ -13,7 +13,6 @@ from .domain import Claim, digest
 from .generation_adapter import (
     DailyGeneration,
     Recipe,
-    album_delivery_frame,
     image_fingerprint,
 )
 from .prep_worker import check
@@ -140,6 +139,7 @@ async def prepare_marked(runtime, ticket):
                     else None
                 ),
                 trace_sink=runtime._provider_trace_sink,
+                album_delivery=spec.photo_album_id is not None,
             )
             generator.bind_trace_claim(claim)
             operation = StockOperation(
@@ -159,8 +159,6 @@ async def prepare_marked(runtime, ticket):
                             data = await generator.generate(
                                 recipe, ordinal, reserve, operation=operation
                             )
-                            if ordinal and spec.photo_album_id is not None:
-                                data = album_delivery_frame(data)
                             pixels = image_fingerprint(data) if ordinal else None
                             fate, reason = "winner", "complete"
                         except DefinitiveQuotaDeniedError as exc:

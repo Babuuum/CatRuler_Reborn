@@ -25,7 +25,7 @@ NOW = datetime(2026, 12, 22, 10, tzinfo=UTC)
 TOKEN = "SYNTHETIC-token"
 
 
-def factory(serve, **overrides):
+def factory(serve, *, album_delivery=False, **overrides):
     options = SimpleNamespace(
         CLOUDFLARE_API_TOKEN=TOKEN,
         CLOUDFLARE_ACCOUNT_ID=ACCOUNT,
@@ -49,7 +49,10 @@ def factory(serve, **overrides):
         ACCOUNT, AsyncMock(return_value=row), clock=lambda: NOW
     )
     return DailyGeneration(
-        options, policy, transport_factory=lambda: httpx.MockTransport(serve)
+        options,
+        policy,
+        transport_factory=lambda: httpx.MockTransport(serve),
+        album_delivery=album_delivery,
     )
 
 
@@ -138,6 +141,60 @@ def test_actual_pair_seed_and_precommit(monkeypatch):
     ]
     assert constructions == [1, 2, 3, 4, 5]
     assert len(set(recipe.seeds)) == len(set(result[1:])) == 4
+
+
+def test_album_provider_input_above_delivery_cap_normalizes_before_winner():
+    from random import Random
+
+    from app.core.services.generation.provider_foundation.adapters import (
+        MAX_IMAGE_BYTES,
+    )
+    from app.publication_queue.domain import ALBUM_FRAME_LIMIT, FRAME_LIMIT
+    from app.publication_queue.generation_adapter import (
+        ImagePayloadError,
+        album_delivery_frame,
+        image_fingerprint,
+    )
+
+    buffer = BytesIO()
+    with Image.frombytes(
+        "RGB", (1024, 1024), Random(17).randbytes(1024 * 1024 * 3)
+    ) as im:
+        im.save(buffer, "JPEG", quality=93)
+    raw = buffer.getvalue()
+    assert FRAME_LIMIT < len(raw) < MAX_IMAGE_BYTES
+
+    requests = []
+
+    async def serve(request):
+        requests.append(request.method)
+        return httpx.Response(
+            200, json={"success": True, "result": {"image": b64encode(raw).decode()}}
+        )
+
+    recipe = Recipe.from_due(ACCOUNT, NOW)
+
+    async def run():
+        with pytest.raises(ImagePayloadError):
+            await factory(serve).generate(recipe, 1, AsyncMock(return_value=True))
+        return await factory(serve, album_delivery=True).generate(
+            recipe, 1, AsyncMock(return_value=True)
+        )
+
+    delivery = asyncio.run(run())
+    assert requests == ["POST", "POST"]
+    assert delivery == album_delivery_frame(raw)
+    assert 0 < len(delivery) <= ALBUM_FRAME_LIMIT
+    assert image_fingerprint(delivery)
+    with Image.open(BytesIO(delivery)) as im:
+        im.load()
+        assert im.format == "JPEG" and im.width >= 800 and im.width == im.height
+    for invalid in (raw[:-2], b"x" * (MAX_IMAGE_BYTES + 1)):
+        with pytest.raises(ImagePayloadError):
+            album_delivery_frame(invalid)
+    # Legacy storage/delivery bound remains intact.
+    with pytest.raises(ImagePayloadError):
+        image_fingerprint(raw)
 
 
 @pytest.mark.parametrize(
