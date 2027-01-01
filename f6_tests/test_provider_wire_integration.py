@@ -368,6 +368,31 @@ async def generation_case(
             raise httpx.ReadTimeout(SECRET)
         if mode == "bad_json":
             return 200, b"{"
+        if mode == "caption_length":
+            return 200, encoded(
+                dict(
+                    success=True,
+                    result=dict(
+                        choices=[
+                            dict(finish_reason="length", message=dict(content=SECRET))
+                        ]
+                    ),
+                )
+            )
+        if mode == "caption_format":
+            return 200, encoded(
+                dict(
+                    success=True,
+                    result=dict(
+                        choices=[
+                            dict(
+                                finish_reason="stop",
+                                message=dict(content="Кот." + SECRET),
+                            )
+                        ]
+                    ),
+                )
+            )
         raw = runtime_response(ordinal)
         return raw.status_code, raw.content
 
@@ -458,7 +483,26 @@ async def generation_case(
         assert rec["reason"] == "read_timeout" and rec["wire_evidence"] == "incomplete"
     else:
         assert rec["http_status"] == 200 and rec["authority"] == "unknown"
+        if ordinal == 0:
+            assert rec["parser"] == "denied"
+            assert (
+                rec["reason"]
+                == {
+                    "bad_json": "caption_shape",
+                    "caption_length": "caption_finish_length",
+                    "caption_format": "caption_format",
+                }[mode]
+            )
     return parity
+
+
+@pytest.mark.parametrize("mode", ["caption_length", "caption_format"])
+@pytest.mark.asyncio
+async def test_caption_parser_exact_safe_reason_and_unchanged_failure(mode):
+    base, owner = scope(), uuid4()
+    assert await generation_case(0, mode, base, owner, True) == await generation_case(
+        0, mode, base, owner, False
+    )
 
 
 @pytest.mark.asyncio

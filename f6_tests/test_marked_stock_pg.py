@@ -1500,6 +1500,54 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
                             )
                         )
                     ).all() == [("upload_unknown", False), ("pending", True)]
+                # Upgrading the candidate must not rewrite a prior upload receipt
+                # or permit another wall effect; the old digest stays valid.
+                async with db.owner.connect() as conn:
+                    old_receipt = (
+                        await conn.execute(
+                            text(
+                                "SELECT * FROM publication_f6.prewall_archive_receipt_v1"
+                            )
+                        )
+                    ).all()
+                    old_valid = (
+                        await conn.execute(
+                            text(
+                                "SELECT * FROM publication_f6.prewall_archive_valid_v1"
+                            )
+                        )
+                    ).all()
+                    await conn.rollback()
+                    sql = (SQL.parent / "stock-preparation-archive-v5.sql").read_text()
+                    for k, value in dict(
+                        queue_database="vk_test",
+                        queue_oid=str(oid),
+                        queue_marker="synthetic-stock-fixture",
+                        queue_owner="vk_owner",
+                    ).items():
+                        sql = sql.replace(f":'{k}'", f"'{value}'")
+                    await script(conn, sql)
+                    assert (
+                        await conn.execute(
+                            text(
+                                "SELECT * FROM publication_f6.prewall_archive_receipt_v1"
+                            )
+                        )
+                    ).all() == old_receipt
+                    assert (
+                        await conn.execute(
+                            text(
+                                "SELECT * FROM publication_f6.prewall_archive_valid_v1"
+                            )
+                        )
+                    ).all() == old_valid
+                    await conn.rollback()
+                assert (
+                    await regrant(
+                        db.owner, admin, Plan(old, ()), Plan(new, ()), evidence, op
+                    )
+                    == result
+                )
                 with pytest.raises(DBAPIError):
                     async with db.owner.begin() as conn:
                         await conn.execute(
@@ -2766,5 +2814,176 @@ def test_unstarted_v3_migration_preserves_populated_regrant(local_cluster):
                 scope, pg_now = await StockRepository(db.worker, successor).bound(conn)
                 validate_grant(successor, receipt["grant"], scope, pg_now)
                 assert scope.spent == 2410 and scope.balance == 5770
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["claim_only", "bootstrap_only", "caption_unknown", "partial_images", "open_wire"],
+)
+def test_closed_preparation_v5_regrant(local_cluster, case):
+    from app.publication_queue.retention_catalog import (
+        PREPARATION_DEFINITION_SHA,
+        PREWALL_DEFINITION_SQL,
+    )
+    from tools.catruler_queue_regrant import regrant
+
+    async def scenario():
+        async with database(
+            local_cluster,
+            ready_transfer_installed=True,
+            accepted_incident_installed=True,
+        ) as db:
+            job = await db.materialize(
+                id=209710041,
+                resume=True,
+                balance=5770,
+                publish_at=datetime.now(UTC) - timedelta(minutes=10),
+                album_id=312751487,
+            )
+            if case == "claim_only":
+                job.ticket = await job.repo.claim(job.permit("claim"))
+            else:
+                await job.start()
+            spent = 0
+            if case == "caption_unknown":
+                assert (
+                    await job.finish(
+                        await job.attempt(0), None, fate="unknown", reason="unconfirmed"
+                    )
+                    == "unknown"
+                )
+                spent = 730
+            elif case == "partial_images":
+                await job.caption()
+                assert await job.finish(await job.attempt(1), frame(1)) == "winner"
+                assert (
+                    await job.finish(
+                        await job.attempt(2), None, fate="unknown", reason="unconfirmed"
+                    )
+                    == "unknown"
+                )
+                spent = 1570
+            elif case == "open_wire":
+                await job.attempt(0)
+                spent = 730
+            async with db.owner.connect() as conn:
+                oid = (
+                    await conn.execute(
+                        text(
+                            "SELECT oid FROM pg_database WHERE datname=current_database()"
+                        )
+                    )
+                ).scalar_one()
+                await conn.rollback()
+                for name in (
+                    "stock-unstarted-regrant-v3.sql",
+                    "stock-prewall-regrant-v4.sql",
+                    "stock-preparation-archive-v5.sql",
+                ):
+                    sql = (SQL.parent / name).read_text()
+                    for k, value in dict(
+                        queue_database="vk_test",
+                        queue_oid=str(oid),
+                        queue_marker="synthetic-stock-fixture",
+                        queue_owner="vk_owner",
+                    ).items():
+                        sql = sql.replace(f":'{k}'", f"'{value}'")
+                    await script(conn, sql)
+                await conn.execute(text("SET LOCAL search_path=pg_catalog"))
+                assert (
+                    await conn.execute(text(PREWALL_DEFINITION_SQL))
+                ).scalar_one() == PREPARATION_DEFINITION_SHA
+                candidates = (
+                    (
+                        await conn.execute(
+                            text(
+                                "SELECT occurrence FROM publication_f6.prewall_archive_candidate_v1"
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert candidates == (
+                    [] if case == "open_wire" else [job.spec.occurrence]
+                )
+                await conn.rollback()
+            root = await db.seen("SELECT * FROM publication_f6.stock_allowance")
+            old_rows = await db.seen(
+                "SELECT * FROM publication_f6.stock_attempt ORDER BY ordinal,attempt_no"
+            )
+            old_items = await db.seen(
+                "SELECT * FROM publication_f6.generation_item ORDER BY ordinal"
+            )
+            if case == "open_wire":
+                assert await db.seen(
+                    "SELECT spent,balance FROM publication_f6.stock_allowance"
+                ) == [(spent, 5770)]
+                return
+            due = datetime.now(UTC) + timedelta(minutes=30)
+            new = replace(
+                job.spec,
+                occurrence=uuid4(),
+                due=due,
+                deadline=due + timedelta(minutes=5),
+            )
+            admin = dict(
+                database="vk_test", role="vk_owner", marker="synthetic-stock-fixture"
+            )
+            op = uuid4()
+            evidence = dict(
+                provider="cloudflare",
+                account=ACCOUNT,
+                pool="fixture-pool",
+                day=job.spec.due.date().isoformat(),
+                units="native",
+                balance=5770,
+                spent=spent,
+                coverage="isolated",
+                observed=datetime.now(UTC).isoformat(),
+                expires=new.deadline.isoformat(),
+                absolute_ceiling=5770,
+                predecessor_mode="prewall_closed",
+            )
+            result = await regrant(
+                db.owner, admin, Plan(job.spec, ()), Plan(new, ()), evidence, op
+            )
+            assert result["receipt"]["opening_spent"] == spent
+            assert (
+                await regrant(
+                    db.owner, admin, Plan(job.spec, ()), Plan(new, ()), evidence, op
+                )
+                == result
+            )
+            assert await db.seen("SELECT * FROM publication_f6.stock_allowance") == root
+            assert (
+                await db.seen(
+                    "SELECT * FROM publication_f6.stock_attempt ORDER BY ordinal,attempt_no"
+                )
+                == old_rows
+            )
+            assert (
+                await db.seen(
+                    "SELECT * FROM publication_f6.generation_item ORDER BY ordinal"
+                )
+                == old_items
+            )
+            async with db.owner.begin() as conn:
+                assert (
+                    await conn.execute(
+                        text(
+                            "SELECT occurrence FROM publication_f6.prewall_archive_valid_v1"
+                        )
+                    )
+                ).scalars().all() == [job.spec.occurrence]
+                assert (
+                    await conn.execute(
+                        text(
+                            "SELECT a.state,r.enabled FROM publication_f6.appointment a JOIN publication_f6.runtime_arm r USING(target,due) ORDER BY a.due"
+                        )
+                    )
+                ).all() == [("preparing", False), ("pending", True)]
 
     asyncio.run(scenario())

@@ -57,10 +57,36 @@ class Reason(StrEnum):
     BODY_READ = "body_read"
     BODY_CAP = "body_cap"
     PARSE = "parse"
+    CAPTION_SHAPE = "caption_shape"
+    CAPTION_FINISH_LENGTH = "caption_finish_length"
+    CAPTION_FINISH_UNCONFIRMED = "caption_finish_unconfirmed"
+    CAPTION_CONTENT_MISSING = "caption_content_missing"
+    CAPTION_TOO_LONG = "caption_too_long"
+    CAPTION_FORMAT = "caption_format"
+    CAPTION_ENCODING = "caption_encoding"
+    CAPTION_WIRE_CAP = "caption_wire_cap"
+    CAPTION_DECODED_CAP = "caption_decoded_cap"
+    CAPTION_DECODE = "caption_decode"
+    CAPTION_QUOTA_UNCONFIRMED = "caption_quota_unconfirmed"
+    CAPTION_RESULT_BINDING = "caption_result_binding"
     RESPONSE_CLOSE = "response_close"
     TRANSPORT_CLOSE = "transport_close"
     CANCELLED = "cancelled"
     UNRESOLVED = "unresolved"
+
+
+_CAPTION_PARSE_REASONS = frozenset(
+    reason for reason in Reason if reason.value.startswith("caption_")
+)
+
+
+def caption_parse_reason(value):
+    """Fixed codes only: never copy response data or exception text into telemetry."""
+    if _exact(value, str):
+        for reason in _CAPTION_PARSE_REASONS:
+            if value == reason.value:
+                return reason
+    return Reason.PARSE
 
 
 _INCOMPLETE_WIRE_REASONS = frozenset(
@@ -470,7 +496,11 @@ def _packet_valid(packet):
         terminal = Terminal(row["terminal"])
         business = Terminal(row["business_decision"])
         if row["reason"] is not None:
-            Reason(row["reason"])
+            reason = Reason(row["reason"])
+            if reason in _CAPTION_PARSE_REASONS and (
+                phase is not Phase.CF_CAPTION or row["parser"] != "denied"
+            ):
+                return False
         if not (
             _small_int(row["elapsed_ms"], 0, _MAX_ELAPSED_MS)
             and (row["http_status"] is None or _small_int(row["http_status"], 100, 599))

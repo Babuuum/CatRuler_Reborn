@@ -389,6 +389,7 @@ def test_incident_retired_history_timezone(local_cluster):  # noqa: F811
 
 def test_prewall_v4_catalog_and_acl(local_cluster):  # noqa: F811
     from app.publication_queue.retention_catalog import (
+        PREPARATION_DEFINITION_SHA,
         PREWALL_DEFINITION_SHA,
         PREWALL_DEFINITION_SQL,
         RECOVERY_CATALOG_SQL,
@@ -474,6 +475,32 @@ def test_prewall_v4_catalog_and_acl(local_cluster):  # noqa: F811
                 assert await catalog() == "hold"
                 await apply(
                     "ALTER TABLE publication_f6.prewall_archive_receipt_v1 ENABLE TRIGGER prewall_archive_guard"
+                )
+                assert await catalog() == "recovery"
+                async with db.owner.connect() as conn:
+                    sql = Path(
+                        "deploy/catruler-queue/stock-preparation-archive-v5.sql"
+                    ).read_text()
+                    for k, value in dict(
+                        queue_database="vk_test",
+                        queue_oid=str(oid),
+                        queue_marker=ADMIN["marker"],
+                        queue_owner=ADMIN["role"],
+                    ).items():
+                        sql = sql.replace(f":'{k}'", f"'{value}'")
+                    await script(conn, sql)
+                    await conn.execute(text("SET LOCAL search_path=pg_catalog"))
+                    assert (
+                        await conn.execute(text(PREWALL_DEFINITION_SQL))
+                    ).scalar_one() == PREPARATION_DEFINITION_SHA
+                    await conn.rollback()
+                assert await catalog() == "recovery"
+                await apply(
+                    "GRANT SELECT ON publication_f6.prewall_archive_receipt_v1 TO catruler_queue_worker"
+                )
+                assert await catalog() == "hold"
+                await apply(
+                    "REVOKE SELECT ON publication_f6.prewall_archive_receipt_v1 FROM catruler_queue_worker"
                 )
                 assert await catalog() == "recovery"
             finally:

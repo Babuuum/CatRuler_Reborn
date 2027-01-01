@@ -197,6 +197,9 @@ PREWALL_DEFINITION_SQL = (
 PREWALL_DEFINITION_SHA = (
     "cb1f3bf345459a240446ab2f5176e1e057aefb09a8924a1e783cfa31acf0dda4"
 )
+PREPARATION_DEFINITION_SHA = (
+    "4d0311fb4198cbbb28a93ca4282d1369849c1bb7d2a0b1e302ca21226a26804b"
+)
 _PREWALL_PRESENT_SQL = _INCIDENT_PRESENT_SQL.replace(
     "accepted_incident_", "prewall_archive_"
 )
@@ -261,9 +264,11 @@ RECOVERY_CATALOG_SQL = (
     + _PREWALL_PRESENT_SQL
     + """) AND ("""
     + PREWALL_DEFINITION_SQL.rstrip().removesuffix(";")
-    + """)='"""
+    + """) IN ('"""
     + PREWALL_DEFINITION_SHA
-    + """'"""
+    + """','"""
+    + PREPARATION_DEFINITION_SHA
+    + """')"""
     + _INCIDENT_ACL_SQL
     + _PREWALL_ACL_SQL
     + """))

@@ -36,6 +36,7 @@ from .provider_wire_trace import (
     ParserOutcome,
     Phase,
     Reason,
+    caption_parse_reason,
     make_trace,
     transport_reason,
 )
@@ -530,7 +531,7 @@ class DailyGeneration:
             observation.caption_reason = exc.reason
             self._trace_parser = ParserOutcome.DENIED
             if self._wire_trace is not None:
-                self._wire_trace.failure(Reason.PARSE)
+                self._wire_trace.failure(caption_parse_reason(exc.reason))
             raise
         except ImagePayloadError as exc:
             observation.generation_reason = exc.reason
@@ -560,7 +561,11 @@ class DailyGeneration:
                 ):
                     self._trace_parser = ParserOutcome.DENIED
                     if self._wire_trace is not None:
-                        self._wire_trace.failure(Reason.PARSE)
+                        self._wire_trace.failure(
+                            caption_parse_reason(observation.caption_reason)
+                            if ordinal == 0
+                            else Reason.PARSE
+                        )
             raise
         finally:
             self._busy = False
