@@ -374,7 +374,7 @@ class DailyGeneration:
         trace_sink=None,
         album_delivery=False,
     ):
-        if type(album_delivery) is not bool:
+        if type(album_delivery) not in (bool,):
             raise ValueError("Exact album delivery mode required")
         self._album_delivery = album_delivery
         if type(policy) not in (DailyWorkersFreePolicy,):
