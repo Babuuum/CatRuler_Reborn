@@ -618,6 +618,20 @@ class BoundVKTransport(httpx.AsyncBaseTransport):
     def album_id(self):
         return self._album_id
 
+    def album_blank_identity(self, response):
+        # The observed album upload response has exactly these five keys.
+        # Compare integer metadata to the already protected route, not a hint
+        # from a response or from a new configuration.
+        return (
+            self._album_id is not None
+            and type(response) in (dict,)
+            and set(response) == {"aid", "gid", "photos_list", "server", "hash"}
+            and type(response["aid"]) in (int,)
+            and type(response["gid"]) in (int,)
+            and response["aid"] == self._album_id
+            and response["gid"] == int(self._group)
+        )
+
     def bind_reuse_payload(self, intent, payload):
         if self._reuse_authority is not None:
             self._reuse_authority.bind_payload(intent, payload)

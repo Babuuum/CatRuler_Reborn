@@ -275,6 +275,7 @@ class _Ticket:
     response: object = field(default=None, repr=False)
     status: int = 0
     blank: bool = False
+    blank_decision: int = 0
     consumed: bool = False
 
     def blank_successor(self):
@@ -342,7 +343,7 @@ class TempAuthority:
             ) = None
             _scope.reset(token)
 
-    def take_blank(self, lease, intent):
+    def take_blank(self, lease, intent, *, decision=4):
         ticket = self._ticket
         if (
             ticket is None
@@ -350,6 +351,7 @@ class TempAuthority:
             or ticket.intent is not intent
             or ticket.active
             or not ticket.blank
+            or ticket.blank_decision != decision
             or ticket.consumed
         ):
             return False
@@ -429,8 +431,14 @@ def parse_upload(response, *, album=False):
     elif normalized is not None:
         decision = 1
     elif (
-        fields == (1, 7, 2, 1, 1)
-        and ticket is not None
+        ticket is not None
+        and (
+            not album
+            and fields == (1, 7, 2, 1, 1)
+            or album
+            and fields == (1, 23, 2, 1, 1)
+            and ticket.bound.album_blank_identity(original)
+        )
         and ticket.response is response
         and ticket.phase == "upload_complete"
         and ticket.bits == 31
@@ -444,7 +452,8 @@ def parse_upload(response, *, album=False):
         and not ticket.blank
     ):
         ticket.blank = True
-        decision = 4
+        decision = 5 if album else 4
+        ticket.blank_decision = decision
     else:
         decision = 2
     if ticket is not None:

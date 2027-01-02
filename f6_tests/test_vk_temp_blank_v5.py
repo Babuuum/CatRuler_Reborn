@@ -40,7 +40,8 @@ class Stream(httpx.AsyncByteStream):
 
 
 class Composed:
-    def __init__(self, cases, *, png=False, alias=False, reused_url=False):
+    def __init__(self, cases, *, png=False, alias=False, reused_url=False, album=False):
+        self.album = album
         prefix = b"\x89PNG\r\n\x1a\n" if png else b"\xff\xd8\xff"
         self.images = tuple(prefix + bytes([i]) * 12 for i in range(1, 5))
         self.attempt = Attempt(UUID(int=2), 7, Material(self.images, "caption"))
@@ -88,10 +89,17 @@ class Composed:
             blank_until=asyncio.get_running_loop().time() + 100,
             close_until=asyncio.get_running_loop().time() + 100,
             clock=lambda: due,
+            album_id=23 if album else None,
+            photo_account="9" if album else None,
         )
         self.adapter = QueueVK(
             self.attempt,
-            VKAdapter(Platform("vk", "7", "wall-private", _CANARY, True), 30),
+            VKAdapter(
+                Platform(
+                    "vk", "7", "wall-private", _CANARY, True, 23 if album else None
+                ),
+                30,
+            ),
             self.bound,
             self.commit,
             diagnostic_lease=self.lease,
@@ -117,7 +125,9 @@ class Composed:
                 request.stage == "temp"
                 and request.prior[-1].reason is Reason.TEMP_BLANK
             ):
-                assert self.authority.take_blank(self.lease, old)
+                assert self.authority.take_blank(
+                    self.lease, old, decision=5 if self.album else 4
+                )
                 assert not self.authority.take_blank(self.lease, old)
                 assert diag.valid_blank_capsule(
                     raw,
@@ -142,32 +152,67 @@ class Leaf(httpx.AsyncBaseTransport):
         path = request.url.path
         n = f.pending.ordinal
         assert request.method == "POST"
-        if path.endswith("photos.getWallUploadServer"):
+        if path.endswith("photos.getWallUploadServer") or path.endswith(
+            "photos.getUploadServer"
+        ):
             f.grants += 1
             f.calls.append(("grant", n, self.identity))
             url = f"https://upload.vk.com/image/{1 if f.reused_url else f.grants}?private={_CANARY}"
-            response = self.reply({"response": {"upload_url": url}})
+            response = self.reply(
+                {
+                    "response": {
+                        "upload_url": url,
+                        **(
+                            {"album_id": 23, "user_id": 9, "group_id": 7}
+                            if f.album
+                            else {}
+                        ),
+                    }
+                }
+            )
             if f.grant_restriction or f.grant_restriction_second and f.grants == 2:
                 response.headers["retry-after"] = "60"
             if f.grant_hang_second and f.grants == 2:
                 response.stream.hang_close = True
             return response
-        if path.endswith("photos.saveWallPhoto"):
+        if path.endswith("photos.saveWallPhoto") or path.endswith("photos.save"):
             f.calls.append(("save", n, self.identity))
             form = request.content.decode("ascii")
             assert "untrusted_extra" not in form
             return self.reply(
-                {"response": [{"owner_id": -7, "id": n, "access_key": _CANARY}]}
+                {
+                    "response": [
+                        {
+                            "owner_id": -7,
+                            "id": n,
+                            **(
+                                {"album_id": 23} if f.album else {"access_key": _CANARY}
+                            ),
+                        }
+                    ]
+                }
             )
         f.calls.append(("upload", n, self.identity))
         image = f.images[n - 1]
         body = await request.aread()
         assert len(body) == int(request.headers["content-length"])
-        assert body.count(b'Content-Disposition: form-data; name="photo"') == 1
+        assert (
+            body.count(
+                b'Content-Disposition: form-data; name="file1"'
+                if f.album
+                else b'Content-Disposition: form-data; name="photo"'
+            )
+            == 1
+        )
         assert image in body
         if image.startswith(b"\x89PNG"):
             assert (
                 b"Content-Type: image/png" in body
+                and b"Content-Transfer-Encoding" not in body
+            )
+        elif f.album:
+            assert (
+                b"Content-Type: image/jpeg" in body
                 and b"Content-Transfer-Encoding" not in body
             )
         else:
@@ -200,6 +245,27 @@ class Leaf(httpx.AsyncBaseTransport):
             headers["www-authenticate"] = _CANARY
         photo = "opaque" if mode == "valid" else "[] " if mode == "empty_array" else " "
         value = {"photo": photo, "hash": _CANARY, "server": 1}
+        if f.album:
+            value = {
+                "photos_list": '[{"fixture":1}]' if mode == "valid" else photo,
+                "aid": 23,
+                "gid": 7,
+                "hash": _CANARY,
+                "server": 1,
+            }
+            if mode == "album_missing":
+                value.pop("aid")
+            if mode == "album_wrong":
+                value["aid"] = 24
+            if mode == "group_wrong":
+                value["gid"] = 8
+            if mode == "album_string":
+                value["aid"] = "23"
+            if mode == "group_bool":
+                value["gid"] = True
+            if mode == "album_legacy_shape":
+                value.pop("aid")
+                value.pop("gid")
         if mode == "string_server":
             value.update(photo="opaque", server="42", untrusted_extra=_CANARY)
         if mode == "blank_extra":

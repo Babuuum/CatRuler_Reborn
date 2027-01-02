@@ -608,7 +608,7 @@ class VKAdapter(BaseAdapter):
                     )
                     if fields[0] not in (7, 8, 9):
                         mark(Mark.JSON_OK)
-                    if decision == 4:
+                    if decision in (4, 5):
                         mark(Mark.RETRY)
                         return vk_temp.BlankRetry()
                     if isinstance(original, dict) and "error" in original:

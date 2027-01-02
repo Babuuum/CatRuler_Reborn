@@ -1000,6 +1000,7 @@ def test_photo_retention_runner_catalog_guard(local_cluster, admin):
         "exact",
         "album_exact",
         "album_blank",
+        "album_retry",
         "permuted",
         "lost_ack",
         pytest.param(
@@ -1022,13 +1023,68 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
     from f6_tests.test_vk_temp_blank_v5 import Stream
 
     async def scenario():
-        album_id = 23 if reply in ("album_exact", "album_blank") else None
+        album_id = (
+            23 if reply in ("album_exact", "album_blank", "album_retry") else None
+        )
         async with database(
             local_cluster,
             ready_transfer_installed=album_id is not None,
             accepted_incident_installed=album_id is not None,
         ) as db:
             daily = reply == "daily_exact"
+            if reply == "album_retry":
+                from asyncpg.exceptions import (
+                    CheckViolationError,
+                    InsufficientPrivilegeError,
+                )
+
+                from app.publication_queue.vk_queue import (
+                    _ALBUM_BLANK_DIAGNOSTIC_CATALOG_SHA,
+                    _POST_IDENTITY_DIAGNOSTIC_CATALOG_SHA,
+                    diagnostic_catalog_sha,
+                    diagnostic_schema_ready,
+                )
+
+                migration = (SQL.parent / "vk-album-blank-retry-v6.sql").read_text()
+
+                async def history(conn):
+                    return (
+                        await conn.execute(
+                            text(
+                                "SELECT to_jsonb(a) FROM publication_f6.appointment a ORDER BY target,due"
+                            )
+                        )
+                    ).all()
+
+                async with db.worker.connect() as conn:
+                    assert not await diagnostic_schema_ready(conn, album=True)
+                    await conn.rollback()
+                    with pytest.raises(InsufficientPrivilegeError):
+                        await script(conn, migration)
+                    await script(conn, "ROLLBACK")
+                async with db.owner.connect() as conn:
+                    assert (
+                        await diagnostic_catalog_sha(conn)
+                        == _POST_IDENTITY_DIAGNOSTIC_CATALOG_SHA
+                    )
+                    before = await history(conn)
+                    await conn.rollback()
+                    await script(conn, migration)
+                    assert (
+                        await diagnostic_catalog_sha(conn)
+                        == _ALBUM_BLANK_DIAGNOSTIC_CATALOG_SHA
+                    )
+                    assert await history(conn) == before
+                    await conn.rollback()
+                    with pytest.raises(CheckViolationError):
+                        await script(conn, migration)
+                    await script(conn, "ROLLBACK")
+                    assert (
+                        await diagnostic_catalog_sha(conn)
+                        == _ALBUM_BLANK_DIAGNOSTIC_CATALOG_SHA
+                    )
+                    assert await history(conn) == before
+                    await conn.rollback()
             grant_method = (
                 "photos.getUploadServer" if album_id else "photos.getWallUploadServer"
             )
@@ -1099,7 +1155,11 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
                     album_id=album_id,
                     resume=reply == "album_blank",
                     balance=5770 if reply == "album_blank" else 100,
-                    deadline_seconds=20 if reply == "album_blank" else None,
+                    deadline_seconds=(
+                        20
+                        if reply == "album_blank"
+                        else 180 if reply == "album_retry" else None
+                    ),
                 )
                 spec = job.spec
             policy = spec.identity_policy()
@@ -1145,6 +1205,10 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
                         {_FINISH_UNKNOWN_IDENTITY},{_RECORD_IDENTITY} TO catruler_queue_worker
                 """,
                 )
+
+            if reply == "album_retry":
+                async with db.worker.begin() as conn:
+                    assert await diagnostic_schema_ready(conn, album=True)
 
             async def evidence():
                 return Evidence(
@@ -1212,12 +1276,15 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
                         "multipart/form-data; boundary="
                     )
                     raw = await request.aread()
-                    assert frame(calls.count(method)) in raw
+                    assert frame(calls.count(save_method) + 1) in raw
                     if album_id:
                         assert b'name="file1"' in raw
                         data = {
                             "photos_list": (
-                                "" if reply == "album_blank" else '[{"synthetic":1}]'
+                                ""
+                                if reply == "album_blank"
+                                or (reply == "album_retry" and calls.count(method) == 1)
+                                else '[{"synthetic":1}]'
                             ),
                             "server": 1,
                             "hash": "synthetic",
@@ -1293,7 +1360,14 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
                 content = json.dumps(data).encode()
                 return httpx.Response(
                     200,
-                    headers={"content-length": str(len(content))},
+                    headers={
+                        "content-length": str(len(content)),
+                        **(
+                            {"content-type": "application/json"}
+                            if reply == "album_retry"
+                            else {}
+                        ),
+                    },
                     stream=Stream(content),
                 )
 
@@ -1341,10 +1415,15 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
                 clock=lambda: int(datetime.now(UTC).timestamp()),
                 current=lambda: True,
             )
-            result, competing = await asyncio.gather(
-                VKWorker(queue, wire, sender, reader).send_once(spec.due),
-                generic.claim_send(await evidence()),
-            )
+            from app.publication_queue import vk_diagnostics as diag
+
+            with diag.collect(
+                diag.Collector(spec.target, spec.due, *queue._diagnostic_scope)
+            ):
+                result, competing = await asyncio.gather(
+                    VKWorker(queue, wire, sender, reader).send_once(spec.due),
+                    generic.claim_send(await evidence()),
+                )
             assert competing is None
             if reply == "album_blank":
                 from sqlalchemy.exc import DBAPIError, NoResultFound
@@ -1570,11 +1649,75 @@ def test_s8_marked_ready_only_exact_strict_worker_can_publish(local_cluster, rep
             assert result == (
                 "confirmed_unverified" if reply == "permuted" else "confirmed"
             )
-            assert calls == [
+            assert calls == (
+                [grant_method, "image"] if reply == "album_retry" else []
+            ) + [
                 grant_method,
                 "image",
                 save_method,
-            ] * 4 + ["wall.post", "wall.getById"]
+            ] * 4 + [
+                "wall.post",
+                "wall.getById",
+            ]
+            if reply == "album_retry":
+                from app.publication_queue import vk_diagnostics as diag
+
+                async with db.owner.begin() as inspection:
+                    row = (
+                        await inspection.execute(
+                            text(
+                                "SELECT diagnostic_v3 FROM publication_f6.vk_intent "
+                                "WHERE target=:target AND due=:due AND stage='temp' AND ordinal=1 "
+                                "AND seq=1 AND outcome='retryable_temp' AND diagnostic_reason='temp_blank'"
+                            ),
+                            dict(target=spec.target, due=spec.due),
+                        )
+                    ).scalar_one()
+                    decoded = diag.decode_capsule(
+                        row, occurrence=spec.occurrence, due=spec.due
+                    ).records[-1]
+                    assert decoded.temp_v5.mask == 23 and decoded.temp_v5.decision == 5
+                    constraint = (
+                        await inspection.execute(
+                            text(
+                                "SELECT pg_get_expr(conbin,conrelid) FROM pg_constraint "
+                                "WHERE conrelid='publication_f6.vk_intent'::regclass "
+                                "AND conname='vk_intent_diagnostic_v1'"
+                            )
+                        )
+                    ).scalar_one()
+                    # Evaluate the real installed CHECK on a copied row, never
+                    # modifying a sealed receipt or relying on another trigger.
+                    for offset, value, expected in (
+                        (200, 23, True),
+                        (200, 7, False),
+                        (205, 4, False),
+                        (198, 30, False),
+                        (204, 1, False),
+                    ):
+                        projected = (
+                            await inspection.execute(
+                                text(
+                                    f"SELECT ({constraint}) FROM (SELECT changed.* FROM publication_f6.vk_intent i, "
+                                    "LATERAL jsonb_populate_record(NULL::publication_f6.vk_intent, "
+                                    "to_jsonb(i) || jsonb_build_object('diagnostic_v3', "
+                                    "set_byte(i.diagnostic_v3,:off,:val))) changed"
+                                    " WHERE i.target=:target AND i.due=:due AND i.stage='temp' "
+                                    "AND i.ordinal=1 AND i.seq=1) copied"
+                                ),
+                                dict(
+                                    target=spec.target,
+                                    due=spec.due,
+                                    off=offset,
+                                    val=value,
+                                ),
+                            )
+                        ).scalar_one()
+                        assert projected is expected
+                assert calls.count("wall.post") == 1 and calls.count(save_method) == 4
+                before_retry = calls.copy()
+                await VKWorker(queue, wire, sender, reader).send_once(spec.due)
+                assert calls == before_retry
             if reply == "permuted":
                 before_retry = calls.copy()
                 await VKWorker(queue, wire, sender, reader).send_once(spec.due)

@@ -553,7 +553,11 @@ class Runtime:
             identity = (self.engine, spec, db[0], db[1], db[2], proof.source)
             if prior_diagnostic_identity != identity:
                 async with asyncio.timeout(2):
-                    require(await diagnostic_schema_ready(conn))
+                    require(
+                        await diagnostic_schema_ready(
+                            conn, album=spec.photo_album_id is not None
+                        )
+                    )
             await self._identity_preflight(
                 conn, spec, validate_catalog=prior_diagnostic_identity != identity
             )

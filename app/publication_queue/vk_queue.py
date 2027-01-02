@@ -88,6 +88,9 @@ _DIAGNOSTIC_CATALOG_SHA = (
 _POST_IDENTITY_DIAGNOSTIC_CATALOG_SHA = (
     "4e2c471a7b6fceb6bd1b320dbb756bdec691f5a8b8a1ad75fb8cb9cdc403dbdd"
 )
+_ALBUM_BLANK_DIAGNOSTIC_CATALOG_SHA = (
+    "25b1e6e1aefebd342fce062b8a3b16e405bbfcc1a585a50dfedb829b9fe044a9"
+)
 _IDENTITY_CATALOG_SHA = (
     "9962c8f17fc8f8fec54b58b15b3a26415ed9cb76d623e127cc29085e9a136a78"
 )
@@ -133,7 +136,7 @@ async def diagnostic_catalog_sha(conn):
         )
 
 
-async def diagnostic_schema_ready(conn):
+async def diagnostic_schema_ready(conn, *, album=False):
     """Closed runtime prerequisite. Catalog queries only, no diagnostic authority."""
     row = (
         await execute(
@@ -147,9 +150,13 @@ async def diagnostic_schema_ready(conn):
     ).one()
     if tuple(row) != (True, True, True):
         return False
-    if await diagnostic_catalog_sha(conn) not in (
+    catalog = await diagnostic_catalog_sha(conn)
+    if album and catalog != _ALBUM_BLANK_DIAGNOSTIC_CATALOG_SHA:
+        return False
+    if catalog not in (
         _DIAGNOSTIC_CATALOG_SHA,
         _POST_IDENTITY_DIAGNOSTIC_CATALOG_SHA,
+        _ALBUM_BLANK_DIAGNOSTIC_CATALOG_SHA,
     ):
         return False
     return (
@@ -681,7 +688,8 @@ class VKQueue(Queue):
                     invocation=invocation,
                 )
                 is True
-                and self._temp_authority.take_blank(lease, intent) is True
+                and self._temp_authority.take_blank(lease, intent, decision=raw[-1])
+                is True
             )
         changed = await execute(
             conn,

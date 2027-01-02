@@ -206,7 +206,7 @@ class TempV5:
     def valid(self):
         if not all(
             type(x) in (int,) and 0 <= x <= high
-            for x, high in zip(self.values(), (2, 31, 9, 63, 15, 9, 10, 7, 4))
+            for x, high in zip(self.values(), (2, 31, 9, 63, 15, 9, 10, 7, 5))
         ):
             return False
         if (
@@ -236,11 +236,12 @@ class TempV5:
             )
         if self.decision == 3:
             return self.root == 0
-        if self.decision == 4:
+        if self.decision in (4, 5):
             return (
                 self.format in (1, 2)
                 and self.proof == 31
-                and self.values()[2:] == (1, 7, 2, 1, 1, 0, 4)
+                and self.values()[2:]
+                == (1, 7 if self.decision == 4 else 23, 2, 1, 1, 0, self.decision)
             )
         return True
 
@@ -766,6 +767,7 @@ def _v5_summary(v):
                 "INVALID",
                 "STOCK_TRANSIENT",
                 "TEMP_BLANK",
+                "ALBUM_TEMP_BLANK",
             )[v.decision],
         }
     }
@@ -982,11 +984,10 @@ def decode_capsule(raw, *, occurrence=None, due=None, invocation=None):
                     or op is Op.GRANT
                     and v5 != TempV5()
                     or op is Op.UPLOAD
-                    and v5.decision == 4
+                    and v5.decision in (4, 5)
                     and not (
                         v5.format in (1, 2)
                         and v5.proof == 31
-                        and v5.values()[2:] == (1, 7, 2, 1, 1, 0, 4)
                         and status == 200
                         and failure is Failure.NONE
                         and guard is Guard.NONE
@@ -1036,7 +1037,7 @@ def decode_capsule(raw, *, occurrence=None, due=None, invocation=None):
         if tuple(r.association.op for r in records) != (Op.GRANT, Op.UPLOAD):
             raise ValueError("invalid V5 temporary subset")
         grant, upload = records
-        if upload.temp_v5.decision == 4 and not (
+        if upload.temp_v5.decision in (4, 5) and not (
             _blank_grant(grant)
             and upload.temp.host == grant.temp.host
             and upload.temp.relation is URLRelation.UNOBSERVED
@@ -1083,7 +1084,7 @@ def valid_blank_capsule(raw, lease, ordinal, seq, *, occurrence, invocation):
                 == Association(lease.attempt.key, owner, lease.epoch, ordinal, seq, op)
                 for r, op in zip(packet.records, (Op.GRANT, Op.UPLOAD))
             )
-            and packet.records[1].temp_v5.decision == 4
+            and packet.records[1].temp_v5.decision in (4, 5)
         )
     except Exception:
         return False
@@ -1219,7 +1220,7 @@ def intent_capsule(
                     return raw
             except Exception:
                 pass
-            if records[-1].temp_v5.decision == 4:
+            if records[-1].temp_v5.decision in (4, 5):
                 return None
         if stage == "temp" and any(r.temp != TempDetail() for r in records):
             try:

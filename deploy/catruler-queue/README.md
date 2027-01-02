@@ -30,6 +30,12 @@ No secret goes into a command argument or into the journal.
    arming. On an existing durable schema the additive statement is
    `publication_f6.claim_policy_limit` plus its PUBLIC revocation (see
    `schema.sql`); do not rerun the full CREATE schema against existing data.
+   For the community-album route, after the identity V1 and V5 diagnostic
+   schema are installed, apply vk-album-blank-retry-v6.sql as the stopped
+   database owner. It changes only the diagnostic CHECK: exact five-key
+   album blanks with matching album/group and complete transport proof can
+   acquire a fresh temporary URL, up to three attempts; no save/wall retry.
+   The preflight deployment must pin the new diagnostic catalog fingerprint.
    Provision a unique database COMMENT marker and the previously reviewed
    target/policy scope. Do not delete historical queue rows to make arming pass.
    A dedicated queue role needs CONNECT/USAGE, SELECT on the queue tables, EXECUTE

@@ -228,9 +228,9 @@ jobs:
           env -i HOME="$RUNNER_TEMP" PATH="$PATH" LANG=C.UTF-8 \
             F6_PG16_BIN=/usr/lib/postgresql/16/bin PYTHONDONTWRITEBYTECODE=1 \
             PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$PWD" \
-            "$py" -B -m pytest -q -p no:cacheprovider --junitxml="$RUNNER_TEMP/marked-album.xml" \
-              f6_tests/test_marked_stock_pg.py f6_tests/test_ready_transfer_pg.py \
-              -k '(test_s8 and (album_exact or album_blank)) or test_prewall_v4_catalog_and_acl or test_incident_retired_history_timezone or test_unstarted_regrant_v3_preserves_shared_root or test_unstarted_v3_migration_preserves_populated_regrant or test_closed_preparation_v5_regrant'
+            "$py" -B -m pytest -q -p no:cacheprovider -p pytest_asyncio.plugin --junitxml="$RUNNER_TEMP/marked-album.xml" \
+              f6_tests/test_marked_stock_pg.py f6_tests/test_ready_transfer_pg.py f6_tests/test_vk_album_blank_v6.py \
+              -k '(test_s8 and (album_exact or album_blank or album_retry)) or test_album_blank_ or test_prewall_v4_catalog_and_acl or test_incident_retired_history_timezone or test_unstarted_regrant_v3_preserves_shared_root or test_unstarted_v3_migration_preserves_populated_regrant or test_closed_preparation_v5_regrant'
           "$py" - "$RUNNER_TEMP/marked-album.xml" <<'PYTEST'
           import sys
           import xml.etree.ElementTree as ET
@@ -243,7 +243,9 @@ jobs:
           new_cases.add("test_unstarted_v3_migration_preserves_populated_regrant")
           new_cases.update(f"test_closed_preparation_v5_regrant[{case}]"
                            for case in ("claim_only", "bootstrap_only", "caption_unknown", "partial_images", "open_wire"))
-          if (len(cases) != 14 or not any("album_exact" in name for name in names)
+          if (len(cases) != 30 or not any("album_exact" in name for name in names)
+              or not any("album_retry" in name for name in names)
+              or sum(name.startswith("test_album_blank_") for name in names) != 15
               or not any("album_blank" in name for name in names)
               or "test_prewall_v4_catalog_and_acl" not in names
               or "test_incident_retired_history_timezone" not in names
