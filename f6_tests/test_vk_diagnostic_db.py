@@ -480,9 +480,10 @@ def test_pg_runtime_readiness_cached_and_drift_denied(
         calls = []
         original = runtime_module.diagnostic_schema_ready
 
-        async def counted(conn):
+        async def counted(conn, *, album=False):
+            assert album is False
             calls.append(1)
-            return await original(conn)
+            return await original(conn, album=album)
 
         monkeypatch.setattr(runtime_module, "diagnostic_schema_ready", counted)
         runtime = await provision(
